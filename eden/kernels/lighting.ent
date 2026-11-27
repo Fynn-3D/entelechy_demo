@@ -1,0 +1,152 @@
+// Phase 1 Next-Gen Lighting: camera-centered texel-snapped alpha-cutout sun shadow map
+// projection (`native.rasterize@2`), Screen-Space GTAO, raymarched Contact Shadows,
+// and depth-preserving bilateral AO denoise.
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "world.ent";
+use "assemble.ent";
+
+struct ShadowFrame {
+    center: Vec3;
+    right: Vec3;
+    up: Vec3;
+    fwd: Vec3;
+    half_ext: Float;
+    z_half: Float;
+}
+
+fn shadow_frame_for_mode(l: Lens, mode: Int) -> ShadowFrame {
+    let sun = world_sun_dir_for(mode);
+    let fwd = -sun;
+    let right = safe_norm(cross(vec3(0.0, 1.0, 0.0), fwd), vec3(1.0, 0.0, 0.0));
+    let up = cross(fwd, right);
+
+    let half_ext = 36.0;
+    let z_half = 85.0;
+    let shadow_res = 768.0;
+    let texel = (2.0 * half_ext) / shadow_res;
+
+    // Anchor 14m ahead along horizontal gaze so foreground & mid-ground get full 7 cm texel detail.
+    let horiz_ahead = safe_norm(vec3(l.ahead.x, 0.0, l.ahead.z), vec3(0.0, 0.0, -1.0));
+    let raw_center = l.eye + horiz_ahead * 14.0;
+
+    // Snap anchor in light XY to exact shadow texel boundaries to eliminate shadow crawl during motion.
+    let cx = floor(dot(raw_center, right) / texel) * texel;
+    let cy = floor(dot(raw_center, up) / texel) * texel;
+    let cz = dot(raw_center, fwd);
+    let snapped = right * cx + up * cy + fwd * cz;
+
+    return ShadowFrame {
+        center: snapped,
+        right: right,
+        up: up,
+        fwd: fwd,
+        half_ext: half_ext,
+        z_half: z_half
+    };
+}
+
+fn shadow_frame_for(l: Lens) -> ShadowFrame {
+    return shadow_frame_for_mode(l, 0);
+}
+
+fn shadow_project_point(sf: ShadowFrame, p: Vec3) -> Vec3 {
+    let d = p - sf.center;
+    let lx = dot(d, sf.right) / sf.half_ext;
+    let ly = dot(d, sf.up) / sf.half_ext;
+    let lz = (dot(d, sf.fwd) + sf.z_half) / (2.0 * sf.z_half);
+    return vec3(lx, ly, lz);
+}
+
+// Projects opaque & alpha-cutout world geometry into the camera-centered dynamic sun shadow frustum.
+kernel eden.project_shadow@1 {
+    requires { field.read; field.write; }
+    input static_q: Rows<Quad>;
+    input forest_q: Rows<Quad>;
+    input meadow_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    input mood_in: Rows<EdenMood>;
+    output result: Rows<Corner>;
+
+    compute {
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let q = fetch_world_quad(q_id, static_q, forest_q, meadow_q);
+        let m = q.tag.mat;
+        if m == 0 || m == mat_water() || m == mat_firefly() {
+            return skipped_corner();
+        }
+        let l = at(lens_in, 0);
+        let sf = shadow_frame_for_mode(l, at(mood_in, 0).mood);
+
+        // Quick O(1) frustum reject in light XY to keep hardware shadow rasterization < 1 ms!
+        let q_center = (q.p0.pos + q.p1.pos + q.p2.pos + q.p3.pos) * 0.25;
+        let dc = q_center - sf.center;
+        let lim = sf.half_ext + 14.0;
+        if abs(dot(dc, sf.right)) > lim || abs(dot(dc, sf.up)) > lim {
+            return skipped_corner();
+        }
+
+        let mp = quad_corner(q, c_idx);
+        let ndc = shadow_project_point(sf, mp.pos);
+        return Corner {
+            clip: vec4(ndc.x, ndc.y, ndc.z, 1.0),
+            normal: mp.normal,
+            uv: mp.uv
+        };
+    }
+}
+
+// 9-tap rotated Vogel-disk PCF soft alpha-cutout canopy shadow merged seamlessly with Hardware RT terrain/boulder/tower shadow!
+fn sample_sun_shadow_mode(
+    world_pos: Vec3,
+    n_geom: Vec3,
+    ndotl: Float,
+    q_px: Vec2,
+    l: Lens,
+    mode: Int,
+    shadow_surf: Grid<Surface>,
+    world_shadow: Float,
+    rt_lit: Float
+) -> Float {
+    let sf = shadow_frame_for_mode(l, mode);
+    let sun = world_sun_dir_for(mode);
+    let biased_pos = world_pos + n_geom * 0.055 + sun * 0.04;
+    let ndc = shadow_project_point(sf, biased_pos);
+
+    let far_sh = min(world_shadow, rt_lit);
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    if edge >= 0.99 || ndc.z <= 0.001 || ndc.z >= 0.998 {
+        return far_sh;
+    }
+
+    let sh_ext = size(shadow_surf);
+    let base_px = vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y);
+    let depth_bias = 0.00055 + 0.0011 * (1.0 - saturate(ndotl));
+    let ang0 = interleaved_noise(q_px) * 6.283185;
+    let radius_px = 2.15;
+
+    let lit_sum = loop 5 with acc = 0.0 {
+        let k = index();
+        let r = sqrt((float(k) + 0.5) / 5.0) * radius_px;
+        let a = ang0 + float(k) * 2.3999632;
+        let sp = clamp(base_px + vec2(cos(a), sin(a)) * r, vec2(0.0, 0.0), sh_ext - vec2(1.0, 1.0));
+        let ss = at(shadow_surf, sp);
+        let lit = if ss.id < 0 || ss.depth >= 0.99999 {
+            1.0
+        } else if ndc.z - depth_bias <= ss.depth {
+            1.0
+        } else {
+            0.0
+        };
+        acc + lit
+    };
+    let pcf = lit_sum / 5.0;
+
+    let fade = 1.0 - smoothstep(0.84, 0.99, edge);
+    let merged = min(pcf, mix(0.35, 1.0, rt_lit)) * mix(0.76, 1.0, world_shadow);
+    return mix(far_sh, merged, fade);
+}

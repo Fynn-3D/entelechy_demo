@@ -1,0 +1,415 @@
+// Multi-Species Botanical Tree Architecture & Watertight Pipe-Model Branching Law:
+//   Species 0: Spreading Ancient Oak (Quercus robur) — wide cauliflower sub-crowns & gnarled low limbs
+//   Species 1: Tall Columnar Hornbeam / Emergent Ash — tall narrow flame silhouette rising above canopy
+//   Species 2: Weeping Silver Birch (Betula pendula) — chalk-white forks gleaming inside cascading lace
+//   Species 3: Multi-Stem Riparian Willow / Alder — leaning multi-stool trunks & streamside tresses
+//   Species 4: Conical Layered Spruce / Pine — pointed needle spire with horizontal whorl steps
+use "random.entpkg";
+use "geometry.entpkg";
+use "world.ent";
+use "atlas.ent";
+
+struct TreeSpec {
+    root: Vec3;
+    height: Float;
+    crown_r: Float;
+    lean: Vec2;
+    species: Int;
+    is_shrub: Int;
+    seed: Int;
+    valid: Bool;
+}
+
+fn species_atlas_tile(species: Int, k_seed: Int) -> Int {
+    return if species == 0 {
+        0 // Lobed Oak micro-cluster
+    } else if species == 1 {
+        if (k_seed & 1) == 0 { 0 } else { 2 }
+    } else if species == 2 {
+        1 // Lacy Weeping Birch whip
+    } else if species == 3 {
+        2 // Cascading Willow/Alder shoot
+    } else {
+        3 // Conifer needle whorl
+    };
+}
+
+fn species_bark_mat(species: Int) -> Int {
+    return if species == 2 { mat_bark_birch() } else { mat_bark_dark() };
+}
+
+fn trunk_spine_pos(spec: TreeSpec, s: Float, t: Float, breeze: Float) -> Vec3 {
+    let h = spec.height;
+    let ph1 = hash1(spec.seed + 11, 311) * 6.283185;
+    let ph2 = hash1(spec.seed + 13, 311) * 6.283185;
+
+    let crook_amp = if spec.species == 0 {
+        h * 0.052
+    } else if spec.species == 3 {
+        h * 0.068
+    } else if spec.species == 4 {
+        h * 0.012
+    } else {
+        h * 0.028
+    };
+    let crook_x = (sin(s * 2.9 + ph1) * 0.78 + sin(s * 5.7 + ph2) * 0.22) * crook_amp * smoothstep(0.02, 0.30, s);
+    let crook_z = (cos(s * 2.6 + ph2) * 0.78 + cos(s * 5.3 + ph1) * 0.22) * crook_amp * smoothstep(0.02, 0.30, s);
+
+    let lean_curve = safe_pow(s, if spec.species == 3 { 0.88 } else { 1.22 });
+    let w_sway = world_wind(spec.root + vec3(0.0, h * 0.7, 0.0), t, breeze) * (s * s * 0.35);
+
+    // Keep trunk apex safely INSIDE the top foliage crown (`0.72h..0.85h`) — NEVER poking out as a bare pole!
+    let top_reach = if spec.species == 0 {
+        0.72
+    } else if spec.species == 3 {
+        0.74
+    } else if spec.species == 2 {
+        0.80
+    } else {
+        0.85
+    };
+    return spec.root + vec3(spec.lean.x * lean_curve + crook_x, s * h * top_reach, spec.lean.y * lean_curve + crook_z) + w_sway;
+}
+
+fn trunk_spine_tan(spec: TreeSpec, s: Float, t: Float, breeze: Float) -> Vec3 {
+    let e = 0.02;
+    let a = trunk_spine_pos(spec, max(s - e, 0.0), t, breeze);
+    let b = trunk_spine_pos(spec, min(s + e, 1.0), t, breeze);
+    return b - a;
+}
+
+fn trunk_radius_at(spec: TreeSpec, s: Float, angle: Float) -> Float {
+    let base_r = if spec.is_shrub != 0 {
+        spec.height * 0.020
+    } else if spec.species == 0 {
+        spec.height * 0.038 // Stout ancient oak trunk
+    } else if spec.species == 1 {
+        spec.height * 0.024 // Tall columnar hornbeam/ash
+    } else if spec.species == 2 {
+        spec.height * 0.017 // Slender silver birch
+    } else if spec.species == 3 {
+        spec.height * 0.023 // Riparian alder/willow
+    } else {
+        spec.height * 0.022 // Conifer mast
+    };
+
+    let ph = hash1(spec.seed + 19, 311) * 6.283185;
+    let flute = 0.58 + 0.42 * cos(angle * 4.0 + ph) + 0.18 * cos(angle * 7.0 - ph);
+    let buttress = exp(-s * 14.0) * (if spec.species == 0 || spec.species == 1 { 0.65 } else { 0.38 }) * flute;
+    let taper = mix(1.0, 0.08, safe_pow(s, if spec.species == 0 { 0.72 } else { 0.85 }));
+    return base_r * (taper + buttress);
+}
+
+struct BezierSeg {
+    p0: Vec3;
+    p1: Vec3;
+    p2: Vec3;
+    p3: Vec3;
+}
+
+fn bough1_controls(spec: TreeSpec, bough_id: Int, t: Float, breeze: Float) -> BezierSeg {
+    let b_seed = spec.seed + bough_id * 73 + 101;
+    let h1 = hash1(b_seed + 1, 317);
+    let h2 = hash1(b_seed + 2, 317);
+    let h3 = hash1(b_seed + 3, 317);
+
+    let is_basal_stem = (spec.species == 3 && bough_id < 2)
+        || (spec.species == 2 && bough_id == 0 && (spec.seed & 1) == 1)
+        || (spec.is_shrub != 0 && bough_id < 3);
+
+    let attach_s = if is_basal_stem {
+        0.03 + float(bough_id) * 0.04
+    } else if spec.species == 0 {
+        0.34 + float(bough_id) / 5.5 * 0.50 + (h1 - 0.5) * 0.05
+    } else if spec.species == 4 {
+        0.24 + float(bough_id) / 5.5 * 0.66
+    } else {
+        0.36 + float(bough_id) / 5.5 * 0.52 + (h1 - 0.5) * 0.05
+    };
+
+    let p0 = trunk_spine_pos(spec, clamp(attach_s, 0.02, 0.94), t, breeze);
+    let az = float(bough_id) * 2.399963 + float(spec.seed % 37) * 0.41 + (h2 - 0.5) * 0.36;
+    let out_dir = vec3(cos(az), 0.0, sin(az));
+    let side_dir = vec3(-sin(az), 0.0, cos(az));
+
+    let reach = if is_basal_stem {
+        spec.crown_r * (0.68 + 0.25 * h3)
+    } else if spec.species == 4 {
+        // Crisp conical taper from wide bottom spruce whorls up to narrow top whorl!
+        spec.crown_r * mix(1.02, 0.26, float(bough_id) / 5.5) * (0.88 + 0.22 * h3)
+    } else if spec.species == 1 {
+        // Tall columnar hornbeam/ash: ascending fastigiate limbs stay compact horizontally!
+        spec.crown_r * mix(0.88, 0.52, float(bough_id) / 5.5) * (0.85 + 0.28 * h3)
+    } else {
+        spec.crown_r * mix(0.92, 0.58, float(bough_id) / 5.5) * (0.82 + 0.32 * h3)
+    };
+
+    let rise = if is_basal_stem {
+        spec.height * (0.54 + 0.20 * h1)
+    } else if spec.species == 0 {
+        spec.height * mix(0.08, 0.30, float(bough_id) / 5.0)
+    } else if spec.species == 1 {
+        // Fastigiate ascending limbs (`45..65 deg` upward!)
+        spec.height * mix(0.22, 0.38, float(bough_id) / 5.0)
+    } else if spec.species == 2 {
+        spec.height * (0.22 + 0.14 * h1)
+    } else if spec.species == 3 {
+        spec.height * mix(0.05, 0.22, float(bough_id) / 5.0)
+    } else {
+        spec.height * mix(-0.04, 0.08, float(bough_id) / 5.0)
+    };
+
+    let elbow_side = (h3 - 0.5) * reach * (if spec.species == 0 { 0.36 } else { 0.20 });
+    let elbow_dip = if spec.species == 0 { -reach * 0.08 } else if spec.species == 4 { -reach * 0.14 } else { 0.04 * reach };
+    let tip_droop = if spec.species == 2 { -spec.height * 0.08 } else if spec.species == 3 { -spec.height * 0.04 } else { 0.0 };
+
+    let p1 = p0 + out_dir * (reach * 0.32) + side_dir * (elbow_side * 0.55) + vec3(0.0, rise * 0.50 + 0.10, 0.0);
+    let p2 = p0 + out_dir * (reach * 0.72) - side_dir * (elbow_side * 0.45) + vec3(0.0, rise * 0.86 + elbow_dip, 0.0);
+    let w_tip = world_wind(p0 + out_dir * reach, t, breeze) * 0.72;
+    let p3 = p0 + out_dir * reach + side_dir * (elbow_side * 0.20) + vec3(0.0, rise + tip_droop, 0.0) + w_tip;
+    return BezierSeg { p0: p0, p1: p1, p2: p2, p3: p3 };
+}
+
+fn bough1_curve(spec: TreeSpec, bough_id: Int, u: Float, t: Float, breeze: Float) -> Vec3 {
+    let seg = bough1_controls(spec, bough_id, t, breeze);
+    return bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u);
+}
+
+fn bough1_tan(spec: TreeSpec, bough_id: Int, u: Float, t: Float, breeze: Float) -> Vec3 {
+    let seg = bough1_controls(spec, bough_id, t, breeze);
+    return bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u);
+}
+
+fn bough1_radius(spec: TreeSpec, bough_id: Int, u: Float) -> Float {
+    let is_basal_stem = (spec.species == 3 && bough_id < 2)
+        || (spec.species == 2 && bough_id == 0 && (spec.seed & 1) == 1)
+        || (spec.is_shrub != 0 && bough_id < 3);
+    let r0 = if is_basal_stem {
+        spec.height * 0.017
+    } else if spec.species == 0 {
+        spec.height * mix(0.019, 0.011, float(bough_id) / 5.0)
+    } else {
+        spec.height * mix(0.013, 0.008, float(bough_id) / 5.0)
+    };
+    // Swollen natural branch collar where bough meets the trunk!
+    let collar = 1.0 + exp(-u * 18.0) * 0.38;
+    return mix(r0, 0.007, safe_pow(u, 0.74)) * collar;
+}
+
+fn bough2_controls(spec: TreeSpec, sub_id: Int, t: Float, breeze: Float) -> BezierSeg {
+    let bough_id = sub_id % 6;
+    let fork_k = sub_id / 6;
+    let s_seed = spec.seed + sub_id * 43 + 509;
+    let h1 = hash1(s_seed + 1, 331);
+    let h2 = hash1(s_seed + 2, 331);
+
+    let attach_u = if fork_k == 0 { 0.45 + h1 * 0.12 } else if fork_k == 1 { 0.70 + h1 * 0.12 } else { 0.88 };
+    let b1 = bough1_controls(spec, bough_id, t, breeze);
+    let p0 = bezier3(b1.p0, b1.p1, b1.p2, b1.p3, attach_u);
+    let parent_dir = safe_norm(bezier3_tangent(b1.p0, b1.p1, b1.p2, b1.p3, attach_u), vec3(0.0, 1.0, 0.0));
+    let side_perp = safe_norm(cross(parent_dir, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
+
+    let side_sign = if fork_k == 0 { -1.0 } else if fork_k == 1 { 1.0 } else { (h2 - 0.5) * 1.4 };
+    let sub_len = spec.crown_r * (0.28 + 0.16 * h2);
+    let vert_bias = if spec.species == 2 {
+        -0.42 - 0.22 * h1
+    } else if spec.species == 3 {
+        -0.12 + 0.20 * h1
+    } else if spec.species == 4 {
+        0.05
+    } else {
+        0.26 + 0.25 * h1
+    };
+
+    let fork_dir = safe_norm(parent_dir * 0.72 + side_perp * (side_sign * 0.58) + vec3(0.0, vert_bias, 0.0), vec3(0.0, 1.0, 0.0));
+    let w_sub = world_wind(p0 + fork_dir * sub_len, t, breeze) * 1.1;
+    let p1 = p0 + parent_dir * (sub_len * 0.28) + side_perp * (side_sign * sub_len * 0.16) + vec3(0.0, sub_len * 0.10, 0.0);
+    let p2 = p0 + fork_dir * (sub_len * 0.68) + w_sub * 0.45;
+    let p3 = p0 + fork_dir * sub_len + vec3(0.0, (if spec.species == 2 { -0.18 } else { 0.06 }) * sub_len, 0.0) + w_sub;
+    return BezierSeg { p0: p0, p1: p1, p2: p2, p3: p3 };
+}
+
+fn bough2_curve(spec: TreeSpec, sub_id: Int, u: Float, t: Float, breeze: Float) -> Vec3 {
+    let seg = bough2_controls(spec, sub_id, t, breeze);
+    return bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u);
+}
+
+fn bough2_tan(spec: TreeSpec, sub_id: Int, u: Float, t: Float, breeze: Float) -> Vec3 {
+    let seg = bough2_controls(spec, sub_id, t, breeze);
+    return bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u);
+}
+
+// 100% Watertight Continuous-Tangent Bark Tube!
+fn bark_tube_quad(
+    spec: TreeSpec,
+    p0: Vec3,
+    p1: Vec3,
+    tan0: Vec3,
+    tan1: Vec3,
+    r0: Float,
+    r1: Float,
+    side: Int,
+    sides: Int,
+    s0: Float,
+    s1: Float,
+    is_trunk: Bool,
+    seed_off: Int
+) -> Quad {
+    let f0 = frame_along(p0, tan0, vec3(1.0, 0.0, 0.0));
+    let f1 = frame_along(p1, tan1, vec3(1.0, 0.0, 0.0));
+    let a0 = float(side) / float(sides) * 6.283185;
+    let a1 = float(side + 1) / float(sides) * 6.283185;
+
+    let rr0_a = if is_trunk { trunk_radius_at(spec, s0, a0) } else { r0 };
+    let rr0_b = if is_trunk { trunk_radius_at(spec, s0, a1) } else { r0 };
+    let rr1_a = if is_trunk { trunk_radius_at(spec, s1, a0) } else { r1 };
+    let rr1_b = if is_trunk { trunk_radius_at(spec, s1, a1) } else { r1 };
+
+    let d00 = f0.normal * cos(a0) + f0.binormal * sin(a0);
+    let d01 = f0.normal * cos(a1) + f0.binormal * sin(a1);
+    let d10 = f1.normal * cos(a0) + f1.binormal * sin(a0);
+    let d11 = f1.normal * cos(a1) + f1.binormal * sin(a1);
+
+    let mat_b = species_bark_mat(spec.species);
+    let extra_code = if spec.species == 4 { 2.0 } else { 1.0 };
+    let s_uv = uv_solid(vec2(0.5, 0.5));
+    return make_smooth_quad(
+        p0 + d00 * rr0_a, p0 + d01 * rr0_b,
+        p1 + d11 * rr1_b, p1 + d10 * rr1_a,
+        d00, d01, d11, d10,
+        s_uv, s_uv, s_uv, s_uv,
+        QuadTag { mat: mat_b, seed: spec.seed + seed_off, tint: s0, extra: extra_code }
+    );
+}
+
+// Lush, Full, Multi-Species Sub-Crown Foliage Dome Anchored to Core Spine & Branch Forks!
+fn branch_foliage_quad(
+    world_map: Grid<Vec4>,
+    spec: TreeSpec,
+    pad_id: Int,
+    pad_count: Int,
+    leaf_id: Int,
+    leaves_per_pad: Int,
+    spray_scale: Float,
+    eye: Vec3,
+    t: Float,
+    breeze: Float
+) -> Quad {
+    let sun = world_sun_dir();
+    let crown_mid = spec.root + vec3(spec.lean.x * 0.7, spec.height * 0.62, spec.lean.y * 0.7);
+    let u_cone = float(pad_id) / float(max(pad_count - 1, 1));
+    let is_valley = pad_count <= 12;
+    let core_count = if is_valley { max(pad_count * 5 / 12, 2) } else { max(pad_count / 3, 1) };
+
+    // Conifers spiral continuously along 0.24h..1.00h so whorls overlap shingle-style (ZERO pagoda gaps!);
+    // Broadleaves combine inner core spine pads (`pad_id < core_count`) with outer Order-2 branch-fork pads!
+    let anchor = if spec.species == 4 {
+        let s_cone = mix(0.24, 1.0, u_cone);
+        let top_lift = max(s_cone - 0.80, 0.0) / 0.20 * spec.height * 0.14;
+        let spiral_az = float(pad_id) * 2.399963 + float(spec.seed % 19) * 0.3;
+        let spiral_off = vec3(cos(spiral_az), 0.0, sin(spiral_az))
+            * (spec.crown_r * mix(0.32, 0.02, safe_pow(u_cone, 0.85)));
+        trunk_spine_pos(spec, clamp(s_cone, 0.24, 1.0), t, breeze) + spiral_off + vec3(0.0, top_lift, 0.0)
+    } else if pad_id < core_count {
+        let u_core = if core_count > 1 { float(pad_id) / float(core_count - 1) } else { 1.0 };
+        let s_core = mix(if spec.species == 2 { 0.46 } else { 0.36 }, 1.0, u_core);
+        let c_az = float(pad_id) * 2.399963 + float(spec.seed % 17) * 0.4;
+        let lateral = if u_core < 0.85 {
+            vec3(cos(c_az), 0.0, sin(c_az)) * (spec.crown_r * 0.22)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+        trunk_spine_pos(spec, s_core, t, breeze) + lateral + vec3(0.0, spec.height * 0.10 * u_core, 0.0)
+    } else {
+        let outer_count = max(pad_count - core_count, 1);
+        let sub_id = ((pad_id - core_count) * 18) / outer_count;
+        bough2_curve(spec, sub_id % 18, if is_valley { 0.52 } else { 0.65 }, t, breeze)
+    };
+
+    let k_seed = spec.seed + pad_id * 137 + leaf_id * 19;
+    let h1 = hash1(k_seed + 1, 337);
+    let h2 = hash1(k_seed + 2, 337);
+    let h3 = hash1(k_seed + 3, 337);
+
+    let y_flat = if spec.species == 1 {
+        0.96
+    } else if spec.species == 2 {
+        0.95
+    } else if spec.species == 4 {
+        0.88
+    } else {
+        0.74
+    };
+
+    let pad_var = 0.88 + 0.28 * hash1(spec.seed + pad_id * 11, 347);
+    let valley_fill = if is_valley { 1.30 } else { 1.0 };
+    let pad_r = (if spec.species == 4 {
+        spec.crown_r * mix(0.84, 0.32, safe_pow(u_cone, 0.90))
+    } else if spec.species == 1 {
+        spec.crown_r * mix(0.84, 0.54, u_cone)
+    } else {
+        spec.crown_r * (if spec.species == 2 { 0.48 } else { 0.56 })
+    }) * pad_var * valley_fill;
+
+    let shell_u = float(leaf_id) / float(max(leaves_per_pad - 1, 1));
+    let rad = pad_r * mix(0.28, 1.04, safe_pow(shell_u, 0.55));
+    let theta = float(leaf_id) * 2.399963 + h1 * 1.2;
+    let cos_p = 1.0 - 2.0 * fract(h2 + float(leaf_id) * 0.618034);
+    let sin_p = sqrt(max(1.0 - cos_p * cos_p, 0.0));
+
+    let local_off = vec3(
+        sin_p * cos(theta) * rad,
+        (cos_p * y_flat + (if spec.species == 2 { -0.18 } else { 0.08 })) * rad
+            + (if spec.species == 4 { (h2 - 0.5) * spec.height * 0.11 } else { 0.0 }),
+        sin_p * sin(theta) * rad
+    );
+    let flutter = world_wind(anchor + local_off, t, breeze) * (0.35 + 0.45 * shell_u);
+    let pos = anchor + local_off + flutter;
+
+    if pos.y < sample_world(world_map, pos.xz).x + 0.10 {
+        return empty_quad();
+    }
+
+    // Camera-blended volumetric card basis (48% toward eye + 52% dome outward) eliminates paper-thin edge-on curtains!
+    let to_eye = safe_norm(eye - pos, vec3(0.0, 0.0, 1.0));
+    let dome_out = safe_norm(local_off + (pos - crown_mid) * 0.45, vec3(0.0, 1.0, 0.0));
+    let card_n = safe_norm(mix(dome_out, to_eye, 0.48), to_eye);
+    let world_ref = vec3(sin(h3 * 6.28) * 0.42, 1.0, cos(h3 * 6.28) * 0.42);
+    let tang1 = safe_norm(cross(world_ref, card_n), vec3(1.0, 0.0, 0.0));
+    let tang2 = if spec.species == 2 {
+        safe_norm(mix(cross(card_n, tang1), vec3(0.0, -1.0, 0.0), 0.45), vec3(0.0, -1.0, 0.0))
+    } else {
+        safe_norm(cross(card_n, tang1), vec3(0.0, 1.0, 0.0))
+    };
+
+    let sz = spray_scale * (0.86 + 0.36 * h3);
+
+    let pad_n = safe_norm(vec3(local_off.x, local_off.y / max(y_flat, 0.35) + 0.10, local_off.z), vec3(0.0, 1.0, 0.0));
+    let crown_n = safe_norm(pos - crown_mid, vec3(0.0, 1.0, 0.0));
+    let shade_n = safe_norm(mix(pad_n, crown_n, 0.45), vec3(0.0, 1.0, 0.0));
+
+    let height_in_crown = saturate((pos.y - (crown_mid.y - spec.height * 0.32)) / max(spec.height * 0.62, 0.5));
+    let pad_top = saturate(pad_n.y * 0.52 + 0.48);
+    let sun_expose = saturate(dot(shade_n, sun) * 0.52 + 0.48) * mix(0.45, 1.0, pad_top * 0.65 + height_in_crown * 0.35);
+    let tier_ao = clamp(mix(0.38, 1.0, pad_top * 0.50 + shell_u * 0.25 + height_in_crown * 0.25), 0.34, 1.0);
+
+    let tile_id = species_atlas_tile(spec.species, k_seed);
+    let flip_u = if (leaf_id & 1) == 0 { 0.0 } else { 1.0 };
+    return make_smooth_quad(
+        pos - tang1 * sz - tang2 * sz,
+        pos + tang1 * sz - tang2 * sz,
+        pos + tang1 * sz + tang2 * sz,
+        pos - tang1 * sz + tang2 * sz,
+        shade_n, shade_n, shade_n, shade_n,
+        uv_tree_branchlet(tile_id, vec2(flip_u, 0.0)),
+        uv_tree_branchlet(tile_id, vec2(1.0 - flip_u, 0.0)),
+        uv_tree_branchlet(tile_id, vec2(1.0 - flip_u, 1.0)),
+        uv_tree_branchlet(tile_id, vec2(flip_u, 1.0)),
+        QuadTag {
+            mat: mat_canopy_leaf(),
+            seed: spec.seed * 7 + spec.species,
+            tint: sun_expose,
+            extra: tier_ao
+        }
+    );
+}

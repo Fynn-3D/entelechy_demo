@@ -1,0 +1,21 @@
+# Smoke & biome-preset verification for Eden Continuous Woodland Creek & Wildflower Valley
+scene ../scene.esn
+window 320 180
+frame 0.0
+expect count faces.result = 530720
+expect cam.result[0].distance > 3.0
+
+# Jump to Preset 3 (Open Rolling Wildflower Valley & Distant Tower) via key '3' (ASCII 51)
+key 51 down
+frame 0.05
+key 51 up
+frame 0.10 to 0.50 every 0.10
+expect cam.result[0].preset = 2
+expect cam.result[0].distance > 5.0
+
+# Toggle Continuous Creek-to-Hilltop Walkthrough via key '6' (ASCII 54)
+key 54 down
+frame 0.55
+key 54 up
+frame 0.60
+expect cam.result[0].auto_drift = 1

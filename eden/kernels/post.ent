@@ -1,0 +1,102 @@
+// Eden mood-reactive bloom extraction & AgX filmic grade (uses `rt_cinema.entpkg` for `sanitize_hdr` & TAA!).
+use "random.entpkg";
+use "geometry.entpkg";
+use "image.entpkg";
+use "orbit_camera.entpkg";
+use "rt_cinema.entpkg";
+use "world.ent";
+
+fn clean_vec4(c: Vec4) -> Vec4 {
+    return rt_clean_hdr4(c, 265.0);
+}
+
+kernel eden.bright_pass@1 {
+    requires { field.read; field.write; input.read; }
+    input source: Image;
+    input mood_in: Rows<EdenMood>;
+    param threshold: Float = 2.95;
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let src_sz = size(source);
+        let dst_sz = max(domain(), vec2(1.0, 1.0));
+        let uv = (q + 0.5) / dst_sz * src_sz;
+        let c = clean_vec4(at_linear(source, uv)).xyz;
+        let em = at(mood_in, 0);
+        let eff_th = if em.mood == 2 { 1.10 } else if em.mood == 1 { 1.85 } else if em.mood == 3 { 1.75 } else { threshold };
+        let lum = max(max(c.x, c.y), c.z);
+        let soft = max(lum - eff_th, 0.0) / max(lum, 0.0001);
+        return vec4(c * (soft * 0.52), 1.0);
+    }
+}
+
+kernel eden.grade@1 {
+    requires { field.read; field.write; time.read; }
+    input hdr: Image;
+    input soft_dof: Image;
+    input bloom: Image;
+    input camera: Rows<OrbitCamera>;
+    input mood_in: Rows<EdenMood>;
+    param exposure: Float = 1.12;
+    param bloom_amount: Float = 0.14;
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let ext = size(hdr);
+        let ndc = (q + 0.5) / ext * 2.0 - 1.0;
+        let r_len = length(ndc);
+        let em = at(mood_in, 0);
+        let t = time();
+
+        // Delicate refractive optical shimmer when launching a 3D Genesis Bloom Wave (`Space`)!
+        let dt_p = if em.pulse_t >= 0.0 { max(t - em.pulse_t, 0.0) } else { 99.0 };
+        let shock = if dt_p < 0.72 { exp(-abs(r_len - dt_p * 2.3) * 14.0) * (1.0 - dt_p / 0.72) } else { 0.0 };
+        let q_w = clamp(q + (ndc / max(r_len, 0.001)) * (shock * 11.0), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+
+        let c_sharp = clean_vec4(at(hdr, q_w));
+        let depth = c_sharp.w;
+        let cam = at(camera, 0);
+
+        let near_coc = smoothstep(2.15, 0.55, depth) * 0.90;
+        let far_coc = smoothstep(148.0, 218.0, depth) * 0.22;
+        let uv_soft = (q_w + 0.5) / ext * size(soft_dof);
+        let c_soft = clean_vec4(at_linear(soft_dof, uv_soft));
+        let fg_bleed = smoothstep(2.15, 0.70, c_soft.w) * 0.52 * smoothstep(2.4, 6.0, depth);
+        let blur_w = clamp(max(max(near_coc, fg_bleed), far_coc), 0.0, 0.90);
+        let focused = mix(c_sharp.xyz, c_soft.xyz, blur_w);
+
+        let uv_b = (q_w + 0.5) / ext * size(bloom);
+        let b_col = clean_vec4(at_linear(bloom, uv_b)).xyz;
+
+        let mood_exp = if em.mood == 2 { exposure * 1.48 } else if em.mood == 1 { exposure * 1.08 } else if em.mood == 3 { exposure * 1.24 } else { exposure };
+        let mood_bloom = if em.mood == 2 { bloom_amount * 2.4 } else if em.mood == 1 { bloom_amount * 1.85 } else if em.mood == 3 { bloom_amount * 1.5 } else { bloom_amount };
+        let wave_halo = vec3(0.45, 1.55, 0.95) * (shock * 0.28);
+        let linear_hdr = (focused + b_col * mood_bloom + wave_halo) * mood_exp;
+        let far_soft = 1.0 - smoothstep(42.0, 115.0, depth) * 0.78;
+        let crisp = tone_sharpened(hdr, q_w, linear_hdr, 0.28 * (1.0 - blur_w) * far_soft);
+        let mapped = agx(crisp);
+
+        let sh_tint = if em.mood == 2 {
+            vec3(0.88, 0.95, 1.08)
+        } else if em.mood == 1 {
+            vec3(0.95, 0.94, 1.02)
+        } else if em.mood == 3 {
+            vec3(0.90, 0.95, 1.05)
+        } else {
+            vec3(0.94, 0.98, 1.03)
+        };
+        let hi_tint = if em.mood == 1 {
+            vec3(1.08, 1.01, 0.90)
+        } else if em.mood == 2 {
+            vec3(0.96, 1.04, 1.06)
+        } else {
+            vec3(1.03, 1.01, 0.96)
+        };
+        let graded = tone_warmth(mapped, if em.mood == 2 { 1.15 } else { 1.11 }, 0.09, sh_tint, hi_tint);
+        let vig = 1.0 - clamp(dot(ndc, ndc) * 0.085, 0.0, 0.16);
+        let grain = (interleaved_noise(q) - 0.5) * 0.007;
+        return vec4(saturate(graded * vig + grain), 1.0);
+    }
+}

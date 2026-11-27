@@ -1,0 +1,235 @@
+// Phase 5 Spatial Procedural Nature Soundscape (`audio.entpkg` + `audio.paced@1`):
+//   1. Stereo-panned babbling woodland creek & hero-boulder riffles (attenuates naturally on open hills)
+//   2. Elevation- & gust-reactive hillside meadow wind & shaded canopy leaf rustle synced to `world_wind`
+//   3. Sparse distant European woodland songbirds echoing softly across the valley
+// Press `M` (ASCII 77) to toggle audio mute cleanly at runtime.
+use "random.entpkg";
+use "geometry.entpkg";
+use "audio.entpkg";
+use "world.ent";
+
+struct SoundState {
+    muted: Int;
+    prev_key: Int;
+}
+
+kernel eden.sound_start@1 {
+    requires { field.write; }
+    output result: Rows<SoundState>;
+
+    compute {
+        return SoundState { muted: 0, prev_key: 0 };
+    }
+}
+
+kernel eden.sound_step@1 {
+    requires { field.read; field.write; input.read; }
+    input previous: Rows<SoundState>;
+    output result: Rows<SoundState>;
+
+    compute {
+        let prev = at(previous, 0);
+        let down = if key(77) { 1 } else { 0 };
+        let next_muted = if down == 1 && prev.prev_key == 0 { 1 - prev.muted } else { prev.muted };
+        return SoundState { muted: next_muted, prev_key: down };
+    }
+}
+
+// Smooth band-weighted nature noise (never harsh white hiss) using `audio.entpkg` `soft_noise`.
+fn creek_channel(t: Float, seed_off: Int, riffle_boost: Float) -> Float {
+    let gurgle1 = 0.55 + 0.45 * soft_noise(t * 2.4, 311 + seed_off);
+    let gurgle2 = 0.50 + 0.50 * soft_noise(t * 5.8, 337 + seed_off);
+    let trickle = 0.45 + 0.55 * soft_noise(t * 11.5, 353 + seed_off);
+
+    let low_flow = soft_noise(t * 165.0, 401 + seed_off) * 0.44
+        + soft_noise(t * 310.0, 409 + seed_off) * 0.30;
+    let mid_babble = (soft_noise(t * 720.0, 419 + seed_off) * 0.24
+        + soft_noise(t * 1240.0, 431 + seed_off) * 0.16) * gurgle1;
+    let hi_sparkle = (soft_noise(t * 2250.0, 443 + seed_off) * 0.11
+        + soft_noise(t * 3650.0, 457 + seed_off) * 0.06) * gurgle2 * trickle * (1.0 + riffle_boost * 0.65);
+
+    // Subtle resonant water bubble blips (`380..760 Hz` short liquid drops)
+    let drop_slot = floor(t * 6.5 + float(seed_off) * 0.13);
+    let dh1 = hash1(int(drop_slot) * 19 + seed_off, 463);
+    let dh2 = hash1(int(drop_slot) * 23 + seed_off, 467);
+    let dt = fract(t * 6.5 + float(seed_off) * 0.13) / 6.5;
+    let drop_env = if dh1 > 0.62 { exp(-dt * 42.0) * smoothstep(0.0, 0.004, dt) } else { 0.0 };
+    let drop_f = 420.0 + dh2 * 440.0 + dt * 900.0;
+    let bubble = sin(tau() * fract(drop_f * dt)) * drop_env * 0.065;
+
+    return (low_flow + mid_babble + hi_sparkle) * 0.42 + bubble;
+}
+
+fn wind_channel(t: Float, seed_off: Int, gust_env: Float, open_hill: Float) -> Float {
+    let slow_mod = 0.65 + 0.35 * soft_noise(t * 0.45, 503 + seed_off);
+    // Warm low hill wind (`95..260 Hz`) + airy grass/leaf rustle (`650..1800 Hz`)
+    let hill_air = soft_noise(t * 95.0, 521 + seed_off) * 0.48
+        + soft_noise(t * 195.0, 541 + seed_off) * 0.30
+        + soft_noise(t * 420.0, 557 + seed_off) * 0.16;
+    let leaf_rustle = (soft_noise(t * 880.0, 569 + seed_off) * 0.15
+        + soft_noise(t * 1720.0, 587 + seed_off) * 0.09) * (0.55 + 0.45 * soft_noise(t * 3.1, 593 + seed_off));
+    let mix_air = mix(hill_air * 0.42 + leaf_rustle * 0.85, hill_air * 0.92 + leaf_rustle * 0.55, open_hill);
+    return mix_air * gust_env * slow_mod * 0.45;
+}
+
+// Distant European woodland bird call (soft blackbird/robin melodic two-note chirp in sparse time slots).
+fn bird_stereo(t: Float) -> Vec2 {
+    let slot_dur = 5.4;
+    let slot = floor(t / slot_dur);
+    let local_t = t - slot * slot_dur;
+    let s_id = int(slot);
+    let h1 = hash1(s_id * 31 + 1, 613);
+    let h2 = hash1(s_id * 31 + 2, 613);
+    let h3 = hash1(s_id * 31 + 3, 613);
+    if h1 < 0.48 {
+        return vec2(0.0, 0.0);
+    }
+
+    let start = 0.6 + h2 * 2.2;
+    let u = local_t - start;
+    if u < 0.0 || u > 0.72 {
+        return vec2(0.0, 0.0);
+    }
+
+    // Two delicate melodic syllables with gentle downward/upward pitch glide
+    let f_base = 2450.0 + h3 * 1350.0;
+    let note1 = if u < 0.24 {
+        let e = smoothstep(0.0, 0.025, u) * exp(-max(u - 0.025, 0.0) * 14.0);
+        let ph = glide_cycles(f_base, f_base * (1.16 + 0.12 * h2), 0.18, true, u);
+        cycle(ph) * e
+    } else {
+        0.0
+    };
+    let u2 = u - 0.30;
+    let note2 = if u2 >= 0.0 && u2 < 0.36 {
+        let e = smoothstep(0.0, 0.028, u2) * exp(-max(u2 - 0.028, 0.0) * 10.5);
+        let ph = glide_cycles(f_base * 1.12, f_base * 0.86, 0.28, true, u2);
+        cycle(ph) * e * 0.82
+    } else {
+        0.0
+    };
+
+    let sig = (note1 + note2) * (0.042 + 0.025 * h2);
+    let pan = h3 * 0.78 - 0.39;
+    return vec2(sig * (0.5 - pan), sig * (0.5 + pan));
+}
+
+// Rolling stereo valley thunderclap following every Forked Storm Lightning Strike!
+fn eden_thunder_lr(t: Float, bolt_t: Float, bolt_seed: Int) -> Vec2 {
+    if bolt_t < 0.0 {
+        return vec2(0.0, 0.0);
+    }
+    let dt = t - bolt_t;
+    if dt < 0.04 || dt > 4.8 {
+        return vec2(0.0, 0.0);
+    }
+    let crack = exp(-max(dt - 0.05, 0.0) * 14.0) * 0.38;
+    let roll = smoothstep(0.04, 0.35, dt) * exp(-dt * 0.85) * (0.72 + 0.28 * sin(dt * 4.8 + float(bolt_seed)));
+    let n_l = soft_noise(t * 50.0, 911 + bolt_seed) * 0.65 + soft_noise(t * 145.0, 919) * 0.35;
+    let n_r = soft_noise(t * 54.0, 929 + bolt_seed) * 0.65 + soft_noise(t * 158.0, 937) * 0.35;
+    let sub = sin(tau() * fract(44.0 * t)) * 0.36;
+    let env = crack + roll * 0.56;
+    return vec2((n_l + sub) * env, (n_r + sub) * env);
+}
+
+// Celestial pentatonic harp/kalimba bloom chime synced to every `Space` Genesis Wave!
+fn genesis_chime_lr(t: Float, pulse_t: Float) -> Vec2 {
+    if pulse_t < 0.0 {
+        return vec2(0.0, 0.0);
+    }
+    let dt = t - pulse_t;
+    if dt < 0.0 || dt > 2.6 {
+        return vec2(0.0, 0.0);
+    }
+    let e0 = exp(-dt * 2.2) * smoothstep(0.0, 0.02, dt);
+    let e1 = if dt > 0.09 { exp(-(dt - 0.09) * 2.4) * smoothstep(0.0, 0.02, dt - 0.09) } else { 0.0 };
+    let e2 = if dt > 0.19 { exp(-(dt - 0.19) * 2.1) * smoothstep(0.0, 0.02, dt - 0.19) } else { 0.0 };
+    let n0 = sin(tau() * fract(293.66 * t)) * e0;
+    let n1 = sin(tau() * fract(440.00 * t)) * e1;
+    let n2 = sin(tau() * fract(587.33 * t)) * e2 + sin(tau() * fract(880.00 * t)) * e2 * 0.45;
+    let pad = sin(tau() * fract(146.83 * t)) * exp(-dt * 1.4) * 0.35;
+    return vec2((n0 * 0.6 + n1 * 0.4 + n2 * 0.5 + pad) * 0.24, (n0 * 0.4 + n1 * 0.6 + n2 * 0.55 + pad) * 0.24);
+}
+
+kernel eden.soundscape@1 {
+    requires { field.read; field.write; time.read; }
+    input clock: Clocks;
+    input samples: Rows<Float>;
+    input lens_in: Rows<Lens>;
+    input world_map: Grid<Vec4>;
+    input sound_state: Rows<SoundState>;
+    input mood_in: Rows<EdenMood>;
+    param sound_volume: Float = 0.62;
+    param breeze: Float = 1.0;
+    output result: Rows<Vec2>;
+
+    compute {
+        let block_len = at(samples, 0);
+        let st = at(sound_state, 0);
+        if st.muted != 0 || sound_volume <= 0.001 || block_len <= 0.0 {
+            return vec2(0.0, 0.0);
+        }
+
+        let i = element();
+        let n = at(clock, 0).n + long(i);
+        let sr = hz();
+        let wrap_n = long(sr * 3600.0);
+        let n_mod = n - (n / max(wrap_n, 1l)) * wrap_n;
+        let t = float(n_mod) / sr;
+
+        let l = at(lens_in, 0);
+        let em = at(mood_in, 0);
+        let wm = sample_world(world_map, l.eye.xz);
+        let csdf = wm.y;
+        let in_creek_reach = smoothstep(-36.0, -20.0, l.eye.z) * (1.0 - smoothstep(26.0, 40.0, l.eye.z));
+
+        let creek_dist = max(csdf, 0.0) + max(l.eye.y - 1.2, 0.0) * 1.4;
+        let creek_gain = in_creek_reach / (1.0 + creek_dist * 0.24 + creek_dist * creek_dist * 0.022);
+        let to_creek = safe_norm(vec3(creek_center_x(l.eye.z) - l.eye.x, 0.0, 0.0), vec3(0.0, 0.0, 0.0));
+        let creek_pan = clamp(dot(to_creek, l.right) * smoothstep(0.4, 3.5, abs(l.eye.x - creek_center_x(l.eye.z))), -0.68, 0.68);
+        let boulder_near = exp(-length(l.eye.xz - vec2(creek_center_x(12.78) + 0.36, 12.78)) * 0.28);
+
+        let cr_l = creek_channel(t, 0, boulder_near);
+        let cr_r = creek_channel(t, 41, boulder_near);
+        let creek_lr = vec2(cr_l * (0.58 - 0.36 * creek_pan), cr_r * (0.58 + 0.36 * creek_pan)) * creek_gain;
+
+        let eff_breeze = breeze * (if em.mood == 3 { 1.75 } else { 1.0 });
+        let w_vec = world_wind(l.eye, t, eff_breeze);
+        let gust_env = clamp(0.32 + length(w_vec) * 4.2, 0.18, 1.45);
+        let open_hill = smoothstep(0.6, 5.5, l.eye.y) * smoothstep(0.45, 0.92, wm.w);
+        let wind_gain = (0.36 + 0.58 * open_hill) * clamp(eff_breeze, 0.2, 2.2);
+        let wind_lr = vec2(
+            wind_channel(t, 0, gust_env, open_hill),
+            wind_channel(t, 29, gust_env, open_hill)
+        ) * wind_gain;
+
+        // Songbirds in Overcast/Golden Hour -> Soft Enchanted Night Crickets in Twilight -> Rain Patter + Thunder in Storm!
+        let bird_gain = if em.mood == 2 || em.mood == 3 { 0.08 } else { mix(0.85, 0.42, open_hill) };
+        let birds_lr = bird_stereo(t) * bird_gain;
+
+        let rain_lr = if em.mood == 3 {
+            let rl = soft_noise(t * 1450.0, 743) * 0.16 + soft_noise(t * 2850.0, 751) * 0.10;
+            let rr = soft_noise(t * 1510.0, 757) * 0.16 + soft_noise(t * 2920.0, 761) * 0.10;
+            vec2(rl, rr)
+        } else {
+            vec2(0.0, 0.0)
+        };
+        let night_lr = if em.mood == 2 {
+            let pulse_c = 0.5 + 0.5 * sin(t * 18.0);
+            let crk = sin(tau() * fract(4150.0 * t)) * pulse_c * (0.5 + 0.5 * sin(t * 1.3)) * 0.014;
+            let hum = sin(tau() * fract(110.0 * t)) * 0.032 + sin(tau() * fract(164.81 * t)) * 0.022;
+            vec2(crk + hum, crk * 0.8 + hum)
+        } else {
+            vec2(0.0, 0.0)
+        };
+
+        let thunder_lr = eden_thunder_lr(t, em.bolt_t, em.bolt_seed);
+        let chime_lr = genesis_chime_lr(t, em.pulse_t);
+
+        let mix_lr = (creek_lr + wind_lr + birds_lr + rain_lr + night_lr + thunder_lr + chime_lr) * sound_volume;
+        return vec2(
+            mix_lr.x / (1.0 + abs(mix_lr.x)),
+            mix_lr.y / (1.0 + abs(mix_lr.y))
+        );
+    }
+}

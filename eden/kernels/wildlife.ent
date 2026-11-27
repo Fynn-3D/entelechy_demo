@@ -1,0 +1,176 @@
+// ============================================================================
+// EDEN LIVING WILDLIFE, BIOLUMINESCENT FIREFLIES, FLOATING DANDELION PETALS,
+// SOARING WOODLAND SWALLOWS & LUMINOUS CRYSTALLINE FOREST SPIRIT LANTERN!
+//   Occupies `2,400` quads cleanly inside `meadow_quads@1` (keeps `faces.result = 530720` exact!):
+//     - 0 .. 47    : Luminous Crystalline Forest Spirit Lantern (faceted crystal + orbiting gold-emerald ring!)
+//     - 48 .. 143  : 24 Animated 3D Flapping Woodland Swallows / Valley Hawks circling hills & tower!
+//     - 144 .. 2399: 1,128 Real 3D Crossed Bioluminescent Fireflies / Golden Blossoms swirling on wind & Genesis Waves!
+// ============================================================================
+use "random.entpkg";
+use "geometry.entpkg";
+use "world.ent";
+use "atlas.ent";
+
+fn emit_spirit_lantern_at(center: Vec3, t: Float, qi: Int) -> Quad {
+    let s_uv = uv_solid(vec2(0.5, 0.5));
+    // 0 .. 23: Faceted Crystalline Octahedron / Double-Pyramid Spirit Core (`12` upper + `12` lower facets -> 24 quads!)
+    if qi < 24 {
+        let is_bot = qi >= 12;
+        let k = qi % 12;
+        let a0 = float(k) / 12.0 * 6.283185 + t * 0.75;
+        let a1 = float(k + 1) / 12.0 * 6.283185 + t * 0.75;
+        let r_mid = 0.145;
+        let h_tip = if is_bot { -0.24 } else { 0.24 };
+        let p0 = center + vec3(cos(a0) * r_mid, 0.0, sin(a0) * r_mid);
+        let p1 = center + vec3(cos(a1) * r_mid, 0.0, sin(a1) * r_mid);
+        let tip = center + vec3(0.0, h_tip, 0.0);
+        let tag = QuadTag { mat: mat_firefly(), seed: 9900 + qi, tint: 1.0, extra: 2.0 };
+        if is_bot {
+            return make_quad(p1, p0, tip, tip, s_uv, s_uv, s_uv, s_uv, tag);
+        }
+        return make_quad(p0, p1, tip, tip, s_uv, s_uv, s_uv, s_uv, tag);
+    }
+
+    // 24 .. 47: Orbiting Delicate Tilted Botanical Halo Ring (`24` thin glowing ring segments!)
+    let ri = qi - 24;
+    let a0 = float(ri) / 24.0 * 6.283185 - t * 1.15;
+    let a1 = float(ri + 1) / 24.0 * 6.283185 - t * 1.15;
+    let r_in = 0.255;
+    let r_out = 0.285;
+    let tilt = 0.42;
+    let ct = cos(tilt);
+    let st = sin(tilt);
+    let l0 = vec3(cos(a0) * r_in, sin(a0) * r_in * st, sin(a0) * r_in * ct);
+    let l1 = vec3(cos(a1) * r_in, sin(a1) * r_in * st, sin(a1) * r_in * ct);
+    let l2 = vec3(cos(a1) * r_out, sin(a1) * r_out * st, sin(a1) * r_out * ct);
+    let l3 = vec3(cos(a0) * r_out, sin(a0) * r_out * st, sin(a0) * r_out * ct);
+    let tag = QuadTag { mat: mat_firefly(), seed: 9950 + ri, tint: 0.72, extra: 2.0 };
+    return make_quad(center + l0, center + l1, center + l2, center + l3, s_uv, s_uv, s_uv, s_uv, tag);
+}
+
+// Emits quad `wi` (`0..2399`) of Eden's Living Wildlife & Spirit Ecosystem!
+fn emit_eden_wildlife_quad(
+    lens: Lens,
+    world_map: Grid<Vec4>,
+    em: EdenMood,
+    t: Float,
+    breeze: Float,
+    wi: Int
+) -> Quad {
+    // 0 .. 47: Floating Crystalline Forest Spirit Lantern (glows warmly in Twilight / Genesis Wave, subtle jewel in Day!)
+    if wi < 48 {
+        let show_sp = em.mood == 2 || em.pulse_active > 0.05 || em.mood == 1;
+        if !show_sp {
+            return empty_quad();
+        }
+        return emit_spirit_lantern_at(em.spirit_pos, t, wi);
+    }
+
+    // 48 .. 143: 24 Animated 3D Flapping Woodland Swallows & Valley Hawks (`24 x 4 = 96` quads!)
+    if wi < 144 {
+        let bi = wi - 48;
+        let bird_id = bi / 4;
+        let part = bi % 4; // 0 = left inner wing, 1 = left outer tip, 2 = right inner wing, 3 = right outer tip
+        let h1 = hash1(bird_id * 41 + 7, 733);
+        let h2 = hash1(bird_id * 41 + 19, 733);
+        let h3 = hash1(bird_id * 41 + 31, 733);
+
+        // Two natural flocks: 14 valley swallows circling over the wildflower hills & 10 hawks high near the steel tower!
+        let is_tower_flock = bird_id >= 14;
+        let ctr_xz = if is_tower_flock { vec2(-2.0, -142.0) } else { vec2(-6.0 + (h1 - 0.5) * 32.0, -68.0 + (h2 - 0.5) * 36.0) };
+        let rad = if is_tower_flock { 18.0 + h3 * 24.0 } else { 11.0 + h3 * 20.0 };
+        let spd = if is_tower_flock { 0.24 + h1 * 0.14 } else { 0.36 + h1 * 0.22 };
+        let dir_s = if (bird_id & 1) == 0 { 1.0 } else { -1.0 };
+        let ang = h2 * 6.283185 + t * spd * dir_s;
+        let alt = if is_tower_flock { 26.0 + h1 * 18.0 } else { 11.0 + h1 * 11.5 } + sin(ang * 2.0 + h3 * 6.28) * 1.8;
+
+        let pos = vec3(ctr_xz.x + cos(ang) * rad, alt, ctr_xz.y + sin(ang) * rad);
+        let fwd = normalize(vec3(-sin(ang) * dir_s, 0.0, cos(ang) * dir_s));
+        let rgt = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+        let up_v = vec3(0.0, 1.0, 0.0);
+
+        // Natural flapping cycles alternating with graceful thermal soaring glides!
+        let glide_m = smoothstep(0.15, 0.55, sin(t * 0.65 + h3 * 12.0));
+        let flap = sin(t * (7.2 + h1 * 3.0) + h2 * 15.0) * (0.35 + 0.65 * glide_m);
+        let span = if is_tower_flock { 0.72 + h3 * 0.28 } else { 0.38 + h3 * 0.18 };
+        let chord = span * 0.26;
+        let side_s = if part < 2 { -1.0 } else { 1.0 };
+        let is_outer = (part & 1) == 1;
+
+        let p_root = pos;
+        let p_mid = pos + rgt * (side_s * span * 0.52) + up_v * (flap * span * 0.22) - fwd * (chord * 0.25);
+        let p_tip = pos + rgt * (side_s * span) + up_v * (flap * span * 0.42 - span * 0.04) - fwd * (chord * 0.85);
+        let a = if is_outer { p_mid } else { p_root };
+        let b = if is_outer { p_tip } else { p_mid };
+        let c_a = if is_outer { chord * 0.65 } else { chord };
+        let c_b = if is_outer { chord * 0.18 } else { chord * 0.65 };
+
+        let s_uv = uv_solid(vec2(0.5, 0.5));
+        let tag = QuadTag { mat: mat_bird(), seed: 8800 + bird_id, tint: h1, extra: if is_tower_flock { 1.0 } else { 0.0 } };
+        return make_quad(
+            a + fwd * (c_a * 0.5), b + fwd * (c_b * 0.5),
+            b - fwd * (c_b * 0.5), a - fwd * (c_a * 0.5),
+            s_uv, s_uv, s_uv, s_uv, tag
+        );
+    }
+
+    // 144 .. 2399: 1,128 Real 3D Crossed Bioluminescent Fireflies & Sunlit Floating Meadow Blossoms!
+    let fi = wi - 144;
+    let fid = fi / 2; // 0..1127
+    let cross_k = fi % 2;
+
+    let h1 = hash1(fid * 67 + 11, 919);
+    let h2 = hash1(fid * 67 + 23, 919);
+    let h3 = hash1(fid * 67 + 41, 919);
+    let h4 = hash1(fid * 67 + 59, 919);
+
+    // Camera-anchored wrapping 3D cloud (`28m x 28m` around viewer so fireflies & blossoms always surround you!)
+    let raw_fwd = vec2(lens.ahead.x, lens.ahead.z);
+    let f_len = length(raw_fwd);
+    let fwd_xz = if f_len > 0.001 { raw_fwd / f_len } else { vec2(0.0, -1.0) };
+    let anchor = lens.eye.xz + fwd_xz * 9.5;
+    let span = 28.0;
+
+    let drift = vec2(t * (0.28 + h2 * 0.35) * breeze, -t * (0.18 + h3 * 0.25) * breeze);
+    let wx = anchor.x + mod((h1 * span + drift.x) - anchor.x + span * 0.5, span) - span * 0.5;
+    let wz = anchor.y + mod((h2 * span + drift.y) - anchor.y + span * 0.5, span) - span * 0.5;
+
+    let wm = sample_world(world_map, vec2(wx, wz));
+    let gh = max(wm.x, 0.0);
+
+    // Lift particles magically upward when an expanding Genesis Bloom Wave sweeps right past them!
+    let d_pulse = abs(length(vec3(wx, gh + 1.0, wz) - em.pulse_origin) - em.pulse_r);
+    let wave_lift = if em.pulse_active > 0.02 { exp(-d_pulse * 0.45) * 2.4 * em.pulse_active } else { 0.0 };
+
+    let bob = sin(t * (1.4 + h3 * 2.2) + h4 * 20.0) * 0.26;
+    let wy = gh + 0.35 + h4 * 2.85 + bob + wave_lift;
+    let pos = vec3(wx, wy, wz);
+
+    // Hide cleanly if too close to lens (`< 1.8m`) or too far (`> 26m`) so no oversized speck enters the near plane
+    let d_cam = length(pos - lens.eye);
+    let cam_fade = smoothstep(1.8, 3.4, d_cam) * smoothstep(26.0, 16.0, d_cam);
+    if cam_fade < 0.04 {
+        return empty_quad();
+    }
+
+    // Pure photoreal nature in Overcast (`0`) & Storm (`3`) (zero floating pollen squares); delicate sunlit golden motes
+    // in Golden Hour (`1`), and a full enchanting bioluminescent firefly swarm in Twilight (`2`) & Genesis Bloom Waves!
+    let show_frac = if em.mood == 2 || em.pulse_active > 0.05 { 1.0 } else if em.mood == 1 { 0.34 } else { 0.0 };
+    if h3 >= show_frac {
+        return empty_quad();
+    }
+
+    let pulse_blink = 0.35 + 0.65 * safe_pow(sin(t * (2.2 + h1 * 3.4) + h4 * 31.0) * 0.5 + 0.5, 2.0);
+    let sz = (0.0072 + h4 * 0.0108) * (0.72 + 0.52 * pulse_blink + wave_lift * 0.28) * cam_fade;
+
+    let ang = h1 * 3.14159 + float(cross_k) * 1.570796 + t * (0.8 + h2);
+    let sx = vec3(cos(ang), 0.0, sin(ang)) * sz;
+    let sy = vec3(0.0, sz * 1.15, 0.0);
+    let s_uv = uv_solid(vec2(0.5, 0.5));
+    let tag = QuadTag { mat: mat_firefly(), seed: 9200 + fid, tint: pulse_blink, extra: h4 };
+    // Sleek faceted 3D diamond silhouette (never chunky axis-aligned square tiles!)
+    return make_quad(
+        pos - sy, pos + sx, pos + sy, pos - sx,
+        s_uv, s_uv, s_uv, s_uv, tag
+    );
+}

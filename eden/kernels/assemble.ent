@@ -1,0 +1,167 @@
+// Merges static world, broadleaf forest, and camera-centric meadow streams
+// into narrow Corner, Face, and QuadTag buffers (228,720 quads = 457,440 tris).
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+use "world.ent";
+
+fn fetch_world_quad(
+    q_id: Int,
+    static_q: Rows<Quad>,
+    forest_q: Rows<Quad>,
+    meadow_q: Rows<Quad>
+) -> Quad {
+    let n0 = count(static_q);
+    if q_id < n0 {
+        return at(static_q, q_id);
+    }
+    let i1 = q_id - n0;
+    let n1 = count(forest_q);
+    if i1 < n1 {
+        return at(forest_q, i1);
+    }
+    return at(meadow_q, i1 - n1);
+}
+
+fn quad_corner(q: Quad, c_idx: Int) -> MeshPoint {
+    return if c_idx == 0 {
+        q.p0
+    } else if c_idx == 1 {
+        q.p1
+    } else if c_idx == 2 {
+        q.p2
+    } else {
+        q.p3
+    };
+}
+
+fn skipped_corner() -> Corner {
+    return Corner { clip: vec4(0.0, 0.0, 0.0, -1.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+}
+
+kernel eden.quad_tags@1 {
+    requires { field.read; field.write; }
+    input static_q: Rows<Quad>;
+    input forest_q: Rows<Quad>;
+    input meadow_q: Rows<Quad>;
+    output result: Rows<QuadTag>;
+
+    compute {
+        let q = fetch_world_quad(element(), static_q, forest_q, meadow_q);
+        return q.tag;
+    }
+}
+
+kernel eden.quad_faces@1 {
+    requires { field.write; }
+    output result: Rows<Face>;
+
+    compute {
+        let t_id = element();
+        let q_id = t_id / 2;
+        let base = q_id * 4;
+        return if (t_id & 1) == 0 {
+            Face { a: base, b: base + 1, c: base + 2 }
+        } else {
+            Face { a: base, b: base + 2, c: base + 3 }
+        };
+    }
+}
+
+kernel eden.project_main@1 {
+    requires { field.read; field.write; input.read; }
+    input static_q: Rows<Quad>;
+    input forest_q: Rows<Quad>;
+    input meadow_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Rows<Corner>;
+
+    compute {
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let q = fetch_world_quad(q_id, static_q, forest_q, meadow_q);
+        let m = q.tag.mat;
+        if m == 0 {
+            return skipped_corner();
+        }
+        let l = at(lens_in, 0);
+        let q_ctr = (q.p0.pos + q.p2.pos) * 0.5;
+        let rel = q_ctr - l.eye;
+        let z_v = dot(rel, l.ahead);
+        let pad = if m == mat_canopy_leaf() || m == mat_tower_steel() { 4.2 } else { 2.2 };
+        let z_pos = max(z_v, 0.0);
+        if m != mat_terrain() && m != mat_water() && (z_v < -pad || abs(dot(rel, l.right)) > z_pos * 1.15 + pad || abs(dot(rel, l.up)) > z_pos * 0.85 + pad) {
+            return skipped_corner();
+        }
+        let mp = quad_corner(q, c_idx);
+        let win = rt_logical_extent(window(), scale());
+
+        // Subpixel ribbon stabilization for grass blades, reeds, and distant steel lattice girders!
+        let is_thin = m == mat_reed_blade() || m == mat_tower_steel();
+        let pos = if is_thin {
+            let center = (q.p0.pos + q.p1.pos + q.p2.pos + q.p3.pos) * 0.25;
+            let dist = length(center - l.eye);
+            let min_half = dist / max(win.y * l.focal, 1.0) * 0.48;
+            let off = mp.pos - center;
+            let side_amt = dot(off, l.right);
+            let boost = if abs(side_amt) > 0.0001 && abs(side_amt) < min_half {
+                (if side_amt > 0.0 { min_half - side_amt } else { -min_half - side_amt }) * 0.65
+            } else {
+                0.0
+            };
+            mp.pos + l.right * boost
+        } else {
+            mp.pos
+        };
+
+        let raw_clip = lens_clip(l, win, pos, near, far);
+        let clip = rt_apply_clip_jitter(raw_clip, at(taa_state, 0).jitter, win);
+        return Corner { clip: clip, normal: mp.normal, uv: mp.uv };
+    }
+}
+
+kernel eden.project_reflected@1 {
+    requires { field.read; field.write; input.read; }
+    input static_q: Rows<Quad>;
+    input forest_q: Rows<Quad>;
+    input meadow_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Rows<Corner>;
+
+    compute {
+        let l = at(lens_in, 0);
+        // When walking high up on the dry meadow hills (`eye.y > 9.5`), creek water is hidden in the forested valley,
+        // so skip reflection vertices in O(1)!
+        if l.eye.y > 9.5 {
+            return skipped_corner();
+        }
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let q = fetch_world_quad(q_id, static_q, forest_q, meadow_q);
+        let m = q.tag.mat;
+        if m == 0 || m == mat_water() || m == mat_grass_blade() || m == mat_umbel_flower() {
+            return skipped_corner();
+        }
+        let max_y = max(max(q.p0.pos.y, q.p1.pos.y), max(q.p2.pos.y, q.p3.pos.y));
+        if max_y <= 0.01 {
+            return skipped_corner();
+        }
+        let q_ctr = (q.p0.pos + q.p2.pos) * 0.5;
+        if dot(q_ctr - l.eye, l.ahead) < -8.0 && m != mat_terrain() {
+            return skipped_corner();
+        }
+        let mp = quad_corner(q, c_idx);
+        let clamped_y = max(mp.pos.y, 0.0);
+        let mirrored_pos = vec3(mp.pos.x, -clamped_y, mp.pos.z);
+        let mirrored_n = vec3(mp.normal.x, -mp.normal.y, mp.normal.z);
+        let clip = lens_clip(l, max(window(), vec2(1.0, 1.0)), mirrored_pos, near, far);
+        return Corner { clip: clip, normal: mirrored_n, uv: mp.uv };
+    }
+}

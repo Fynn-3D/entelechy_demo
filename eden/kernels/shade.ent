@@ -1,0 +1,768 @@
+// Photorealistic 4-Mood Living Biosphere Shading (powered by `rt_cinema.entpkg` Multi-Mesh Hardware RT +
+// Zero-Asset 16x Aniso Auto-Mipmap GPU PBR + 4-Layer Volumetric Sky + Interactive 3D Genesis Bloom Wavefront!):
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+use "world.ent";
+use "lighting.ent";
+use "sky_weather.ent";
+
+fn sanitize_rgb(c: Vec3) -> Vec3 {
+    let r = if isnan(c.x) || isinf(c.x) { 0.0 } else { max(c.x, 0.0) };
+    let g = if isnan(c.y) || isinf(c.y) { 0.0 } else { max(c.y, 0.0) };
+    let b = if isnan(c.z) || isinf(c.z) { 0.0 } else { max(c.z, 0.0) };
+    return vec3(r, g, b);
+}
+
+fn daylight_sky(dir: Vec3, t: Float) -> Vec3 {
+    let up = clamp(dir.y, 0.0, 1.0);
+    let sun = world_sun_dir();
+
+    // Soft European cerulean sky visible through broken overcast cloud gaps (`Reference 3` upper-right!)
+    let blue_sky = mix(vec3(2.05, 2.55, 3.45), vec3(1.12, 1.82, 3.35), safe_pow(up, 0.56));
+
+    let sky_uv = dir.xz / max(dir.y + 0.16, 0.06) * 0.58 + vec2(t * 0.0032, -t * 0.0018);
+    let c_macro = fbm2_fast(sky_uv, 4, 701);
+    let c_billow = fbm2_fast(sky_uv * 2.35 + vec2(3.7, -1.9), 3, 709);
+    let c_fine = fbm2_fast(sky_uv * 5.6 - 2.1, 2, 719);
+
+    // Directional 1-tap cloud self-shadowing along the sun vector for sculpted 3D volumetric stratocumulus bellies!
+    let sun_shift = normalize(sun.xz) * 0.15;
+    let c_sun = fbm2_fast(sky_uv + sun_shift, 3, 701) * 0.72 + fbm2_fast((sky_uv + sun_shift) * 2.35 + vec2(3.7, -1.9), 2, 709) * 0.28;
+
+    // Carve a natural pale-blue sky break above the distant tower (`dir ~ (0.10, 0.36, -0.92)`, Reference 3!)
+    let blue_patch_dir = normalize(vec3(0.11, 0.35, -0.93));
+    let patch_open = safe_pow(max(dot(dir, blue_patch_dir), 0.0), 14.0) * 0.72;
+
+    let cloud_field = c_macro * 0.66 + c_billow * 0.38 + c_fine * 0.15 - patch_open;
+    let cloud_cover = smoothstep(-0.30, 0.18, cloud_field);
+    // Rich sculpted rain-heavy cloud bellies vs bright silver-lit cloud edges (`Reference 3 & 4`!)
+    let cloud_thick = smoothstep(-0.14, 0.52, c_macro * 0.50 + c_billow * 0.54 - dir.y * 0.10);
+    let self_shade = smoothstep(-0.22, 0.36, c_sun - c_macro * 0.62);
+
+    let mu = max(dot(dir, sun), 0.0);
+    let cloud_dark = vec3(1.12, 1.22, 1.36);
+    let cloud_mid = vec3(2.38, 2.48, 2.58);
+    let cloud_lit = vec3(4.35, 4.42, 4.48) + vec3(1.35, 1.28, 1.12) * (mu * mu * mu);
+    let belly_col = mix(cloud_lit, cloud_dark, clamp(cloud_thick * 0.64 + self_shade * 0.34, 0.0, 0.90));
+    let cloud_col = mix(cloud_mid, belly_col, 0.86);
+
+    let horizon_mist = vec3(2.58, 2.70, 2.84);
+    let dome = mix(blue_sky, cloud_col, cloud_cover * 0.96);
+    let inv_up = 1.0 - up;
+    let inv_up2 = inv_up * inv_up;
+    return mix(dome, horizon_mist, (inv_up2 * inv_up2 * inv_up) * 0.72);
+}
+
+fn apply_aerial_haze_mood(col: Vec3, eye: Vec3, world_pos: Vec3, view_dir: Vec3, em: EdenMood, gen: GenesisSample, t: Float) -> Vec3 {
+    let dist = length(world_pos - eye);
+    let far_d = max(dist - 58.0, 0.0);
+    if far_d <= 0.001 {
+        return col;
+    }
+    let up = clamp(max(view_dir.y, 0.06), 0.0, 1.0);
+    let mu = max(dot(view_dir, world_sun_dir_for(em.mood)), 0.0);
+    let over_w = max(1.0 - gen.gold_w - gen.night_w - gen.storm_w, 0.0);
+
+    let h_over = mix(vec3(2.22, 2.36, 2.52), mix(vec3(2.85, 2.96, 3.08), vec3(2.65, 2.82, 3.12), up) + vec3(0.42, 0.40, 0.35) * (mu * mu * mu), 0.48);
+    let h_gold = vec3(2.45, 1.52, 0.85) + vec3(1.85, 0.95, 0.35) * (mu * mu * mu);
+    let h_night = vec3(0.055, 0.115, 0.210);
+    let h_storm = vec3(0.32, 0.38, 0.46) + vec3(0.75, 0.95, 1.35) * em.flash_pow;
+
+    let sky_haze = h_over * over_w + h_gold * gen.gold_w + h_night * gen.night_w + h_storm * gen.storm_w;
+    let fog = 1.0 - exp(-far_d * (0.0052 + gen.storm_w * 0.0028));
+    return mix(col, sky_haze, clamp(fog, 0.0, 0.72));
+}
+
+fn stream_wave_height_live(xz: Vec2, csdf: Float, cam_eye: Vec3, em: EdenMood, storm_w: Float, t: Float) -> Float {
+    let flow = vec2(0.0, t * (1.55 + storm_w * 0.65));
+    let cross_rip = fbm2_fast(xz * vec2(2.6, 6.8) + flow, 2, 811) * 0.56;
+    let fine_cap = value2(xz * vec2(8.2, 15.0) - flow * 1.35 + vec2(3.1, -1.7), 817) * 0.30;
+    let bank_rip = sin(csdf * 28.0 - t * 3.1) * exp(-max(-csdf, 0.0) * 1.9) * 0.24;
+    let b_pos = vec2(creek_center_x(12.78) + 0.36, 12.78);
+    let b_dist = length(xz - b_pos);
+    let boulder_wake = sin(b_dist * 34.0 - t * 4.2) * exp(-max(b_dist - 0.32, 0.0) * 2.4) * 0.30;
+    // Live Walker footstep & Spirit Lantern concentric water wake ripples!
+    let w_dist = length(xz - cam_eye.xz);
+    let walker_wake = if cam_eye.y < 2.2 { sin(w_dist * 24.0 - t * 7.5) * exp(-w_dist * 0.95) * 0.35 } else { 0.0 };
+    let sp_dist = length(xz - em.spirit_pos.xz);
+    let spirit_wake = if em.mood == 2 || em.mood == 1 || em.pulse_active > 0.05 {
+        sin(sp_dist * 26.0 - t * 8.0) * exp(-sp_dist * 0.90) * 0.32
+    } else {
+        0.0
+    };
+    let rain_spl = eden_rain_ripples(xz, t, storm_w);
+    return cross_rip + fine_cap + bank_rip + boulder_wake + walker_wake + spirit_wake + rain_spl;
+}
+
+fn stream_wave_normal_live(xz: Vec2, csdf: Float, cam_eye: Vec3, em: EdenMood, storm_w: Float, t: Float, breeze: Float) -> Vec3 {
+    let e = 0.016;
+    let h0 = stream_wave_height_live(xz, csdf, cam_eye, em, storm_w, t);
+    let hx = stream_wave_height_live(xz + vec2(e, 0.0), csdf, cam_eye, em, storm_w, t);
+    let hz = stream_wave_height_live(xz + vec2(0.0, e), csdf, cam_eye, em, storm_w, t);
+    let amp = 0.024 * (0.60 + 0.40 * breeze + storm_w * 0.45);
+    return safe_norm(vec3((h0 - hx) * amp / e, 1.0, (h0 - hz) * amp / e), vec3(0.0, 1.0, 0.0));
+}
+
+fn hillside_flower_mask(xz: Vec2) -> Float {
+    // Sweeping contour-warped wildflower ribbons matching `meadow.ent` (`Reference 3 & 4`!)
+    let warp = fbm2_fast(xz * 0.065 + vec2(1.4, -2.3), 2, 601) * 3.2;
+    let wave = sin(xz.y * 0.16 + xz.x * 0.055 + warp);
+    let clump = fbm2_fast(xz * 0.28 - vec2(2.4, 5.1), 2, 607);
+    return smoothstep(0.16, 0.66, wave * 0.55 + clump * 0.45 + 0.28);
+}
+
+// Animated drifting overcast cloud shadows gliding across the sweeping open hills!
+fn drifting_cloud_shadow(xz: Vec2, t: Float) -> Float {
+    let uv = xz * 0.0135 + vec2(t * 0.042, -t * 0.024);
+    let c1 = fbm2_fast(uv + vec2(2.7, -1.4), 3, 701);
+    let c2 = fbm2_fast(uv * 2.1 - vec2(1.9, 3.3), 2, 709);
+    // Dramatic pools of sunlit golden-emerald grass vs rich cool passing cloud shade (`0.42..1.18`)!
+    return mix(0.42, 1.18, smoothstep(-0.22, 0.20, -(c1 * 0.72 + c2 * 0.28)));
+}
+
+// Fast 3D analytical granite rock cleavage relief (produces crisp flat split mineral planes + sharp ledges!)
+fn rock_cleavage_height(p: Vec3) -> Float {
+    let raw_strata = abs(sin(dot(p, vec3(1.9, 3.8, -1.5)) + sin(dot(p, vec3(-2.3, 0.9, 2.1))) * 0.55));
+    let strata = smoothstep(0.18, 0.82, raw_strata);
+    let frac1 = ridged3_fast(p * 3.6, 2, 949);
+    let frac2 = ridged3_fast(p * 11.5 + vec3(2.3, -1.1, 3.7), 2, 943);
+    return strata * 0.48 + frac1 * 0.38 + frac2 * 0.14;
+}
+
+fn shade_material_pbr(
+    mat: Int,
+    tag: QuadTag,
+    uv: Vec2,
+    world_pos: Vec3,
+    raw_n: Vec3,
+    view_dir: Vec3,
+    fp: RtFootprint,
+    world_map: Grid<Vec4>,
+    atlas: Image,
+    granite_albedo: Grid<Vec4 as unorm8>,
+    granite_normal: Grid<Vec2 as unorm8>,
+    bark_albedo: Grid<Vec4 as unorm8>,
+    bark_normal: Grid<Vec2 as unorm8>,
+    floor_albedo: Grid<Vec4 as unorm8>,
+    floor_normal: Grid<Vec2 as unorm8>,
+    em: EdenMood,
+    gen: GenesisSample,
+    cam_dist: Float,
+    t: Float,
+    breeze: Float,
+    real_shadow: Float,
+    ss_gtao: Float,
+    ss_contact: Float
+) -> Vec3 {
+    let sun = world_sun_dir_for(em.mood);
+    let wm = sample_world(world_map, world_pos.xz);
+    let csdf = wm.y;
+    let sun_shadow = real_shadow;
+    let sky_ao = wm.w;
+    let tex = at_linear(atlas, uv * size(atlas));
+
+    // Luminous 3D Bioluminescent Fireflies, Sunlit Floating Dandelion Petals & Crystalline Spirit Lantern!
+    if mat == mat_firefly() {
+        let is_lantern = tag.extra > 1.5;
+        if is_lantern {
+            let core_c = mix(vec3(18.0, 12.5, 3.2), vec3(1.8, 16.5, 11.5), gen.night_w);
+            return core_c * (0.65 + 0.55 * tag.tint);
+        }
+        let dusk_c = mix(vec3(9.8, 7.2, 1.35), vec3(1.4, 9.2, 6.8), smoothstep(0.58, 0.94, tag.extra));
+        let day_pollen = vec3(3.8, 2.7, 1.0) * (0.45 + 0.55 * gen.gold_w);
+        let boost_m = max(gen.night_w, em.pulse_active * 0.82);
+        return mix(day_pollen, dusk_c, boost_m) * (0.45 + 0.85 * tag.tint);
+    }
+
+    // Animated 3D Flapping Woodland Swallows & Valley Hawks!
+    if mat == mat_bird() {
+        let front_b = dot(raw_n, -view_dir) >= 0.0;
+        let nb = if front_b { raw_n } else { -raw_n };
+        let ndl_b = max(dot(nb, sun), 0.0);
+        let plume = mix(vec3(0.06, 0.065, 0.08), vec3(0.24, 0.21, 0.18), tag.tint * 0.6 + ndl_b * 0.4);
+        let bird_sun = mix(vec3(2.8, 2.6, 2.2), vec3(5.2, 2.5, 0.95), gen.gold_w) * (1.0 - gen.night_w * 0.85);
+        return plume * (bird_sun * ndl_b + vec3(0.55, 0.62, 0.72) * (1.0 - gen.night_w * 0.75));
+    }
+
+    // Authored upward botanical/terrain normals (flowers, grass tufts, creek herbs, ferns) must NEVER flip
+    // upside-down into the ground when viewed uphill above eye level!
+    let keep_up_n = mat == mat_umbel_flower() || mat == mat_grass_blade()
+        || mat == mat_broadleaf_herb() || mat == mat_woodland_fern();
+    let front_face = keep_up_n || dot(raw_n, -view_dir) >= 0.0;
+    let n_geom = if front_face { raw_n } else { -raw_n };
+
+    // Full 16x Hardware Anisotropic + auto-generated full GPU mipmap chain (`at_repeat(..., ddx, ddy)`)
+    // via `rt_cinema.entpkg` ONCE-cached 1024x1024 PBR maps (0 bytes on disk!).
+    let g_sz = size(granite_albedo);
+    let rock_uv = if mat == mat_rock() { rt_box_uv(world_pos, n_geom, 1.45) * g_sz } else { vec2(0.0, 0.0) };
+    let rock_dx = if mat == mat_rock() { rt_box_duv(fp.p_dx, n_geom, 1.45) * g_sz } else { vec2(0.0, 0.0) };
+    let rock_dy = if mat == mat_rock() { rt_box_duv(fp.p_dy, n_geom, 1.45) * g_sz } else { vec2(0.0, 0.0) };
+    let g_alb = if mat == mat_rock() { at_repeat(granite_albedo, rock_uv, rock_dx, rock_dy) } else { vec4(0.0, 0.0, 0.0, 0.8) };
+    let g_nrm = if mat == mat_rock() { at_repeat(granite_normal, rock_uv, rock_dx, rock_dy) } else { vec2(0.5, 0.5) };
+
+    let b_sz = size(bark_albedo);
+    let bark_uv = if mat == mat_bark_dark() { rt_box_uv(world_pos, n_geom, 0.85) * b_sz } else { vec2(0.0, 0.0) };
+    let bark_dx = if mat == mat_bark_dark() { rt_box_duv(fp.p_dx, n_geom, 0.85) * b_sz } else { vec2(0.0, 0.0) };
+    let bark_dy = if mat == mat_bark_dark() { rt_box_duv(fp.p_dy, n_geom, 0.85) * b_sz } else { vec2(0.0, 0.0) };
+    let b_alb = if mat == mat_bark_dark() { at_repeat(bark_albedo, bark_uv, bark_dx, bark_dy) } else { vec4(0.0, 0.0, 0.0, 0.85) };
+    let b_nrm = if mat == mat_bark_dark() { at_repeat(bark_normal, bark_uv, bark_dx, bark_dy) } else { vec2(0.5, 0.5) };
+
+    let f_sz = size(floor_albedo);
+    let fl_uv = world_pos.xz * (0.42 * f_sz);
+    let fl_dx = fp.p_dx.xz * (0.42 * f_sz);
+    let fl_dy = fp.p_dy.xz * (0.42 * f_sz);
+    let f_alb = if mat == mat_terrain() { at_repeat(floor_albedo, fl_uv, fl_dx, fl_dy) } else { vec4(0.0, 0.0, 0.0, 0.85) };
+    let f_nrm = if mat == mat_terrain() { at_repeat(floor_normal, fl_uv, fl_dx, fl_dy) } else { vec2(0.5, 0.5) };
+
+    // Micro-normal detail: tangent normal maps + bold macro granite cleavage planes on rocks!
+    let rock_hc = if mat == mat_rock() { rock_cleavage_height(world_pos * 1.45) } else { 0.0 };
+    let n_base = if mat == mat_terrain() && csdf > 0.12 {
+        let tn_f = rt_unpack_normal(f_nrm, 0.55);
+        rt_apply_tangent_normal(n_geom, tn_f)
+    } else if mat == mat_rock() {
+        let tn_g = rt_unpack_normal(g_nrm, 1.55);
+        let n_bc5 = rt_apply_tangent_normal(n_geom, tn_g);
+        let eps_r = 0.014;
+        let rp = world_pos * 1.45;
+        let ch_g = vec3(
+            rock_hc - rock_cleavage_height(rp + vec3(eps_r, 0.0, 0.0)),
+            rock_hc - rock_cleavage_height(rp + vec3(0.0, eps_r, 0.0)),
+            rock_hc - rock_cleavage_height(rp + vec3(0.0, 0.0, eps_r))
+        ) * 14.0;
+        safe_norm(n_bc5 + ch_g * 0.42, n_bc5)
+    } else if mat == mat_bark_dark() {
+        let tn_b = rt_unpack_normal(b_nrm, 0.92);
+        rt_apply_tangent_normal(n_geom, tn_b)
+    } else if mat == mat_canopy_leaf() || mat == mat_broadleaf_herb() {
+        let lf = (tex.x - 0.72) * 0.42;
+        let lv = (tex.y - 0.45) * 0.34;
+        let jitter = vec3(value3(world_pos * 9.0, 971) - 0.5, 0.15, value3(world_pos * 9.0 + 3.1, 973) - 0.5) * 0.38;
+        safe_norm(n_geom + vec3(lf, lv, -lf * 0.6) + jitter, n_geom)
+    } else {
+        n_geom
+    };
+
+    // Gate terrain/turf macro noise strictly to terrain & grass blades (zero wasted FBM on leaves/reeds/bark/rocks!)
+    let macro_patch = if mat == mat_terrain() || mat == mat_grass_blade() {
+        fbm2_fast(world_pos.xz * 0.085 + 2.3, 2, 919) * 0.5 + 0.5
+    } else {
+        0.5
+    };
+    let tussock_var = if mat == mat_terrain() {
+        fbm2_fast(world_pos.xz * 1.15, 2, 911) * 0.5 + 0.5
+    } else {
+        0.5
+    };
+
+    let albedo = if mat == mat_terrain() {
+        let deep_turf = vec3(0.072, 0.132, 0.032);
+        let mid_olive = vec3(0.148, 0.224, 0.058);
+        let warm_meadow = vec3(0.212, 0.238, 0.082);
+        let grass_ground = mix(deep_turf, mix(mid_olive, warm_meadow, macro_patch * 0.68), tussock_var * 0.88);
+        // Blend 16x-anisotropic BC7 woodland soil/moss/pebble detail seamlessly into turf!
+        let turf_pbr = mix(grass_ground, f_alb.xyz * 1.15, 0.42);
+
+        let fl_drift = hillside_flower_mask(world_pos.xz);
+        let fd = forest_density(world_pos.xz);
+        let fine_speck = smoothstep(0.66, 0.86, value2(world_pos.xz * 24.0, 953));
+        let far_blend = smoothstep(44.0, 62.0, cam_dist) * (1.0 - smoothstep(105.0, 145.0, cam_dist));
+        let has_dot = if fl_drift > 0.32 && fd < 0.35 && csdf > 3.5 && world_pos.z < -32.0 { fine_speck * fl_drift * far_blend } else { 0.0 };
+        let with_flowers = mix(turf_pbr, vec3(0.58, 0.60, 0.50), has_dot * 0.65);
+
+        let rock_slope = smoothstep(0.90, 0.60, n_geom.y) * smoothstep(-122.0, -142.0, world_pos.z);
+        let strata = fbm2_fast(world_pos.xz * 0.22, 2, 937) * 0.5 + 0.5;
+        let cliff_col = mix(vec3(0.18, 0.21, 0.19), vec3(0.38, 0.40, 0.37), strata * 0.65 + tussock_var * 0.35);
+        let hillside = mix(with_flowers, cliff_col, rock_slope * 0.84);
+
+        let bank_mud = 1.0 - smoothstep(-0.04, 0.40, csdf);
+        let shade_soil = (1.0 - smoothstep(0.35, 0.80, sky_ao)) * (1.0 - smoothstep(1.2, 4.5, csdf));
+        let wood_ground = mix(hillside, f_alb.xyz * 0.72, shade_soil * 0.68);
+        let wet_capillary = (1.0 - smoothstep(0.0, 0.16, world_pos.y)) * smoothstep(1.2, -0.1, csdf);
+        let storm_damp = gen.storm_w * 0.28;
+        mix(wood_ground, f_alb.xyz * 0.48, bank_mud * 0.88) * mix(1.0, 0.62, max(wet_capillary, storm_damp))
+    } else if mat == mat_rock() {
+        // 16x Hardware Anisotropic Chiseled Dark River Granite + crevice contrast + damp moss + wet shoreline sheen!
+        let granite_deep = mix(vec3(0.052, 0.058, 0.064), g_alb.xyz * 0.92, smoothstep(0.14, 0.72, g_alb.x * 0.65 + rock_hc * 0.35));
+        let warm_rust = mix(granite_deep, vec3(0.24, 0.17, 0.10), smoothstep(0.38, 0.85, tag.tint) * 0.30);
+        let moss_cap = smoothstep(0.68, 0.94, n_base.y) * smoothstep(0.14, 0.30, world_pos.y) * smoothstep(0.45, 0.82, value3(world_pos * 5.2, 951));
+        let rock_col = mix(warm_rust, vec3(0.068, 0.118, 0.032), moss_cap * 0.52);
+        let waterline = max(1.0 - smoothstep(0.01, 0.16, world_pos.y), gen.storm_w * 0.72);
+        rock_col * mix(1.0, 0.42, waterline)
+    } else if mat == mat_bark_dark() {
+        let pine_ochre = vec3(0.24, 0.130, 0.072) * (0.75 + 0.45 * b_alb.x);
+        let is_pine_upper = if tag.extra > 1.5 { smoothstep(0.32, 0.68, tag.tint) } else { 0.0 };
+        let species_bark = mix(b_alb.xyz, pine_ochre, is_pine_upper * 0.75);
+        let root_damp = (1.0 - smoothstep(0.05, 0.36, tag.tint)) * 0.55 + gen.storm_w * 0.32;
+        species_bark * mix(1.0, 0.68, clamp(root_damp, 0.0, 0.65))
+    } else if mat == mat_bark_birch() {
+        // Authentic Betula pendula papery white bark with ragged horizontal black lenticels & irregular basal fissure!
+        let horiz_band = fbm3_fast(world_pos * vec3(4.5, 28.0, 4.5), 3, 967);
+        let diamond_scar = ridged3_fast(world_pos * vec3(5.2, 3.8, 5.2), 2, 971);
+        let basal_rough = smoothstep(0.22 + horiz_band * 0.18, -0.02, tag.tint) * smoothstep(0.38, 0.72, diamond_scar);
+        let lenticel = smoothstep(0.62, 0.82, horiz_band * 0.5 + 0.5);
+        mix(vec3(0.84, 0.83, 0.78), vec3(0.065, 0.062, 0.058), clamp(max(lenticel * 0.85, basal_rough * 0.92), 0.0, 0.94))
+    } else if mat == mat_canopy_leaf() {
+        // `tex.z < 0.08` marks fine 4th/5th-order woody shoots inside the cutout branchlet card!
+        if tex.z < 0.08 {
+            vec3(0.055, 0.046, 0.035) * clamp(tex.x * 1.25, 0.45, 1.2)
+        } else {
+            let sp = tag.seed % 7;
+            let tree_id_hash = hash1(tag.seed / 7, 973);
+            let leaf_shade = clamp(tex.x, 0.36, 1.32);
+            let vein = tex.y * 0.13;
+            let leaf_hue = saturate((tex.z - 0.12) / 0.88);
+
+            // Species-distinct chlorophyll palettes + per-tree natural variation:
+            let deep_col = if sp == 4 {
+                vec3(0.022, 0.056, 0.022) // Conifer deep blue-pine needle green
+            } else if sp == 2 {
+                vec3(0.048, 0.105, 0.024) // Weeping Birch fresh chartreuse-emerald
+            } else if sp == 3 {
+                vec3(0.036, 0.086, 0.028) // Riparian Alder/Willow cool sage-green
+            } else if sp == 1 {
+                vec3(0.040, 0.095, 0.022) // Beech/Ash vibrant emerald
+            } else {
+                vec3(0.035, 0.078, 0.019) // Pedunculate Oak rich olive-bronze green
+            };
+
+            let lit_col = if sp == 4 {
+                vec3(0.076, 0.145, 0.044)
+            } else if sp == 2 {
+                vec3(0.178, 0.262, 0.066)
+            } else if sp == 3 {
+                vec3(0.138, 0.228, 0.068)
+            } else if sp == 1 {
+                vec3(0.152, 0.248, 0.060)
+            } else {
+                // Subtle warm bronze-olive variation on ~15% of mature oaks (`Reference 3` valley edge!)
+                mix(vec3(0.132, 0.216, 0.048), vec3(0.195, 0.188, 0.052), smoothstep(0.78, 0.96, tree_id_hash) * 0.72)
+            };
+
+            mix(deep_col, lit_col, tag.tint * 0.64 + leaf_hue * 0.36) * leaf_shade + vec3(0.018, 0.032, 0.008) * vein
+        }
+    } else if mat == mat_grass_blade() {
+        let blade_s = saturate(tex.y);
+        let blade_layer = clamp(tex.x, 0.42, 1.22);
+        // Matched to `mat_terrain` macro_patch so Ring 0 -> Ring 1 -> Terrain transitions are 100% invisible!
+        let root_col = vec3(0.072, 0.132, 0.032);
+        let tip_col = mix(vec3(0.152, 0.232, 0.060), vec3(0.225, 0.248, 0.086), macro_patch * 0.68);
+        let fresh = mix(root_col, tip_col, blade_s * 0.76 + tag.extra * 0.24);
+        let warm_straw = vec3(0.255, 0.258, 0.108);
+        mix(fresh, warm_straw, smoothstep(0.56, 0.95, tex.z * 0.65 + tag.tint * 0.35) * 0.42) * blade_layer
+    } else if mat == mat_broadleaf_herb() {
+        let vein = tex.y * 0.16;
+        mix(vec3(0.068, 0.148, 0.034), vec3(0.158, 0.252, 0.062), tag.tint) * (0.86 + 0.24 * tex.x + vein)
+    } else if mat == mat_reed_blade() {
+        let reed_s = saturate((uv.y - 0.05) / 0.40);
+        let green_reed = mix(vec3(0.082, 0.158, 0.038), vec3(0.205, 0.278, 0.082), reed_s * 0.75 + tag.tint * 0.25);
+        // Pale wind-tousled silvery-straw tussock tips (`Reference 2` left bank reed fountain!)
+        let pale_reed = mix(vec3(0.14, 0.185, 0.065), vec3(0.36, 0.37, 0.25), safe_pow(reed_s, 0.72));
+        mix(green_reed, pale_reed, tag.extra * 0.85)
+    } else if mat == mat_cattail_head() {
+        if tag.tint < 0.5 {
+            let velvet = value3(world_pos * 42.0, 977) * 0.05;
+            vec3(0.165, 0.086, 0.044) + vec3(velvet, velvet * 0.6, velvet * 0.3)
+        } else {
+            vec3(0.56, 0.48, 0.34)
+        }
+    } else if mat == mat_umbel_flower() {
+        // Natural ivory-cream floral albedo (never blows out into solid white bloom!)
+        mix(vec3(0.42, 0.45, 0.35), vec3(0.64, 0.66, 0.56), clamp(tex.x, 0.0, 1.0))
+    } else if mat == mat_woodland_fern() {
+        // Lush European Dryopteris fern fronds with bright emerald pinnae & lighter central rachis!
+        let vein = tex.y * 0.18;
+        mix(vec3(0.036, 0.105, 0.022), vec3(0.145, 0.258, 0.048), tag.tint * 0.5 + tex.z * 0.5) * (0.82 + 0.28 * tex.x + vein)
+    } else if mat == mat_fallen_wood() {
+        // Damp weathered fallen creek twigs with delicate mossy flecks on top faces!
+        let grain = value3(world_pos * 28.0, 957);
+        let damp_wood = mix(vec3(0.055, 0.042, 0.030), vec3(0.135, 0.105, 0.072), grain * 0.65 + tag.tint * 0.35);
+        let moss_top = smoothstep(0.45, 0.85, n_base.y) * smoothstep(0.42, 0.78, value3(world_pos * 12.0, 961));
+        mix(damp_wood, vec3(0.072, 0.138, 0.036), moss_top * 0.55)
+    } else {
+        // mat_tower_steel: weathered oxidized industrial steel slate-rust (`Reference 3`!)
+        mix(vec3(0.14, 0.145, 0.16), vec3(0.23, 0.19, 0.17), tag.tint)
+    };
+
+    let local_ao = if mat == mat_canopy_leaf() {
+        mix(0.24, 1.0, safe_pow(tag.extra, 0.92))
+    } else if mat == mat_grass_blade() {
+        mix(0.42, 1.0, safe_pow(saturate(tex.y), 0.62))
+    } else if mat == mat_reed_blade() {
+        mix(0.26, 1.0, safe_pow(saturate((uv.y - 0.05) / 0.40), 0.68))
+    } else if mat == mat_terrain() && csdf > 0.2 {
+        let clump_ao = fbm2_fast(world_pos.xz * 2.8, 2, 911) * 0.5 + 0.5;
+        mix(0.56, 1.0, clump_ao)
+    } else {
+        1.0
+    };
+
+    // Combine macro sky-dome AO + per-organ root/interior AO + screen-space GTAO for rich crevice depth.
+    let ao_floor = if mat == mat_grass_blade() || mat == mat_terrain() { 0.44 } else { 0.24 };
+    let combined_ao = sky_ao * local_ao * mix(ao_floor, 1.0, ss_gtao);
+    let contact_shadow = min(sun_shadow, ss_contact);
+    let eff_shadow = if mat == mat_canopy_leaf() {
+        mix(0.18, 1.0, contact_shadow) * mix(0.30, 1.0, safe_pow(tag.tint, 0.92))
+    } else {
+        contact_shadow
+    };
+
+    // Per-pixel 4-Mood Dynamic Lighting blending seamlessly across expanding 3D Genesis Bloom Wavefront!
+    let open_hill = smoothstep(-24.0, -40.0, world_pos.z);
+    let cld_sh = mix(1.0, drifting_cloud_shadow(world_pos.xz, t), open_hill);
+    let over_w = max(1.0 - gen.gold_w - gen.night_w - gen.storm_w, 0.0);
+
+    let sun_col_base = vec3(3.95, 3.78, 3.30) * over_w
+        + vec3(7.20, 3.15, 0.98) * gen.gold_w
+        + vec3(0.36, 0.54, 0.92) * gen.night_w
+        + vec3(0.55, 0.65, 0.80) * gen.storm_w;
+    let sun_light = sun_col_base * (eff_shadow * cld_sh);
+
+    let sky_top_m = vec3(1.24, 1.40, 1.56) * over_w
+        + vec3(1.35, 1.05, 0.88) * gen.gold_w
+        + vec3(0.095, 0.175, 0.340) * gen.night_w
+        + (vec3(0.36, 0.44, 0.54) + vec3(0.85, 1.15, 1.65) * em.flash_pow) * gen.storm_w;
+    let sky_bot_m = vec3(0.11, 0.14, 0.09) * over_w
+        + vec3(0.22, 0.14, 0.07) * gen.gold_w
+        + vec3(0.025, 0.055, 0.065) * gen.night_w
+        + vec3(0.05, 0.07, 0.06) * gen.storm_w;
+    let sky_hemi = mix(sky_bot_m, sky_top_m, n_base.y * 0.5 + 0.5) * combined_ao;
+    let canopy_filter = (1.0 - smoothstep(0.35, 0.88, sky_ao)) * clamp(ss_gtao + 0.18, 0.22, 1.0);
+    let ground_bounce = if mat == mat_canopy_leaf() || mat == mat_bark_dark() || mat == mat_bark_birch() {
+        vec3(0.20, 0.32, 0.09) * saturate(-n_base.y * 0.5 + 0.5) * clamp(sky_ao * ss_gtao + 0.16, 0.20, 1.0) * (1.0 - gen.night_w * 0.75)
+    } else {
+        vec3(0.08, 0.15, 0.04) * canopy_filter * (1.0 - gen.night_w * 0.72)
+    };
+    let wrap_ndotl = saturate((dot(n_base, sun) + 0.18) / 1.18);
+
+    // Vivid backlit chlorophyll subsurface scattering (blazes molten emerald-gold in Golden Hour!)
+    let trans_w = if mat == mat_woodland_fern() {
+        0.92
+    } else if mat == mat_reed_blade() || mat == mat_grass_blade() {
+        0.88 * saturate(tex.y * 0.7 + uv.y * 0.3)
+    } else if mat == mat_canopy_leaf() {
+        0.74 * tag.extra
+    } else if mat == mat_broadleaf_herb() {
+        0.78
+    } else if mat == mat_umbel_flower() {
+        0.65
+    } else {
+        0.0
+    };
+    let back_sun = safe_pow(saturate(dot(view_dir, -sun + n_base * 0.28)), 2.4) * 0.85 + max(dot(-n_base, sun), 0.0) * 0.42;
+    let sss_tint = mix(vec3(0.56, 0.72, 0.14), vec3(1.15, 0.82, 0.18), gen.gold_w);
+    let sss = sss_tint * albedo * (back_sun * trans_w * eff_shadow * cld_sh * (2.85 + gen.gold_w * 2.40) * (1.0 - gen.night_w * 0.82));
+
+    let half_v = safe_norm(sun - view_dir, vec3(0.0, 1.0, 0.0));
+    let ndotv = saturate(dot(n_base, -view_dir));
+    let f_inv = 1.0 - ndotv;
+    let fresnel = 0.04 + 0.96 * (f_inv * f_inv * f_inv * f_inv);
+    let wetness = if mat == mat_rock() {
+        max(1.0 - smoothstep(0.01, 0.24, world_pos.y), gen.storm_w * 0.82)
+    } else if mat == mat_terrain() && csdf < 0.32 {
+        max((1.0 - smoothstep(0.0, 0.14, world_pos.y)) * 0.75, gen.storm_w * 0.45)
+    } else {
+        gen.storm_w * 0.35
+    };
+    let is_foliage = mat == mat_canopy_leaf() || mat == mat_grass_blade() || mat == mat_reed_blade()
+        || mat == mat_broadleaf_herb() || mat == mat_woodland_fern();
+
+    let spec_pow = if wetness > 0.05 {
+        28.0
+    } else if mat == mat_canopy_leaf() || mat == mat_broadleaf_herb() || mat == mat_woodland_fern() {
+        38.0
+    } else if mat == mat_reed_blade() || mat == mat_grass_blade() {
+        28.0
+    } else {
+        22.0
+    };
+    let spec_amp = if wetness > 0.05 {
+        0.26 * wetness
+    } else if mat == mat_canopy_leaf() || mat == mat_broadleaf_herb() || mat == mat_woodland_fern() {
+        0.16 * combined_ao
+    } else if mat == mat_reed_blade() {
+        0.11 * combined_ao
+    } else if mat == mat_grass_blade() {
+        0.065 * combined_ao
+    } else {
+        0.03 * combined_ao
+    };
+
+    // Cool overcast sky dome reflection on waxy leaf cuticles & damp chiseled stones (natural matte-damp rock, never chrome!)
+    let r_dir = reflect(view_dir, n_base);
+    let sky_up = smoothstep(-0.05, 0.82, r_dir.y);
+    let top_gate = saturate(n_base.y * 0.65 + 0.35);
+    let sky_glint = if wetness > 0.05 {
+        // Flat wet/damp granite top cleavage shelves catch soft overcast sky sheen like Reference 2!
+        let slab_top = smoothstep(0.62, 0.94, n_base.y) * smoothstep(0.06, 0.16, world_pos.y);
+        let rock_sheen = 0.30 * wetness + 0.34 * slab_top;
+        vec3(0.95, 1.02, 1.10) * sky_up * (0.16 + 0.84 * fresnel) * rock_sheen * clamp(sky_ao, 0.42, 1.0)
+    } else if is_foliage {
+        let wax_w = if mat == mat_broadleaf_herb() {
+            0.34
+        } else if mat == mat_canopy_leaf() || mat == mat_woodland_fern() {
+            0.22
+        } else if mat == mat_reed_blade() {
+            0.10
+        } else {
+            0.055
+        };
+        vec3(0.88, 0.96, 1.04) * sky_up * fresnel * wax_w * top_gate * combined_ao
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+    let spec = (sun_light * 1.15 + sky_top_m * 0.48 * combined_ao)
+        * safe_pow(max(dot(n_base, half_v), 0.0), spec_pow) * spec_amp;
+
+    // 1. Live Whole-Valley Forked Storm Lightning Flash Key Light!
+    let bolt_d = eden_lightning_dir(em.bolt_seed);
+    let storm_lit = if em.flash_pow > 0.01 {
+        let b_ndl = max(dot(n_base, bolt_d), 0.0);
+        (albedo * b_ndl + vec3(0.25, 0.30, 0.40) * fresnel * wetness) * vec3(2.4, 3.0, 4.4) * (em.flash_pow * combined_ao)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+
+    // 2. Dynamic Forest Spirit Lantern Point Light (warms wet boulders, ferns & creek bank!)
+    let sp_vec = em.spirit_pos - world_pos;
+    let sp_d2 = dot(sp_vec, sp_vec);
+    let sp_lit = if (em.mood == 2 || em.mood == 1 || em.pulse_active > 0.05) && sp_d2 < 64.0 {
+        let sp_dir = sp_vec / max(sqrt(sp_d2), 0.05);
+        let sp_att = 1.0 / (1.0 + sp_d2 * 0.32);
+        let sp_col = mix(vec3(3.4, 2.2, 0.65), vec3(0.85, 5.2, 3.8), gen.night_w);
+        albedo * sp_col * (max(dot(n_base, sp_dir), 0.22) * sp_att * (0.45 + gen.night_w * 0.95))
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+
+    // 3. Avatar / Mononoke Bioluminescent Twilight Flora + Delicate Aviation Beacon Strictly on Watchtower Spire Tip!
+    let bio_glow = if gen.night_w > 0.02 {
+        if mat == mat_woodland_fern() {
+            vec3(0.18, 2.45, 1.85) * (tex.y * 0.95 + 0.25) * gen.night_w
+        } else if mat == mat_umbel_flower() {
+            vec3(0.65, 2.15, 2.85) * (0.45 + 0.55 * sin(t * 1.8 + world_pos.x * 1.7 + world_pos.z * 1.3)) * gen.night_w
+        } else if mat == mat_tower_steel() {
+            let t_base_y = sample_world(world_map, vec2(-2.0, -158.0)).x - 0.8;
+            let spire_h = world_pos.y - t_base_y;
+            if spire_h > 26.8 {
+                let blink = 0.28 + 0.72 * safe_pow(sin(t * 2.6) * 0.5 + 0.5, 3.0);
+                vec3(16.0, 3.2, 0.55) * blink * gen.night_w
+            } else {
+                vec3(0.0, 0.0, 0.0)
+            }
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        }
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+
+    // 4. Shimmering Golden-Emerald Topographic & Cellular Botany Wavefront Glow during `Space` Genesis Bloom!
+    let gen_col = mix(vec3(0.95, 6.8, 3.6), vec3(12.5, 8.2, 1.8), clamp(gen.gold_w + gen.ring * 0.45, 0.0, 1.0));
+    let genesis_emissive = gen_col * (gen.topo_glow * (0.85 + gen.night_w * 0.65));
+
+    return sanitize_rgb(
+        albedo * (sun_light * wrap_ndotl + sky_hemi + ground_bounce) + sss + spec + sky_glint
+        + storm_lit + sp_lit + bio_glow + genesis_emissive
+    );
+}
+
+kernel eden.shade_reflected@1 {
+    requires { field.read; field.write; time.read; }
+    input surface: Grid<Surface>;
+    input tags: Rows<QuadTag>;
+    input world_map: Grid<Vec4>;
+    input atlas: Image;
+    input granite_albedo: Grid<Vec4 as unorm8>;
+    input granite_normal: Grid<Vec2 as unorm8>;
+    input bark_albedo: Grid<Vec4 as unorm8>;
+    input bark_normal: Grid<Vec2 as unorm8>;
+    input floor_albedo: Grid<Vec4 as unorm8>;
+    input floor_normal: Grid<Vec2 as unorm8>;
+    input lens_in: Rows<Lens>;
+    input mood_in: Rows<EdenMood>;
+    param breeze: Float = 1.0;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(surface);
+        let l = at(lens_in, 0);
+        let em = at(mood_in, 0);
+        let dir = ray(l, q, ext);
+        let refl_dir = safe_norm(vec3(dir.x, -dir.y, dir.z), vec3(0.0, 1.0, 0.0));
+        let t = time();
+        let s = at(surface, q);
+        if l.eye.y > 9.5 || s.id < 0 || s.depth >= 0.99999 {
+            return vec4(sanitize_rgb(eden_sky_volumetric(refl_dir, em, t)), far);
+        }
+
+        let dist = lens_distance(l, dir, s.depth, near, far);
+        let virt_pos = l.eye + dir * dist;
+        let real_pos = vec3(virt_pos.x, -virt_pos.y, virt_pos.z);
+        let real_n = safe_norm(vec3(s.normal.x, -s.normal.y, s.normal.z), vec3(0.0, 1.0, 0.0));
+        let tag = at(tags, clamp(s.id / 2, 0, count(tags) - 1));
+        let wm_r = sample_world(world_map, real_pos.xz);
+        let gen_r = eval_genesis_wave(real_pos, real_n, em, t);
+        let fp_r = RtFootprint { p_dx: vec3(0.04, 0.0, 0.0), p_dy: vec3(0.0, 0.0, 0.04) };
+        let lit = shade_material_pbr(
+            tag.mat, tag, s.uv, real_pos, real_n, refl_dir, fp_r, world_map, atlas,
+            granite_albedo, granite_normal, bark_albedo, bark_normal, floor_albedo, floor_normal,
+            em, gen_r, dist, t, breeze, wm_r.z, 0.85, 1.0
+        );
+        let hazed = apply_aerial_haze_mood(lit, l.eye, real_pos, refl_dir, em, gen_r, t);
+        return vec4(sanitize_rgb(hazed), dist);
+    }
+}
+
+kernel eden.shade_main@1 {
+    requires { field.read; field.write; time.read; }
+    input surface: Grid<Surface>;
+    input reflected: Grid<Vec4 as f16>;
+    input rt_refl: Grid<Vec4 as f16>;
+    input rt_sh_hits: Rows<TraceHit>;
+    input shadow_surf: Grid<Surface>;
+    input ao_map: Grid<Vec2 as f16>;
+    input tags: Rows<QuadTag>;
+    input world_map: Grid<Vec4>;
+    input atlas: Image;
+    input granite_albedo: Grid<Vec4 as unorm8>;
+    input granite_normal: Grid<Vec2 as unorm8>;
+    input bark_albedo: Grid<Vec4 as unorm8>;
+    input bark_normal: Grid<Vec2 as unorm8>;
+    input floor_albedo: Grid<Vec4 as unorm8>;
+    input floor_normal: Grid<Vec2 as unorm8>;
+    input lens_in: Rows<Lens>;
+    input mood_in: Rows<EdenMood>;
+    input taa_state: Rows<RtTaaState>;
+    param breeze: Float = 1.0;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(surface);
+        let l = at(lens_in, 0);
+        let em = at(mood_in, 0);
+        let jitter = at(taa_state, 0).jitter;
+        let dir = ray(l, q - jitter, ext);
+        let s = at(surface, q);
+        let t = time();
+
+        let sky_t = if em.pulse_active > 0.005 && em.prev_mood != em.mood {
+            smoothstep(8.0, 105.0, em.pulse_r + (1.0 - clamp(dir.y, 0.0, 1.0)) * 18.0)
+        } else {
+            1.0
+        };
+        let sky_storm_w = mix(if em.prev_mood == 3 { 1.0 } else { 0.0 }, if em.mood == 3 { 1.0 } else { 0.0 }, sky_t);
+        if s.id < 0 || s.depth >= 0.99999 {
+            let sky_c = eden_sky_volumetric(dir, em, t) + eden_rain_glint(q, ext, far, t, sky_storm_w, em.flash_pow);
+            return vec4(sanitize_rgb(sky_c), far);
+        }
+
+        let dist = lens_distance(l, dir, s.depth, near, far);
+        let world_pos = l.eye + dir * dist;
+        let tag = at(tags, clamp(s.id / 2, 0, count(tags) - 1));
+        let ss_ao = at_linear(ao_map, (q + 0.5) / ext * size(ao_map));
+
+        // Smooth 2x2 bilinear sample of Capped Half-Res Hardware RT soft sun shadows via `rt_cinema.entpkg`!
+        let rt_ext = size(rt_refl);
+        let rt_lit = rt_sample_shadow_hits(rt_sh_hits, q, ext, int(rt_ext.x), int(rt_ext.y));
+
+        let raw_n = safe_norm(s.normal, vec3(0.0, 1.0, 0.0));
+        let keep_up_m = tag.mat == mat_umbel_flower() || tag.mat == mat_grass_blade()
+            || tag.mat == mat_broadleaf_herb() || tag.mat == mat_woodland_fern();
+        let n_face = if keep_up_m || dot(raw_n, -dir) >= 0.0 { raw_n } else { -raw_n };
+        let gen = eval_genesis_wave(world_pos, n_face, em, t);
+        let rain_c = eden_rain_glint(q, ext, dist, t, gen.storm_w, em.flash_pow);
+
+        // Next-Gen Multi-Mesh Hardware RT + Planar Foliage Creek Stream Optics + Live Raindrop & Footstep Ripples!
+        if tag.mat == mat_water() {
+            let wm = sample_world(world_map, world_pos.xz);
+            let csdf = wm.y;
+            let wn = stream_wave_normal_live(world_pos.xz, csdf, l.eye, em, gen.storm_w, t, breeze);
+            let water_sh = sample_sun_shadow_mode(world_pos, vec3(0.0, 1.0, 0.0), 0.7, q, l, em.mood, shadow_surf, wm.z, rt_lit);
+
+            let refl_ext = size(reflected);
+            let base_rq = (q + 0.5) / ext * refl_ext;
+            let distort_px = vec2(wn.x, wn.z) * (refl_ext.y * 0.115 / (1.0 + dist * 0.075));
+            let rq = clamp(base_rq + distort_px, vec2(1.0, 1.0), refl_ext - vec2(2.0, 2.0));
+            let planar_r = sanitize_rgb(at_linear(reflected, rq).xyz);
+            // Composite 3D Multi-Mesh Hardware RT Reflection (boulders, ridges, watchtower & glowing Spirit Orb!)
+            let rt_rq = clamp((q + 0.5) / ext * rt_ext + vec2(wn.x, wn.z) * (rt_ext.y * 0.115 / (1.0 + dist * 0.075)), vec2(1.0, 1.0), rt_ext - vec2(2.0, 2.0));
+            let rt_r = at_linear(rt_refl, rt_rq);
+            let refl_col = mix(planar_r, sanitize_rgb(rt_r.xyz), clamp(rt_r.w * 0.78, 0.0, 0.85));
+
+            let water_d = max(tag.extra, 0.008);
+            let refr_xz = world_pos.xz + wn.xz * (water_d * 0.45);
+            let warp_xz = refr_xz + vec2(fbm2_fast(refr_xz * 2.8, 2, 821), fbm2_fast(refr_xz * 2.8 + 4.1, 2, 823)) * 0.18;
+            let cobble_big = smoothstep(0.18, 0.84, ridged3_fast(vec3(warp_xz.x * 5.6, 0.6, warp_xz.y * 5.6), 2, 833));
+            let gravel_fine = ridged3_fast(vec3(warp_xz.x * 14.0, 0.3, warp_xz.y * 14.0), 2, 829);
+            let stone_var = value2(warp_xz * 6.5, 839);
+            let warm_stone = mix(vec3(0.042, 0.046, 0.036), vec3(0.24, 0.222, 0.182), cobble_big * 0.72 + gravel_fine * 0.28);
+            let slate_stone = mix(vec3(0.032, 0.042, 0.040), vec3(0.175, 0.192, 0.184), cobble_big * 0.66 + gravel_fine * 0.34);
+            let pebble_col = mix(slate_stone, warm_stone, stone_var);
+            let caust_p = warp_xz * vec2(4.2, 5.8) + vec2(0.0, t * 1.15);
+            let caustic = smoothstep(0.56, 0.92, ridged3_fast(vec3(caust_p.x, 0.4, caust_p.y), 2, 853))
+                * exp(-water_d * 5.5) * (0.45 + 0.55 * water_sh);
+            let mood_bed_scale = mix(1.0, 0.18, gen.night_w) * mix(1.0, 0.48, gen.storm_w);
+            let bed_lit = pebble_col * ((0.45 + 1.18 * wm.w + 1.05 * water_sh + caustic * 0.85) * mood_bed_scale) * mix(0.45, 1.0, ss_ao.x);
+            let deep_tint = vec3(0.018, 0.030, 0.024) * (0.35 + 0.75 * wm.w) * mood_bed_scale;
+            let beer_rgb = vec3(exp(-water_d * 4.6), exp(-water_d * 3.1), exp(-water_d * 3.8));
+            let transmitted = mix(deep_tint, bed_lit, beer_rgb);
+
+            let ndotv = max(dot(wn, -dir), 0.02);
+            let shallow_clear = smoothstep(0.015, 0.16, water_d);
+            let fresnel = (0.04 + 0.92 * safe_pow(1.0 - ndotv, 3.8)) * mix(0.26, 1.0, shallow_clear);
+
+            let sun = world_sun_dir_for(em.mood);
+            let h_vec = safe_norm(sun - dir, vec3(0.0, 1.0, 0.0));
+            let glint_tint = mix(vec3(2.45, 2.50, 2.55), vec3(4.8, 2.4, 0.85), gen.gold_w) * mix(1.0, 0.42, gen.night_w);
+            let sun_glint = glint_tint * safe_pow(max(dot(wn, h_vec), 0.0), 160.0) * (0.76 * water_sh + 0.12 * wm.w);
+            let sky_h = safe_norm(vec3(0.0, 1.0, 0.0) - dir, vec3(0.0, 1.0, 0.0));
+            let sky_gap = smoothstep(0.54, 0.90, wm.w) * (0.20 + 0.80 * water_sh);
+            let ripple_shimmer = vec3(0.95, 1.04, 1.15) * safe_pow(max(dot(wn, sky_h), 0.0), 110.0) * 0.28 * sky_gap * (1.0 - gen.night_w * 0.7);
+            let b_dist = length(world_pos.xz - vec2(creek_center_x(12.78) + 0.36, 12.78));
+            let wake_foam = smoothstep(0.66, 0.36, b_dist) * smoothstep(0.35, 0.80, fbm2_fast(world_pos.xz * 12.0 + vec2(0.0, t * 2.2), 2, 863)) * 0.28;
+            let gen_water = vec3(0.95, 6.8, 3.6) * gen.topo_glow;
+
+            let water_col = mix(transmitted, refl_col, fresnel) + sun_glint + ripple_shimmer
+                + vec3(0.88, 0.94, 0.98) * (wake_foam * wm.w * mood_bed_scale) + gen_water;
+            let hazed_w = apply_aerial_haze_mood(water_col, l.eye, world_pos, dir, em, gen, t);
+            return vec4(sanitize_rgb(hazed_w + rain_c), dist);
+        }
+
+        let wm_m = sample_world(world_map, world_pos.xz);
+        // Compute ray-differential footprint strictly on PBR-textured surfaces (rock/bark/terrain) so grass/leaves pay 0 cost
+        // while PBR maps enjoy full auto-generated GPU mipmap chains + 16x hardware anisotropic filtering!
+        let needs_fp = tag.mat == mat_rock() || tag.mat == mat_bark_dark() || tag.mat == mat_terrain();
+        let fp = if needs_fp {
+            rt_compute_footprint(l, q, jitter, ext, world_pos, n_face, dir, dist, near, far)
+        } else {
+            RtFootprint { p_dx: vec3(0.0, 0.0, 0.0), p_dy: vec3(0.0, 0.0, 0.0) }
+        };
+        let real_sh = sample_sun_shadow_mode(world_pos, n_face, dot(n_face, world_sun_dir_for(em.mood)), q, l, em.mood, shadow_surf, wm_m.z, rt_lit);
+        let solid_base = shade_material_pbr(
+            tag.mat, tag, s.uv, world_pos, raw_n, dir, fp, world_map, atlas,
+            granite_albedo, granite_normal, bark_albedo, bark_normal, floor_albedo, floor_normal,
+            em, gen, dist, t, breeze, real_sh, ss_ao.x, ss_ao.y
+        );
+
+        // Wet Granite Creek Boulders also catch live Multi-Mesh Hardware RT Glossy Reflections!
+        let solid = if tag.mat == mat_rock() && world_pos.y < 0.35 {
+            let rq_r = clamp((q + 0.5) / ext * rt_ext, vec2(0.0, 0.0), rt_ext - vec2(1.0, 1.0));
+            let r_hit = at_linear(rt_refl, rq_r);
+            let wet_f = (1.0 - smoothstep(0.02, 0.35, world_pos.y)) * r_hit.w * 0.32;
+            solid_base + sanitize_rgb(r_hit.xyz) * wet_f
+        } else {
+            solid_base
+        };
+
+        let hazed = apply_aerial_haze_mood(solid, l.eye, world_pos, dir, em, gen, t);
+        return vec4(sanitize_rgb(hazed + rain_c), dist);
+    }
+}

@@ -1,0 +1,395 @@
+// Multi-Species Structural European Woodland & Valley Forest (`119,200` quads):
+//   0 .. 73600      : 80 Hero Structural Trees x 920 quads (8-sided fluted trunk +
+//                     6 crooked Order-1 scaffold boughs + 18 Order-2 forks + 544 branchlet sprays)
+//   73600 .. 119200 : 380 Mixed-Species Valley, Crest & Mountain Trees x 120 quads
+use "random.entpkg";
+use "geometry.entpkg";
+use "world.ent";
+use "atlas.ent";
+use "tree_species.ent";
+
+fn pick_woodland_species(h_sp: Float, is_riparian: Bool, is_mountain: Bool) -> Int {
+    if is_mountain {
+        // Lush European broadleaf-clothed mountain slopes mixed with compact spruce (never skinny spikes!)
+        return if h_sp < 0.62 { 0 } else if h_sp < 0.80 { 1 } else { 4 };
+    }
+    if is_riparian {
+        return if h_sp < 0.34 { 3 } else if h_sp < 0.58 { 2 } else if h_sp < 0.86 { 0 } else { 1 };
+    }
+    return if h_sp < 0.52 {
+        0 // Broad Spreading Ancient Oak & Beech domes (`Reference 3 & 4` valley canopy!)
+    } else if h_sp < 0.74 {
+        1 // Full Columnar Hornbeam / Emergent Ash
+    } else if h_sp < 0.88 {
+        2 // Weeping Silver Birch
+    } else {
+        4 // Compact Conical Norway Spruce / Scots Pine
+    };
+}
+
+// Distinct whole-tree silhouette proportions per species (lush billowing European broadleaf crowns!)
+fn species_dimensions(species: Int, is_shrub: Int, h_var: Float, r_var: Float) -> Vec2 {
+    if is_shrub != 0 {
+        return vec2(3.8 + h_var * 2.2, 2.7 + r_var * 1.3);
+    }
+    if species == 0 {
+        // Broad, wide-domed Pedunculate Oak & Beech (`Reference 3 & 4` cauliflower canopy!)
+        return vec2(9.6 + h_var * 4.4, 5.2 + r_var * 2.4);
+    }
+    if species == 1 {
+        // Full-crowned Emergent Hornbeam / Ash (never a skinny stick!)
+        return vec2(12.2 + h_var * 4.2, 3.6 + r_var * 1.4);
+    }
+    if species == 2 {
+        // Graceful cascading Weeping Silver Birch
+        return vec2(9.6 + h_var * 3.6, 3.1 + r_var * 1.2);
+    }
+    if species == 3 {
+        // Leaning Multi-Stem Streamside Willow / Alder
+        return vec2(7.8 + h_var * 3.2, 4.1 + r_var * 1.6);
+    }
+    // Compact lush Conical Norway Spruce / Pine
+    return vec2(11.4 + h_var * 3.8, 3.4 + r_var * 1.2);
+}
+
+fn hero_tree_spec(world_map: Grid<Vec4>, tree_id: Int) -> TreeSpec {
+    let seed = tree_id * 47 + 3101;
+    let h1 = hash1(seed + 1, 307);
+    let h2 = hash1(seed + 2, 307);
+    let h3 = hash1(seed + 3, 307);
+    let h4 = hash1(seed + 4, 307);
+
+    let xz = if tree_id == 0 {
+        // Twin-stemmed Weeping Silver Birch gleaming on left creek bank (Preset 0 / Reference 1!)
+        let z = -4.6;
+        vec2(creek_center_x(z) - 2.35, z)
+    } else if tree_id == 1 {
+        // Multi-stem Riparian Alder on right creek bank keeping a wide ~3.2m sky reflection corridor over the water!
+        let z = -5.2;
+        vec2(creek_center_x(z) + 4.35, z)
+    } else if tree_id == 2 {
+        // Soft-bokeh overarching right-foreground foliage framing Preset 1 right edge (`Reference 2`)
+        let z = 12.65;
+        vec2(creek_center_x(z) + 2.50, z)
+    } else if tree_id == 3 {
+        // Sunlit background trees flanking (not closing!) the far creek sky corridor (`z = -21..-24`)
+        let z = -21.0;
+        vec2(creek_center_x(z) - 3.65, z)
+    } else if tree_id == 4 {
+        let z = -23.5;
+        vec2(creek_center_x(z) + 3.85, z)
+    } else if tree_id == 5 {
+        // Iconic Solitary Pedunculate Oak standing gracefully on the far sunlit right-third green knoll (`Reference 3`!)
+        vec2(21.5, -90.0)
+    } else if tree_id == 6 {
+        // Picturesque mid-slope Oak & Hawthorn cluster on the steep left crest WITHOUT blocking Tower Spire (`Reference 4`!)
+        vec2(-24.8, -69.0)
+    } else if tree_id == 7 {
+        vec2(-27.8, -66.0)
+    } else if tree_id == 8 {
+        // Towering Columnar Emergent Ash on left-midground treeline (`Reference 3` left-of-center!)
+        vec2(-22.5, -84.5)
+    } else if tree_id < 15 {
+        // Background woodland framing the stream corridor with a wide open central sky & portal window for Preset 4!
+        let u = float(tree_id - 9) / 6.0;
+        let z = mix(-22.0, -31.5, u);
+        let side = if (tree_id & 1) == 0 { -1.0 } else { 1.0 };
+        vec2(creek_center_x(z) + side * (4.6 + h1 * 3.6), z)
+    } else if tree_id < 52 {
+        let z = mix(24.5, -26.0, float(tree_id - 15) / 37.0) + (h1 - 0.5) * 2.2;
+        let side = if (tree_id & 1) == 0 { -1.0 } else { 1.0 };
+        let is_understorey = (tree_id % 4) == 2;
+        let bank_off = if is_understorey { 3.3 + h2 * 1.4 } else { 5.25 + safe_pow(h2, 1.25) * 9.5 };
+        vec2(creek_center_x(z) + side * bank_off, z)
+    } else {
+        let k = tree_id - 52;
+        if k < 14 {
+            vec2(-26.0 - h1 * 9.5, mix(-34.0, -84.0, float(k) / 14.0 + (h2 - 0.5) * 0.05))
+        } else {
+            // Keep right green knoll (`x in [6, 36], z > -104`) open around solitary oak `tree_id = 5`!
+            let bx = mix(-32.0, 46.0, float(k - 14) / 14.0 + (h1 - 0.5) * 0.04);
+            let push = exp(-sq_pos((bx - 21.5) / 15.0)) * 22.0;
+            vec2(bx, -85.5 - h2 * 6.5 - push)
+        }
+    };
+
+    let wm = sample_world(world_map, xz);
+    let csdf = wm.y;
+    let gy = wm.x;
+    let valid = csdf > 1.55 || tree_id == 2;
+
+    let is_shrub = if tree_id == 2 || tree_id == 7 || (tree_id >= 15 && tree_id < 52 && (tree_id % 4) == 2) || (tree_id >= 52 && (tree_id % 5) == 0) { 1 } else { 0 };
+    let species = if tree_id == 0 {
+        2 // Twin-stem Weeping Silver Birch
+    } else if tree_id == 1 || tree_id == 2 || tree_id == 3 {
+        3 // Multi-Stem Riparian Alder / Willow
+    } else if tree_id == 5 || tree_id == 6 {
+        0 // Gnarled Pedunculate Oak
+    } else if tree_id == 8 {
+        1 // Tall Columnar Emergent Ash
+    } else {
+        pick_woodland_species(h4, tree_id < 52, false)
+    };
+
+    let dims = species_dimensions(species, is_shrub, h3, h2);
+    let height = if tree_id == 0 {
+        9.6
+    } else if tree_id == 1 {
+        7.8
+    } else if tree_id == 2 {
+        2.5
+    } else if tree_id == 5 {
+        5.4
+    } else if tree_id == 6 {
+        5.0
+    } else if tree_id == 8 {
+        18.2
+    } else if tree_id < 52 && is_shrub == 0 {
+        min(dims.x, 11.5)
+    } else {
+        dims.x
+    };
+    let crown_r = if tree_id == 0 {
+        2.05
+    } else if tree_id == 1 {
+        2.45
+    } else if tree_id == 2 {
+        1.55
+    } else if tree_id == 5 {
+        2.55
+    } else if tree_id == 6 {
+        2.7
+    } else if tree_id == 8 {
+        3.4
+    } else if tree_id < 52 && is_shrub == 0 {
+        min(dims.y, 2.75)
+    } else {
+        dims.y
+    };
+
+    let toward_stream = if tree_id < 52 { -sign(xz.x - creek_center_x(xz.y)) } else { 0.0 };
+    let lean = if tree_id == 2 {
+        vec2(-1.15, 0.15)
+    } else if tree_id == 5 {
+        vec2(0.10, -0.06)
+    } else if tree_id < 52 {
+        vec2(toward_stream * 0.15 + (h1 - 0.5) * 0.45, (h2 - 0.5) * 0.45)
+    } else {
+        vec2((h1 - 0.5) * 0.50, (h2 - 0.5) * 0.50)
+    };
+
+    return TreeSpec {
+        root: vec3(xz.x, gy - 0.16, xz.y),
+        height: height,
+        crown_r: crown_r,
+        lean: lean,
+        species: species,
+        is_shrub: is_shrub,
+        seed: seed,
+        valid: valid
+    };
+}
+
+fn valley_tree_spec(world_map: Grid<Vec4>, v_id: Int) -> TreeSpec {
+    let seed = v_id * 59 + 8101;
+    let h1 = hash1(seed + 1, 313);
+    let h2 = hash1(seed + 2, 313);
+    let h3 = hash1(seed + 3, 313);
+    let h4 = hash1(seed + 4, 313);
+
+    let xz = if v_id < 210 {
+        let row = v_id / 21;
+        let col = v_id % 21;
+        let bx = mix(-62.0, 68.0, (float(col) + h1 * 0.85) / 21.0);
+        let knoll_push = exp(-sq_pos((bx - 21.5) / 15.0)) * 22.0;
+        let bz = mix(-85.5, -135.0, (float(row) + h2 * 0.85) / 10.0) - knoll_push;
+        vec2(bx, bz)
+    } else if v_id < 310 {
+        let k = v_id - 210;
+        let row = k / 10;
+        let col = k % 10;
+        let bz = mix(-28.0, -86.0, (float(row) + h2 * 0.85) / 10.0);
+        let edge_x = -25.0 - sin(bz * 0.06) * 3.0;
+        let bx = edge_x - (float(col) + h1 * 0.85) * 3.5;
+        vec2(bx, bz)
+    } else {
+        let k = v_id - 310;
+        if k < 40 {
+            let az = float(k) * 2.399963;
+            let rad = sqrt((float(k) + 0.5) / 40.0) * 18.5;
+            vec2(-36.0 + cos(az) * rad, -154.0 + sin(az) * rad * 0.82)
+        } else {
+            let rk = k - 40;
+            let az = float(rk) * 2.399963 + 1.1;
+            let rad = sqrt((float(rk) + 0.5) / 30.0) * 16.5;
+            vec2(24.0 + cos(az) * rad, -160.0 + sin(az) * rad * 0.82)
+        }
+    };
+
+    let wm = sample_world(world_map, xz);
+    let gy = wm.x;
+    let csdf = wm.y;
+    let valid = csdf > 2.2;
+    let is_mountain = v_id >= 310;
+    let is_edge_shrub = (!is_mountain) && ((v_id < 21 && (v_id % 3) == 0) || (v_id >= 210 && ((v_id - 210) % 10) == 0 && (v_id & 1) == 0));
+    let species = pick_woodland_species(h4, false, is_mountain);
+    let dims = species_dimensions(species, if is_edge_shrub { 1 } else { 0 }, h3, h2);
+    let scale_m = if is_mountain { 0.44 } else { 1.0 };
+
+    return TreeSpec {
+        root: vec3(xz.x, gy - 0.35, xz.y),
+        height: dims.x * scale_m,
+        crown_r: dims.y * scale_m,
+        lean: vec2((h1 - 0.5) * 0.60, (h2 - 0.5) * 0.60),
+        species: species,
+        is_shrub: if is_edge_shrub { 1 } else { 0 },
+        seed: seed,
+        valid: valid
+    };
+}
+
+kernel eden.forest_quads@1 {
+    requires { field.read; field.write; time.read; }
+    input lens_in: Rows<Lens>;
+    input world_map: Grid<Vec4>;
+    param breeze: Float = 1.0;
+    output result: Rows<Quad>;
+
+    compute {
+        let idx = element();
+        let t = time();
+        let eye = at(lens_in, 0).eye;
+
+        // ================= 1. 80 Hero Multi-Species Structural Trees (73,600 quads) =================
+        if idx < 73600 {
+            let tree_id = idx / 920;
+            let local = idx % 920;
+            let spec = hero_tree_spec(world_map, tree_id);
+            if !spec.valid {
+                return empty_quad();
+            }
+
+            // 1a. Smooth 12-Ring Order-0 Fluted Trunk (12 x 8 = 96 quads -> 0..96)
+            if local < 96 {
+                let ring = local / 8;
+                let side = local % 8;
+                let s0 = float(ring) / 12.0;
+                let s1 = float(ring + 1) / 12.0;
+                let p0 = trunk_spine_pos(spec, s0, t, breeze);
+                let p1 = trunk_spine_pos(spec, s1, t, breeze);
+                let t0 = trunk_spine_tan(spec, s0, t, breeze);
+                let t1 = trunk_spine_tan(spec, s1, t, breeze);
+                return bark_tube_quad(spec, p0, p1, t0, t1, 0.1, 0.1, side, 8, s0, s1, true, ring);
+            }
+
+            // 1b. 6 Order-1 Crooked Primary Scaffold Boughs with Swollen Collars (6 x 4 x 5 = 120 quads -> 96..216)
+            if local < 216 {
+                let bi = local - 96;
+                let bough_id = bi / 20;
+                let rem = bi % 20;
+                let ring = rem / 5;
+                let side = rem % 5;
+                let u0 = float(ring) / 4.0;
+                let u1 = float(ring + 1) / 4.0;
+                let seg = bough1_controls(spec, bough_id, t, breeze);
+                let p0 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+                let p1 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+                let t0 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+                let t1 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+                let r0 = bough1_radius(spec, bough_id, u0);
+                let r1 = bough1_radius(spec, bough_id, u1);
+                return bark_tube_quad(spec, p0, p1, t0, t1, r0, r1, side, 5, 0.35 + u0 * 0.5, 0.35 + u1 * 0.5, false, 20 + bough_id);
+            }
+
+            // 1c. 16 Order-2 Secondary Forked Limbs (16 x 3 x 3 = 144 quads -> 216..360)
+            if local < 360 {
+                let si = local - 216;
+                let sub_id = si / 9;
+                let rem = si % 9;
+                let ring = rem / 3;
+                let side = rem % 3;
+                let u0 = float(ring) / 3.0;
+                let u1 = float(ring + 1) / 3.0;
+                let seg = bough2_controls(spec, sub_id, t, breeze);
+                let p0 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+                let p1 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+                let t0 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+                let t1 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+                let r0 = mix(0.016, 0.005, u0) * (if spec.is_shrub != 0 { 0.65 } else { 1.0 });
+                let r1 = mix(0.016, 0.005, u1) * (if spec.is_shrub != 0 { 0.65 } else { 1.0 });
+                return bark_tube_quad(spec, p0, p1, t0, t1, r0, r1, side, 3, 0.72 + u0 * 0.25, 0.72 + u1 * 0.25, false, 50 + sub_id);
+            }
+
+            // 1d. 16 Branch- & Spine-Anchored Foliage Pads x 35 Camera-Blended Branchlets = 560 quads (360..920)
+            let fi = local - 360;
+            let pad_id = fi / 35;
+            let leaf_id = fi % 35;
+            let l_sz = if tree_id == 2 {
+                0.34
+            } else if spec.species == 2 {
+                0.46
+            } else if spec.species == 4 {
+                0.52
+            } else if spec.is_shrub != 0 {
+                0.44
+            } else {
+                0.58
+            };
+            return branch_foliage_quad(world_map, spec, pad_id, 16, leaf_id, 35, l_sz, eye, t, breeze);
+        }
+
+        // ================= 2. 380 Mixed-Species Valley, Crest & Mountain Trees (45,600 quads) =================
+        let vi = idx - 73600;
+        let v_id = vi / 120;
+        let local = vi % 120;
+        let spec = valley_tree_spec(world_map, v_id);
+        if !spec.valid {
+            return empty_quad();
+        }
+
+        if local < 6 {
+            let ring = local / 3;
+            let side = local % 3;
+            let s0 = float(ring) * 0.46;
+            let s1 = float(ring + 1) * 0.46;
+            let p0 = trunk_spine_pos(spec, s0, t, breeze * 0.65);
+            let p1 = trunk_spine_pos(spec, s1, t, breeze * 0.65);
+            let t0 = trunk_spine_tan(spec, s0, t, breeze * 0.65);
+            let t1 = trunk_spine_tan(spec, s1, t, breeze * 0.65);
+            return bark_tube_quad(spec, p0, p1, t0, t1, 0.1, 0.1, side, 3, s0, s1, true, ring);
+        }
+        if local < 24 {
+            let bi = local - 6;
+            let bough_id = bi / 6;
+            let rem = bi % 6;
+            let ring = rem / 3;
+            let side = rem % 3;
+            let u0 = float(ring) * 0.48;
+            let u1 = float(ring + 1) * 0.48;
+            let seg = bough1_controls(spec, bough_id * 2, t, breeze * 0.65);
+            let p0 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+            let p1 = bezier3(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+            let t0 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u0);
+            let t1 = bezier3_tangent(seg.p0, seg.p1, seg.p2, seg.p3, u1);
+            let r0 = bough1_radius(spec, bough_id * 2, u0);
+            let r1 = bough1_radius(spec, bough_id * 2, u1);
+            return bark_tube_quad(spec, p0, p1, t0, t1, r0, r1, side, 3, 0.45 + u0 * 0.4, 0.45 + u1 * 0.4, false, 10 + bough_id);
+        }
+
+        let fi = local - 24;
+        let pad_id = fi / 8;
+        let leaf_id = fi % 8;
+        let v_sz = if v_id >= 310 {
+            1.15
+        } else if spec.species == 2 {
+            1.35
+        } else if spec.species == 4 {
+            1.32
+        } else if spec.species == 1 {
+            1.52
+        } else {
+            1.78
+        };
+        return branch_foliage_quad(world_map, spec, pad_id, 12, leaf_id, 8, v_sz, eye, t, breeze * 0.65);
+    }
+}

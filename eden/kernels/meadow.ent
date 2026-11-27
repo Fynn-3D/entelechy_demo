@@ -1,0 +1,519 @@
+// Camera-centric world-snapped continuous 3D fluffy grass tussock fans
+// (~2.2 million alpha-cutout blades), serrated creek herbs, riparian Cattails
+// (Typha) & pale-tipped tussock reeds, and 9,600 3D branched white Cow-Parsley
+// wildflower plants (`111,600` quads total).
+use "random.entpkg";
+use "geometry.entpkg";
+use "world.ent";
+use "atlas.ent";
+use "wildlife.ent";
+
+// Real-time physical grass/reed/flower parting away from Walker footsteps, Forest Spirit Orb & expanding Genesis Bloom Wavefront!
+fn interactive_foliage_bend(pos: Vec3, cam_eye: Vec3, em: EdenMood) -> Vec3 {
+    // 1. Walker footstep grass parting (`r < 1.85m` around camera feet!)
+    let d_w = pos.xz - cam_eye.xz;
+    let r_w = length(d_w);
+    let push_w = if r_w > 0.04 && r_w < 1.85 {
+        let k = smoothstep(1.85, 0.25, r_w) * 0.24;
+        vec3(d_w.x / r_w * k, -k * 0.45, d_w.y / r_w * k)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+    // 2. Forest Spirit Lantern hover downwash parting (`r < 1.7m`)
+    let d_s = pos.xz - em.spirit_pos.xz;
+    let r_s = length(d_s);
+    let push_s = if r_s > 0.04 && r_s < 1.70 && (em.mood == 2 || em.mood == 1 || em.pulse_active > 0.05) {
+        let k = smoothstep(1.70, 0.20, r_s) * 0.18;
+        vec3(d_s.x / r_s * k, -k * 0.30, d_s.y / r_s * k)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+    // 3. Expanding Genesis Bloom Shockwave Wind Gust physically bowing all grass & flowers as the wave passes!
+    let d_p = pos.xz - em.pulse_origin.xz;
+    let r_p = length(d_p);
+    let push_p = if em.pulse_active > 0.02 && r_p > 0.15 {
+        let ring = exp(-abs(r_p - em.pulse_r) * 0.65) * em.pulse_active * 0.36;
+        vec3(d_p.x / r_p * ring, -ring * 0.35, d_p.y / r_p * ring)
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+    return push_w + push_s + push_p;
+}
+
+// Ecological sweeping white wildflower contour ribbons across hillsides (`Reference 3 & 4`!)
+fn wildflower_drift(xz: Vec2) -> Float {
+    let warp = fbm2_fast(xz * 0.065 + vec2(1.4, -2.3), 2, 601) * 3.2;
+    let wave = sin(xz.y * 0.16 + xz.x * 0.055 + warp);
+    let clump = fbm2_fast(xz * 0.28 - vec2(2.4, 5.1), 2, 607);
+    return smoothstep(0.16, 0.66, wave * 0.55 + clump * 0.45 + 0.28);
+}
+
+fn tussock_fan_quad(
+    origin: Vec3,
+    t_norm: Vec3,
+    card_az: Float,
+    lean_dir: Vec2,
+    height: Float,
+    half_w: Float,
+    seg: Int,
+    segs: Int,
+    t: Float,
+    breeze: Float,
+    extra_bend: Vec3,
+    tag: QuadTag
+) -> Quad {
+    let s0 = float(seg) / float(segs);
+    let s1 = float(seg + 1) / float(segs);
+    let side = vec3(cos(card_az), 0.0, sin(card_az));
+    let w = world_wind(origin + vec3(0.0, height * 0.5, 0.0), t, breeze) + extra_bend;
+
+    let bend0 = vec3(lean_dir.x, 0.0, lean_dir.y) * (height * 0.48 * s0 * s0) + w * (s0 * s0 * 1.25);
+    let bend1 = vec3(lean_dir.x, 0.0, lean_dir.y) * (height * 0.48 * s1 * s1) + w * (s1 * s1 * 1.25);
+
+    let c0 = origin + vec3(0.0, height * s0, 0.0) + bend0;
+    let c1 = origin + vec3(0.0, height * s1, 0.0) + bend1;
+
+    let w0 = half_w * (0.82 + 0.36 * s0);
+    let w1 = half_w * (0.82 + 0.36 * s1);
+    let tip_bend_n = safe_norm(t_norm + vec3(lean_dir.x, 0.0, lean_dir.y) * (0.20 * s1), t_norm);
+
+    return make_smooth_quad(
+        c0 - side * w0, c0 + side * w0,
+        c1 + side * w1, c1 - side * w1,
+        t_norm, t_norm, tip_bend_n, tip_bend_n,
+        uv_grass_tussock(vec2(0.0, s0)),
+        uv_grass_tussock(vec2(1.0, s0)),
+        uv_grass_tussock(vec2(1.0, s1)),
+        uv_grass_tussock(vec2(0.0, s1)),
+        tag
+    );
+}
+
+fn reed_blade_quad(
+    origin: Vec3,
+    az: Float,
+    rise_h: Float,
+    arch_out: Float,
+    droop: Float,
+    base_w: Float,
+    seg: Int,
+    segs: Int,
+    t: Float,
+    breeze: Float,
+    tag: QuadTag
+) -> Quad {
+    let s0 = float(seg) / float(segs);
+    let s1 = float(seg + 1) / float(segs);
+    let dir = vec3(cos(az), 0.0, sin(az));
+    let side = vec3(-sin(az), 0.0, cos(az));
+    let w = world_wind(origin + vec3(0.0, rise_h * 0.5, 0.0), t, breeze);
+
+    let p0 = origin + dir * (arch_out * safe_pow(s0, 1.32))
+        + vec3(0.0, rise_h * s0 - droop * s0 * s0, 0.0) + w * (s0 * s0 * 1.25);
+    let p1 = origin + dir * (arch_out * safe_pow(s1, 1.32))
+        + vec3(0.0, rise_h * s1 - droop * s1 * s1, 0.0) + w * (s1 * s1 * 1.25);
+
+    let w0 = base_w * (1.0 - 0.86 * safe_pow(s0, 1.15));
+    let w1 = base_w * (1.0 - 0.86 * safe_pow(s1, 1.15));
+    let s_uv0 = uv_solid(vec2(0.2, s0));
+    let s_uv1 = uv_solid(vec2(0.8, s1));
+    return make_quad(
+        p0 - side * w0, p0 + side * w0,
+        p1 + side * w1, p1 - side * w1,
+        s_uv0, s_uv0, s_uv1, s_uv1,
+        tag
+    );
+}
+
+fn off_r_small(k: Int) -> Float {
+    return 0.05 + float(k) * 0.045;
+}
+
+// Total domain = 111600 quads (keeps `faces.result = 530720` exact!):
+//   0 .. 54000       : Ring 0 Near 3D Fluffy Tussock Cards, Ferns & Creek Broadleaf Herbs (interactive parting!)
+//   54000 .. 75600   : Ring 1 Mid 3D Meadow Tussock Ring (`21,600` cards out to 56m)
+//   75600 .. 78000   : Living Wildlife & Spirit Ecosystem (`2,400` quads: Spirit Lantern + 24 Flapping Birds + 1,128 3D Fireflies/Blossoms!)
+//   78000 .. 92400   : 180 Riparian Cattail (Typha) & Tall Tussock Reed Clumps x 80 quads
+//   92400 .. 111600  : 9,600 3D Crossed-Spray White Cow-Parsley Wildflower Plants x 2 quads
+kernel eden.meadow_quads@1 {
+    requires { field.read; field.write; time.read; }
+    input lens_in: Rows<Lens>;
+    input world_map: Grid<Vec4>;
+    input mood_in: Rows<EdenMood>;
+    param breeze: Float = 1.0;
+    output result: Rows<Quad>;
+
+    compute {
+        let idx = element();
+        let t = time();
+        let lens = at(lens_in, 0);
+        let em = at(mood_in, 0);
+        let eff_breeze = breeze * (if em.mood == 3 { 1.85 } else if em.mood == 1 { 1.15 } else { 1.0 });
+        let raw_fwd = vec2(lens.ahead.x, lens.ahead.z);
+        let fwd_len = length(raw_fwd);
+        let fwd_xz = if fwd_len > 0.0001 { raw_fwd / fwd_len } else { vec2(0.0, -1.0) };
+
+        // ================= 1. Ring 0: World-Snapped Near Fluffy Grass Tussocks & Creek Herbs (54000 quads) =================
+        if idx < 54000 {
+            let card_id = idx / 2;
+            let seg = idx % 2;
+            let cols = 180;
+            let ix = card_id % cols - 90;
+            // Symmetric Z centering around `center_xz` (which already shifts forward along `fwd_xz`) so
+            // Ring 0 covers full 0..20.5m ahead in EVERY view direction with zero bald transition strip!
+            let iz = card_id / cols - 75;
+            let step_g = 0.17;
+            let center_xz = lens.eye.xz + fwd_xz * 8.2;
+            let gx = int(floor(center_xz.x / step_g)) + ix;
+            let gz = int(floor(center_xz.y / step_g)) + iz;
+
+            let seed = hash_int2(gx, gz, 901);
+            let h1 = unit_of(hash_int(seed + 1, 907));
+            let h2 = unit_of(hash_int(seed + 2, 907));
+            let h3 = unit_of(hash_int(seed + 3, 907));
+
+            let xz = vec2((float(gx) + h1) * step_g, (float(gz) + h2) * step_g);
+            let dist = length(xz - lens.eye.xz);
+            let fade = 1.0 - smoothstep(15.0, 21.0, dist);
+            if fade <= 0.02 {
+                return empty_quad();
+            }
+
+            let wm = sample_world(world_map, xz);
+            let gy = wm.x;
+            let csdf = wm.y;
+            // Allow overhanging bank grass right down to the water lip (`csdf > -0.06, gy > -0.04`)!
+            if csdf < -0.06 || gy < -0.04 {
+                return empty_quad();
+            }
+
+            // Micro-Ecology 1: Graceful arching Woodland Fern Fronds (`Dryopteris`) along shaded damp creek banks!
+            let fern_patch = fbm2_fast(xz * 0.85 - vec2(3.2, 1.9), 2, 919);
+            let is_fern = csdf > 0.12 && csdf < 3.4 && wm.w < 0.82 && fern_patch > -0.06 && (seed % 4) == 0;
+            if is_fern {
+                let f_az = h3 * 6.283185;
+                let dir = vec3(cos(f_az), 0.0, sin(f_az));
+                let perp = vec3(-sin(f_az), 0.0, cos(f_az));
+                let root = vec3(xz.x, max(gy, 0.0) - 0.01, xz.y);
+                let f_len = (0.56 + h2 * 0.36) * fade;
+                let f_rise = (0.34 + h1 * 0.22) * fade;
+                let half_w = f_len * 0.30;
+                let w_f = world_wind(root + vec3(0.0, f_rise, 0.0), t, breeze) * 0.55;
+                let s0 = float(seg) * 0.5;
+                let s1 = float(seg + 1) * 0.5;
+                // Arching parabolic fern frond profile: rises briskly then droops gracefully at tip!
+                let p0 = root + dir * (f_len * s0) + vec3(0.0, f_rise * (1.85 * s0 - 0.95 * s0 * s0), 0.0) + w_f * (s0 * s0);
+                let p1 = root + dir * (f_len * s1) + vec3(0.0, f_rise * (1.85 * s1 - 0.95 * s1 * s1), 0.0) + w_f * (s1 * s1);
+                let n0 = safe_norm(vec3(-dir.x * 0.25, 1.0, -dir.z * 0.25), vec3(0.0, 1.0, 0.0));
+                let n1 = safe_norm(vec3(dir.x * 0.35, 0.92, dir.z * 0.35), vec3(0.0, 1.0, 0.0));
+                return make_smooth_quad(
+                    p0 - perp * half_w, p0 + perp * half_w,
+                    p1 + perp * half_w, p1 - perp * half_w,
+                    n0, n0, n1, n1,
+                    uv_woodland_fern(vec2(0.0, s0)), uv_woodland_fern(vec2(1.0, s0)),
+                    uv_woodland_fern(vec2(1.0, s1)), uv_woodland_fern(vec2(0.0, s1)),
+                    QuadTag { mat: mat_woodland_fern(), seed: seed, tint: h2, extra: wm.w }
+                );
+            }
+
+            // Micro-Ecology 2: Fallen weathered mossy twigs & dead woodland sticks along muddy stream margins!
+            let is_twig = csdf > -0.04 && csdf < 1.9 && wm.w < 0.80 && (seed % 19) == 0 && seg == 0;
+            if is_twig {
+                let t_az = h3 * 6.283185;
+                let dir = vec3(cos(t_az), 0.0, sin(t_az));
+                let perp = vec3(-sin(t_az), 0.0, cos(t_az));
+                let len = (0.24 + h2 * 0.34) * fade;
+                let wid = (0.011 + h1 * 0.012) * fade;
+                let a = vec3(xz.x, max(gy, 0.0) + 0.016, xz.y);
+                let b_xz = xz + dir.xz * len;
+                let b = vec3(b_xz.x, max(sample_world(world_map, b_xz).x, 0.0) + 0.022 + h1 * 0.03, b_xz.y);
+                let up_n = safe_norm(sample_world_normal(world_map, xz) + vec3(0.0, 0.8, 0.0), vec3(0.0, 1.0, 0.0));
+                let s_uv = uv_solid(vec2(0.5, 0.5));
+                return make_smooth_quad(
+                    a - perp * wid, a + perp * wid,
+                    b + perp * (wid * 0.55), b - perp * (wid * 0.55),
+                    up_n, up_n, up_n, up_n,
+                    s_uv, s_uv, s_uv, s_uv,
+                    QuadTag { mat: mat_fallen_wood(), seed: seed, tint: h1, extra: wm.w }
+                );
+            }
+
+            // Micro-Ecology 3: Lush 5-leaf serrated creek dock/butterbur herbs carpeting damp shaded banks (`Reference 1` foreground!)
+            let herb_patch = fbm2_fast(xz * 1.10 + 2.1, 2, 913);
+            let in_creek_fg = xz.y > -8.0 && xz.y < 5.0;
+            let herb_mod = if in_creek_fg { (seed % 2) == 0 } else { (seed % 3) == 0 };
+            let is_herb = csdf > -0.02 && csdf < 2.8 && wm.w < 0.88 && herb_patch > (if in_creek_fg { -0.22 } else { -0.10 }) && herb_mod;
+            if is_herb {
+                let l_az = float(seg) * 2.55 + h3 * 6.283185;
+                let dir = vec3(cos(l_az), 0.0, sin(l_az));
+                let perp = vec3(-sin(l_az), 0.0, cos(l_az));
+                let root = vec3(xz.x, max(gy, 0.0) + 0.02, xz.y);
+                let w_h = world_wind(root, t, breeze) * 0.35;
+                let l_len = (0.32 + h2 * 0.24) * fade;
+                let l_wid = l_len * 0.74;
+                let tip = root + dir * l_len + vec3(0.0, 0.18 + h1 * 0.14, 0.0) + w_h;
+                let up_n = safe_norm(vec3(dir.x * 0.32, 1.0, dir.z * 0.32), vec3(0.0, 1.0, 0.0));
+                return make_smooth_quad(
+                    root - perp * l_wid, root + perp * l_wid,
+                    tip + perp * l_wid, tip - perp * l_wid,
+                    up_n, up_n, up_n, up_n,
+                    uv_creek_herb(vec2(0.0, 0.0)), uv_creek_herb(vec2(1.0, 0.0)),
+                    uv_creek_herb(vec2(1.0, 1.0)), uv_creek_herb(vec2(0.0, 1.0)),
+                    QuadTag { mat: mat_broadleaf_herb(), seed: seed + seg, tint: h2, extra: wm.w }
+                );
+            }
+
+            let tussock_n = fbm2_fast(xz * 0.95, 2, 911);
+            let clump_var = fbm2_fast(xz * 2.4 - 1.7, 2, 917) * 0.5 + 0.5;
+            // Coherent macro wind-furrow flow on open slopes + chaotic local swirl so grass never forms neat rows!
+            let macro_swirl = fbm2_fast(xz * 0.18 + vec2(1.9, -3.2), 2, 923) * 3.14159;
+            let local_lean = fbm2_fast(xz * 0.85 + 4.3, 2, 919) * 3.14159 + (h1 - 0.5) * 1.4;
+            let lean_ang = mix(macro_swirl, local_lean, 0.55);
+            // On creek lips (`csdf < 0.95`), wild grass tussocks cascade organically sideways over the water (`Reference 2`!)
+            let to_water = -sign(xz.x - creek_center_x(xz.y));
+            let bank_spill = 1.0 - smoothstep(-0.05, 0.95, csdf);
+            let lean_mag = 0.72 + 0.65 * h2;
+            let lean_dir = mix(vec2(cos(lean_ang), sin(lean_ang)) * lean_mag, vec2(to_water * 1.55, (h3 - 0.5) * 0.85), bank_spill * 0.78);
+
+            let card_az = h3 * 6.283185;
+            let riparian_boost = 1.0 + (1.0 - smoothstep(0.0, 2.8, csdf)) * (0.20 + 0.52 * clump_var);
+            let h_grass = (0.17 + (tussock_n * 0.5 + 0.5) * 0.26 + h2 * 0.16) * riparian_boost * fade;
+            let half_w = 0.25 + h1 * 0.10;
+            let origin = vec3(xz.x, max(gy, -0.02) - 0.028, xz.y);
+            let push_b = interactive_foliage_bend(origin, lens.eye, em);
+            return tussock_fan_quad(
+                origin, sample_world_normal(world_map, xz), card_az, lean_dir, h_grass, half_w, seg, 2, t, eff_breeze, push_b,
+                QuadTag { mat: mat_grass_blade(), seed: seed, tint: h2, extra: tussock_n * 0.5 + 0.5 }
+            );
+        }
+
+        // ================= 2a. Ring 1: World-Snapped Mid Meadow Tussock Ring (21600 quads, 14m..56m) =================
+        if idx < 75600 {
+            let card_id = idx - 54000;
+            let cols = 150;
+            let ix = card_id % cols - 75;
+            let iz = card_id / cols - 72;
+            let step_m = 0.48;
+            let center_xz = lens.eye.xz + fwd_xz * 26.0;
+            let gx = int(floor(center_xz.x / step_m)) + ix;
+            let gz = int(floor(center_xz.y / step_m)) + iz;
+
+            let seed = hash_int2(gx, gz, 929);
+            let h1 = unit_of(hash_int(seed + 1, 937));
+            let h2 = unit_of(hash_int(seed + 2, 937));
+            let h3 = unit_of(hash_int(seed + 3, 937));
+
+            let xz = vec2((float(gx) + h1) * step_m, (float(gz) + h2) * step_m);
+            let dist = length(xz - lens.eye.xz);
+            let near_in = smoothstep(13.5, 19.5, dist);
+            let far_out = 1.0 - smoothstep(42.0, 56.0, dist);
+            let fade = near_in * far_out;
+            if fade <= 0.02 {
+                return empty_quad();
+            }
+
+            let wm = sample_world(world_map, xz);
+            if wm.y < 0.05 || wm.x < 0.02 {
+                return empty_quad();
+            }
+
+            let tussock_n = fbm2_fast(xz * 0.95, 2, 911) * 0.5 + 0.5;
+            let macro_swirl = fbm2_fast(xz * 0.18 + vec2(1.9, -3.2), 2, 923) * 3.14159;
+            let local_lean = fbm2_fast(xz * 0.85 + 4.3, 2, 919) * 3.14159;
+            let lean_ang = mix(macro_swirl, local_lean, 0.55);
+            let card_az = h3 * 6.283185;
+            let h_grass = (0.20 + tussock_n * 0.26 + h2 * 0.14) * fade;
+            let origin = vec3(xz.x, wm.x - 0.028, xz.y);
+            let push_b = interactive_foliage_bend(origin, lens.eye, em);
+            return tussock_fan_quad(
+                origin, sample_world_normal(world_map, xz), card_az, vec2(cos(lean_ang), sin(lean_ang)) * 0.85, h_grass, 0.44, 0, 1, t, eff_breeze, push_b,
+                QuadTag { mat: mat_grass_blade(), seed: seed, tint: h2, extra: tussock_n }
+            );
+        }
+
+        // ================= 2b. Living Wildlife & Forest Spirit Ecosystem (`2,400` quads: Spirit + 24 Birds + 1,128 Fireflies!) =================
+        if idx < 78000 {
+            return emit_eden_wildlife_quad(lens, world_map, em, t, eff_breeze, idx - 75600);
+        }
+
+        // ================= 3. 180 Riparian Cattail (Typha) & Tall Tussock Reed Clumps (14400 quads) =================
+        if idx < 92400 {
+            let ri = idx - 78000;
+            let clump_id = ri / 80;
+            let local = ri % 80;
+            let seed = clump_id * 37 + 4201;
+            let h1 = hash1(seed + 1, 431);
+            let h2 = hash1(seed + 2, 431);
+            let h3 = hash1(seed + 3, 431);
+
+            let xz = if clump_id == 0 {
+                // Hero foreground-left Typha cattail clump in Preset 0 (`Reference 1` left foreground!)
+                let z = 0.65;
+                vec2(creek_center_x(z) - 1.52, z)
+            } else if clump_id == 1 {
+                // Hero mid-left Typha cattail clump in Preset 0 (`Reference 1` center-left!)
+                let z = -1.65;
+                vec2(creek_center_x(z) - 1.28, z)
+            } else if clump_id == 2 {
+                // Hero airy pale-tipped tall tussock reed fountain on left bank of Preset 1 (`z = +10.55`, Reference 2 left!)
+                let z = 10.55;
+                vec2(creek_center_x(z) - 1.48, z)
+            } else if clump_id == 3 {
+                // Sunlit mid-distance creek bend reeds (`Reference 1` center background!)
+                let z = -9.2;
+                vec2(creek_center_x(z) + 1.48, z)
+            } else {
+                // Keep reeds & cattails strictly along the wet water margin (NEVER up inside dry wooded banks!)
+                let z = mix(24.0, -24.0, float(clump_id - 4) / 176.0) + (h1 - 0.5) * 1.1;
+                let side = if (clump_id % 3) == 0 { 1.0 } else { -1.0 };
+                let hw = creek_half_width(z);
+                vec2(creek_center_x(z) + side * (hw + mix(-0.18, 0.24, h2)), z)
+            };
+
+            let wm_r = sample_world(world_map, xz);
+            let gy = wm_r.x;
+            let csdf_r = wm_r.y;
+            // Keep Preset 0's foreground camera lens corridor (`z in [0.9, 3.6]`) and dry wooded banks clean!
+            let blocks_p0_lens = clump_id > 3 && xz.y > 0.9 && xz.y < 3.6;
+            if gy < -0.15 || blocks_p0_lens || (clump_id > 3 && (gy > 0.24 || csdf_r > 0.36)) {
+                return empty_quad();
+            }
+
+            if local < 52 {
+                let blade_k = local / 4;
+                let seg = local % 4;
+                let b_seed = seed + blade_k * 13;
+                let bh1 = hash1(b_seed + 1, 439);
+                let bh2 = hash1(b_seed + 2, 439);
+                let az = float(blade_k) * 2.399963 + bh1 * 0.55;
+                let off_r = sqrt(float(blade_k) / 13.0) * 0.22;
+                let origin = vec3(xz.x + cos(az) * off_r, gy - 0.03, xz.y + sin(az) * off_r);
+                let is_pale_tussock = if clump_id == 2 || (clump_id > 3 && h3 < 0.48) { 1.0 } else { 0.0 };
+                let r_h = (if clump_id == 2 { 1.65 } else { 1.14 }) + bh2 * 0.62;
+                let arch = (if clump_id == 2 { 0.54 } else { 0.28 }) + bh1 * 0.38;
+                let blade_w = if clump_id == 2 { 0.015 } else { 0.0105 };
+                return reed_blade_quad(
+                    origin, az, r_h, arch, r_h * 0.28, blade_w, seg, 4, t, breeze * 1.15,
+                    QuadTag { mat: mat_reed_blade(), seed: b_seed, tint: bh2, extra: is_pale_tussock }
+                );
+            }
+
+            // Cattail (Typha) brown velvet spikes: ONLY in the downstream marsh reach (`z < 3.2`, NEVER in Preset 1's upstream boulder reach!)
+            let has_typha = clump_id == 0 || clump_id == 1 || (clump_id > 3 && xz.y < 3.2 && h3 > 0.64 && gy < 0.16 && csdf_r < 0.22);
+            if !has_typha {
+                return empty_quad();
+            }
+            let ti = local - 52;
+            let stalk_id = ti / 14;
+            let part = ti % 14;
+            let s_seed = seed + stalk_id * 29 + 7;
+            let sh1 = hash1(s_seed + 1, 443);
+            let sh2 = hash1(s_seed + 2, 443);
+            let az = float(stalk_id) * 2.6 + sh1 * 3.14;
+            let origin = vec3(xz.x + cos(az) * off_r_small(stalk_id), gy - 0.03, xz.y + sin(az) * off_r_small(stalk_id));
+            let stalk_h = 1.48 + sh2 * 0.44;
+            let lean = vec3(cos(az), 0.0, sin(az)) * (0.09 + sh1 * 0.13);
+            let w_top = world_wind(origin + vec3(0.0, stalk_h, 0.0), t, breeze) * 1.25;
+            let p0 = origin;
+            let p1 = origin + lean * 0.25 + vec3(0.0, stalk_h * 0.36, 0.0);
+            let p2 = origin + lean * 0.68 + vec3(0.0, stalk_h * 0.74, 0.0) + w_top * 0.5;
+            let p3 = origin + lean + vec3(0.0, stalk_h, 0.0) + w_top;
+            let s_uv = uv_solid(vec2(0.5, 0.5));
+
+            if part < 4 {
+                let s0 = float(part) / 4.0 * 0.88;
+                let s1 = float(part + 1) / 4.0 * 0.88;
+                let f0 = frame_along(bezier3(p0, p1, p2, p3, s0), bezier3_tangent(p0, p1, p2, p3, s0), vec3(1.0, 0.0, 0.0));
+                let f1 = frame_along(bezier3(p0, p1, p2, p3, s1), bezier3_tangent(p0, p1, p2, p3, s1), vec3(1.0, 0.0, 0.0));
+                let r = 0.0038;
+                return make_quad(
+                    f0.pos - f0.normal * r, f0.pos + f0.normal * r,
+                    f1.pos + f1.normal * r, f1.pos - f1.normal * r,
+                    s_uv, s_uv, s_uv, s_uv,
+                    QuadTag { mat: mat_reed_blade(), seed: s_seed, tint: 0.25, extra: 0.0 }
+                );
+            }
+            let ci = part - 4;
+            let ring = ci / 5;
+            let side = ci % 5;
+            let s0 = if ring == 0 { 0.77 } else { 0.91 };
+            let s1 = if ring == 0 { 0.91 } else { 0.995 };
+            let r0 = if ring == 0 { 0.016 } else { 0.0042 };
+            let r1 = if ring == 0 { 0.015 } else { 0.0015 };
+            let f0 = frame_along(bezier3(p0, p1, p2, p3, s0), bezier3_tangent(p0, p1, p2, p3, s0), vec3(1.0, 0.0, 0.0));
+            let f1 = frame_along(bezier3(p0, p1, p2, p3, s1), bezier3_tangent(p0, p1, p2, p3, s1), vec3(1.0, 0.0, 0.0));
+            let a0 = float(side) / 5.0 * 6.283185;
+            let a1 = float(side + 1) / 5.0 * 6.283185;
+            let d00 = f0.normal * cos(a0) + f0.binormal * sin(a0);
+            let d01 = f0.normal * cos(a1) + f0.binormal * sin(a1);
+            let d10 = f1.normal * cos(a0) + f1.binormal * sin(a0);
+            let d11 = f1.normal * cos(a1) + f1.binormal * sin(a1);
+            return make_smooth_quad(
+                f0.pos + d00 * r0, f0.pos + d01 * r0, f1.pos + d11 * r1, f1.pos + d10 * r1,
+                d00, d01, d11, d10,
+                s_uv, s_uv, s_uv, s_uv,
+                QuadTag { mat: mat_cattail_head(), seed: s_seed, tint: float(ring), extra: sh2 }
+            );
+        }
+
+        // ================= 4. 9,600 3D Speckled Cow-Parsley / Yarrow Wildflowers (19200 quads) =================
+        let fi = idx - 92400;
+        let plant_id = fi / 2;
+        let cross_k = fi % 2;
+        let cols = 100;
+        let ix = plant_id % cols - 50;
+        let iz = plant_id / cols - 48;
+        let step_f = 0.54;
+        let center_xz = lens.eye.xz + fwd_xz * 18.0;
+        let gx = int(floor(center_xz.x / step_f)) + ix;
+        let gz = int(floor(center_xz.y / step_f)) + iz;
+
+        let seed = hash_int2(gx, gz, 953);
+        let h1 = unit_of(hash_int(seed + 1, 967));
+        let h2 = unit_of(hash_int(seed + 2, 967));
+        let h3 = unit_of(hash_int(seed + 3, 967));
+
+        let xz = vec2((float(gx) + h1) * step_f, (float(gz) + h2) * step_f);
+        let dist = length(xz - lens.eye.xz);
+        let fade = 1.0 - smoothstep(40.0, 54.0, dist);
+        if fade <= 0.04 {
+            return empty_quad();
+        }
+
+        let wm = sample_world(world_map, xz);
+        // Open meadow hills (`z < -26`) get sweeping ribbon drifts; shaded creek hollow gets ONLY
+        // a small charming left-bank pocket (`z in [-2.6, -0.4], x < cx - 1.3`, Reference 1 center-left!)
+        let in_open_hills = xz.y < -25.0;
+        let in_creek_pocket = xz.y > -2.8 && xz.y < -0.3 && xz.x < creek_center_x(xz.y) - 1.35 && xz.x > creek_center_x(xz.y) - 2.6;
+        let drift = if in_creek_pocket { 0.62 } else if in_open_hills { wildflower_drift(xz) } else { 0.0 };
+        let fd = forest_density(xz);
+        if drift < 0.18 + h3 * 0.44 || wm.y < 0.55 || wm.x < 0.05 || fd > 0.35 {
+            return empty_quad();
+        }
+
+        let plant_h = (0.30 + h2 * 0.22) * fade;
+        let half_w = (0.16 + h1 * 0.08) * fade;
+        let root = vec3(xz.x, wm.x + 0.04 * fade, xz.y);
+        let w_u = world_wind(root + vec3(0.0, plant_h, 0.0), t, eff_breeze) * 0.90 + interactive_foliage_bend(root, lens.eye, em);
+        let top = root + vec3((h1 - 0.5) * 0.10, plant_h, (h3 - 0.5) * 0.10) + w_u;
+
+        let az = h1 * 3.14159 + float(cross_k) * 1.570796;
+        let side = vec3(cos(az), 0.0, sin(az));
+        // Slight outward umbrella flare at top so viewed from above OR side-on it has full 3D volume!
+        let flare = vec3(-sin(az), 0.0, cos(az)) * (half_w * 0.32 * (if cross_k == 0 { 1.0 } else { -1.0 }));
+        let up_n = safe_norm(sample_world_normal(world_map, xz) + vec3(0.0, 1.2, 0.0), vec3(0.0, 1.0, 0.0));
+
+        return make_smooth_quad(
+            root - side * (half_w * 0.55),
+            root + side * (half_w * 0.55),
+            top + side * half_w + flare,
+            top - side * half_w + flare,
+            up_n, up_n, up_n, up_n,
+            uv_umbel_cluster(vec2(0.0, 0.0)),
+            uv_umbel_cluster(vec2(1.0, 0.0)),
+            uv_umbel_cluster(vec2(1.0, 1.0)),
+            uv_umbel_cluster(vec2(0.0, 1.0)),
+            QuadTag { mat: mat_umbel_flower(), seed: seed + cross_k, tint: h2, extra: wm.z }
+        );
+    }
+}

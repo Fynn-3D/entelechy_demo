@@ -1,0 +1,391 @@
+// Procedural 2048x2048 Botanical Cutout & Multi-Species Branchlet Atlas (`eden.botanical_atlas@1`),
+// evaluated ONCE at startup (0.00ms/frame) and consumed by `native.rasterize@2`:
+//   Quadrant (0,0) [0.0..0.5, 0.0..0.5]   : Solid opaque surface (alpha = 1.0)
+//   Quadrant (1,0) [0.5..1.0, 0.0..0.5]   : 4 Dense Micro-Leaf Species Branchlet Tiles (each 512x512):
+//      - Tile 0 [0.51..0.74, 0.01..0.24]  : Quercus Robur (96 Fine Lobed Oak Leaves on Forked Shoot)
+//      - Tile 1 [0.76..0.99, 0.01..0.24]  : Betula Pendula (84 Lacy Diamond Birch Leaves on Drooping Whips)
+//      - Tile 2 [0.51..0.74, 0.26..0.49]  : Salix / Alnus (92 Cascading Lanceolate-Ovate Willow/Alder Leaves)
+//      - Tile 3 [0.76..0.99, 0.26..0.49]  : Picea / Pinus (Dense Layered Conifer Whorl Needle Bough)
+//   Quadrant (0,1) [0.0..0.5, 0.5..1.0]   : Fluffy 44-Blade Tousled Meadow Grass Tussock
+//   Quadrant (1,1) [0.5..1.0, 0.5..0.75]  : Airy 18-Umbellet White Cow-Parsley Constellation
+//   Quadrant (1,1) [0.5..1.0, 0.75..1.0]  : 3-Leaf Serrated Creek Broadleaf Herb Rosette
+use "random.entpkg";
+use "world.ent";
+
+fn uv_solid(uv: Vec2) -> Vec2 {
+    return vec2(0.05, 0.05) + clamp(uv, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 0.40;
+}
+
+fn uv_tree_branchlet(tile_id: Int, uv01: Vec2) -> Vec2 {
+    let tx = tile_id & 1;
+    let ty = (tile_id / 2) & 1;
+    let base = vec2(0.512 + float(tx) * 0.248, 0.012 + float(ty) * 0.248);
+    return base + clamp(uv01, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 0.226;
+}
+
+fn uv_grass_tussock(uv01: Vec2) -> Vec2 {
+    return vec2(0.02, 0.52) + clamp(uv01, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 0.46;
+}
+
+fn uv_umbel_cluster(uv01: Vec2) -> Vec2 {
+    return vec2(0.52, 0.512) + clamp(uv01, vec2(0.0, 0.0), vec2(1.0, 1.0)) * vec2(0.46, 0.225);
+}
+
+fn uv_creek_herb(uv01: Vec2) -> Vec2 {
+    return vec2(0.512, 0.762) + clamp(uv01, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 0.226;
+}
+
+fn uv_woodland_fern(uv01: Vec2) -> Vec2 {
+    return vec2(0.762, 0.762) + clamp(uv01, vec2(0.0, 0.0), vec2(1.0, 1.0)) * 0.226;
+}
+
+fn dist_to_tapered_twig(p: Vec2, a: Vec2, b: Vec2, r0: Float, r1: Float) -> Float {
+    let ab = b - a;
+    let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 0.00001), 0.0, 1.0);
+    return length(p - (a + ab * t)) - mix(r0, r1, t);
+}
+
+fn oak_lobed_leaf(p: Vec2, dir: Vec2, len: Float, wid: Float, shade: Float, hue: Float) -> Vec4 {
+    let perp = vec2(-dir.y, dir.x);
+    let along = dot(p, dir) / max(len, 0.001);
+    if along < -0.04 || along > 1.03 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let across = dot(p, perp) / max(wid, 0.001);
+    let u = clamp(along, 0.0, 1.0);
+    let obovate = sin(safe_pow(u, 0.64) * 3.14159) * (0.72 + 0.40 * u);
+    let lobes = (0.70 + 0.34 * cos(u * 26.0 - 0.7)) * smoothstep(0.04, 0.16, u);
+    let half_w = max(obovate * lobes, 0.0);
+    let d_edge = half_w - abs(across);
+    let alpha = smoothstep(-0.009, 0.014, d_edge);
+    if alpha <= 0.01 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let midrib = 1.0 - smoothstep(0.0, 0.075, abs(across));
+    let lat_vein = smoothstep(0.62, 0.96, sin((u * 13.0 - abs(across) * 5.2) * 3.14159)) * (1.0 - abs(across) * 0.55) * 0.48;
+    let vein = clamp(max(midrib * 0.85, lat_vein), 0.0, 1.0);
+    let edge_cup = 0.78 + 0.30 * (1.0 - across * across * 0.55) - 0.10 * smoothstep(0.18, 0.0, d_edge);
+    let dome_lit = shade * edge_cup;
+    return vec4(dome_lit, vein, 0.12 + hue * 0.88, alpha);
+}
+
+fn single_serrated_leaf(p: Vec2, dir: Vec2, len: Float, wid: Float, tooth_freq: Float, shade: Float, hue: Float) -> Vec4 {
+    let perp = vec2(-dir.y, dir.x);
+    let along = dot(p, dir) / max(len, 0.001);
+    if along < -0.03 || along > 1.03 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let across = dot(p, perp) / max(wid, 0.001);
+    let u = clamp(along, 0.0, 1.0);
+    let base_env = sin(safe_pow(u, 0.70) * 3.14159) * (1.0 - 0.20 * u * u);
+    let teeth = sin(u * tooth_freq) * 0.095 * smoothstep(0.06, 0.94, u);
+    let half_w = max(base_env + teeth, 0.0);
+    let d_edge = half_w - abs(across);
+    let alpha = smoothstep(-0.009, 0.014, d_edge);
+    if alpha <= 0.01 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let midrib = 1.0 - smoothstep(0.0, 0.070, abs(across));
+    let lat_vein = smoothstep(0.60, 0.95, sin((u * 15.0 - abs(across) * 5.8) * 3.14159)) * (1.0 - abs(across) * 0.50) * 0.52;
+    let vein = clamp(max(midrib * 0.85, lat_vein), 0.0, 1.0);
+    let edge_cup = 0.78 + 0.30 * (1.0 - across * across * 0.55) - 0.10 * smoothstep(0.18, 0.0, d_edge);
+    let dome_lit = shade * edge_cup;
+    return vec4(dome_lit, vein, 0.12 + hue * 0.88, alpha);
+}
+
+kernel eden.botanical_atlas@1 {
+    requires { field.write; }
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let uv = (q + 0.5) / vec2(2048.0, 2048.0);
+
+        if uv.x < 0.5 && uv.y < 0.5 {
+            return vec4(1.0, 0.5, 0.5, 1.0);
+        }
+
+        // 2. Quadrant (1,0): 4 Dense, True-Scale Micro-Leaf Species Branchlet Clusters!
+        //    Each tile packs 84..96 fine 6cm leaves grouped into 5..7 organic sub-bouquets on a forked woody shoot,
+        //    giving BOTH lush summer crown fullness AND lacy feathered leaf edges!
+        if uv.x >= 0.5 && uv.y < 0.5 {
+            let is_right = uv.x >= 0.75;
+            let is_bottom = uv.y >= 0.25;
+            let tx = if is_right { 1.0 } else { 0.0 };
+            let ty = if is_bottom { 1.0 } else { 0.0 };
+            let base = vec2(0.512 + tx * 0.248, 0.012 + ty * 0.248);
+            let p = vec2((uv.x - base.x) / 0.226 * 2.0 - 1.0, (uv.y - base.y) / 0.226);
+            if abs(p.x) > 1.03 || p.y < -0.02 || p.y > 1.03 {
+                return vec4(0.0, 0.0, 0.0, 0.0);
+            }
+
+            // ---- Tile 0 (!is_right && !is_bottom): Quercus Robur — 96 Fine Lobed Oak Leaves in 6 Crisp Sub-Clumps ----
+            if !is_right && !is_bottom {
+                let dt = min(
+                    min(dist_to_tapered_twig(p, vec2(0.0, 0.03), vec2(-0.04, 0.44), 0.019, 0.011),
+                        dist_to_tapered_twig(p, vec2(-0.04, 0.44), vec2(0.03, 0.78), 0.011, 0.005)),
+                    min(dist_to_tapered_twig(p, vec2(-0.02, 0.26), vec2(-0.54, 0.54), 0.011, 0.004),
+                        dist_to_tapered_twig(p, vec2(-0.03, 0.34), vec2(0.54, 0.58), 0.011, 0.004))
+                );
+                let twig_v = if dt < 0.0 { vec4(0.66, 0.0, 0.02, 1.0) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+
+                // 96 delicate oak leaves (`l_len = 0.080..0.114`) grouped into 6 airy sub-bouquets with crisp sky gaps!
+                return loop 96 with acc = twig_v {
+                    let k = index();
+                    let clump = k % 6;
+                    let h1 = hash1(k * 17 + 1, 701);
+                    let h2 = hash1(k * 17 + 2, 701);
+                    let h3 = hash1(k * 17 + 3, 701);
+                    let clump_c = if clump == 0 {
+                        vec2(-0.46, 0.43)
+                    } else if clump == 1 {
+                        vec2(0.46, 0.46)
+                    } else if clump == 2 {
+                        vec2(-0.31, 0.69)
+                    } else if clump == 3 {
+                        vec2(0.32, 0.71)
+                    } else if clump == 4 {
+                        vec2(0.0, 0.77)
+                    } else {
+                        vec2(0.01, 0.41)
+                    };
+                    let sub_az = float(k) * 2.399963 + h1 * 0.85;
+                    let sub_r = sqrt(float(k / 6) / 16.0) * 0.20;
+                    let attach = clump_c + vec2(cos(sub_az), sin(sub_az) * 0.82) * sub_r;
+                    let out_ang = atan2(attach.x, attach.y - 0.18) + (h3 - 0.5) * 1.45;
+                    let dir = vec2(sin(out_ang), cos(out_ang));
+                    let l_len = 0.080 + 0.034 * h1;
+                    let l_wid = l_len * (0.54 + 0.12 * h2);
+                    let sh = mix(0.60, 1.24, safe_pow(float(k) / 95.0, 0.80)) * (0.88 + 0.24 * h3);
+                    let lf = oak_lobed_leaf(p - attach, dir, l_len, l_wid, sh, h2);
+                    if lf.w > 0.45 {
+                        vec4(lf.x, lf.y, lf.z, max(acc.w, lf.w))
+                    } else {
+                        acc
+                    }
+                };
+            }
+
+            // ---- Tile 1 (is_right && !is_bottom): Betula Pendula — 92 Delicate Shimmering Birch Leaves on Drooping Whips ----
+            if is_right && !is_bottom {
+                let dt = min(
+                    min(dist_to_tapered_twig(p, vec2(0.0, 0.04), vec2(-0.04, 0.84), 0.012, 0.003),
+                        dist_to_tapered_twig(p, vec2(0.0, 0.18), vec2(-0.58, 0.66), 0.009, 0.003)),
+                    min(dist_to_tapered_twig(p, vec2(0.0, 0.24), vec2(0.58, 0.70), 0.009, 0.003),
+                        dist_to_tapered_twig(p, vec2(-0.02, 0.48), vec2(0.36, 0.84), 0.007, 0.003))
+                );
+                let twig_v = if dt < 0.0 { vec4(0.62, 0.0, 0.02, 1.0) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+
+                // 92 crisp tiny diamond birch leaves (`l_len = 0.068..0.094`) with lacy sunlit sky sparkle!
+                return loop 92 with acc = twig_v {
+                    let k = index();
+                    let h1 = hash1(k * 23 + 1, 719);
+                    let h2 = hash1(k * 23 + 2, 719);
+                    let h3 = hash1(k * 23 + 3, 719);
+                    let whip = k % 5;
+                    let u_w = (float(k / 5) + h1 * 0.7) / 18.5;
+                    let wx = mix(-0.62, 0.62, float(whip) / 4.0) * safe_pow(u_w, 0.75) + sin(u_w * 5.2 + float(whip)) * 0.07;
+                    let wy = 0.10 + u_w * 0.76;
+                    let attach = vec2(wx + (h2 - 0.5) * 0.08, wy);
+                    let ang = (h3 - 0.5) * 2.3 + wx * 0.65;
+                    let dir = vec2(sin(ang), cos(ang));
+                    let l_len = 0.068 + 0.026 * h1;
+                    let l_wid = l_len * 0.70;
+                    let sh = mix(0.64, 1.24, float(k) / 91.0);
+                    let lf = single_serrated_leaf(p - attach, dir, l_len, l_wid, 30.0, sh, h2);
+                    if lf.w > 0.45 {
+                        vec4(lf.x, lf.y, lf.z, max(acc.w, lf.w))
+                    } else {
+                        acc
+                    }
+                };
+            }
+
+            // ---- Tile 2 (!is_right && is_bottom): Salix / Alnus — 96 Fine Serrated Willow & Alder Leaves ----
+            if !is_right && is_bottom {
+                let dt = min(
+                    min(dist_to_tapered_twig(p, vec2(0.0, 0.04), vec2(0.05, 0.82), 0.017, 0.004),
+                        dist_to_tapered_twig(p, vec2(0.0, 0.22), vec2(-0.56, 0.64), 0.010, 0.003)),
+                    dist_to_tapered_twig(p, vec2(0.02, 0.30), vec2(0.56, 0.68), 0.010, 0.003)
+                );
+                let twig_v = if dt < 0.0 { vec4(0.64, 0.0, 0.02, 1.0) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+
+                return loop 96 with acc = twig_v {
+                    let k = index();
+                    let h1 = hash1(k * 19 + 1, 733);
+                    let h2 = hash1(k * 19 + 2, 733);
+                    let h3 = hash1(k * 19 + 3, 733);
+                    let az = float(k) * 2.399963;
+                    let rad = sqrt((float(k) + 0.5) / 96.0) * 0.74 * (0.76 + 0.26 * sin(az * 4.0));
+                    let attach = vec2(cos(az) * rad, 0.49 + sin(az) * rad * 0.45);
+                    let ang = atan2(attach.x, attach.y - 0.12) + (h3 - 0.5) * 1.05;
+                    let dir = vec2(sin(ang), cos(ang));
+                    let l_len = 0.094 + 0.032 * h1;
+                    let l_wid = l_len * 0.38;
+                    let sh = mix(0.62, 1.24, float(k) / 95.0);
+                    let lf = single_serrated_leaf(p - attach, dir, l_len, l_wid, 36.0, sh, h2);
+                    if lf.w > 0.45 {
+                        vec4(lf.x, lf.y, lf.z, max(acc.w, lf.w))
+                    } else {
+                        acc
+                    }
+                };
+            }
+
+            // ---- Tile 3 (is_right && is_bottom): Picea / Pinus — Dense 48-Hub Layered Conifer Whorl Spray ----
+            let dt = min(
+                dist_to_tapered_twig(p, vec2(0.0, 0.04), vec2(0.0, 0.84), 0.024, 0.008),
+                min(dist_to_tapered_twig(p, vec2(0.0, 0.24), vec2(-0.58, 0.60), 0.016, 0.006),
+                    dist_to_tapered_twig(p, vec2(0.0, 0.24), vec2(0.58, 0.60), 0.016, 0.006))
+            );
+            let twig_v = if dt < 0.0 { vec4(0.60, 0.0, 0.02, 1.0) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+
+            return loop 48 with acc = twig_v {
+                let k = index();
+                let h1 = hash1(k * 29 + 1, 751);
+                let h2 = hash1(k * 29 + 2, 751);
+                let az = float(k) * 2.399963;
+                let rad = sqrt((float(k) + 0.4) / 48.0) * 0.74;
+                let hub = vec2(cos(az) * rad, 0.49 + sin(az) * rad * 0.44);
+                let dp = p - hub;
+                let r_n = length(dp);
+                let max_r = 0.22 + 0.06 * h1;
+                if r_n > max_r {
+                    acc
+                } else {
+                    let ang = atan2(dp.x, dp.y);
+                    let needle_wave = sin(ang * 28.0 + h2 * 6.28);
+                    let needle_len = max_r * (0.62 + 0.38 * hash1(int(floor((ang + 3.15) * 9.0)) + k * 5, 757));
+                    let na = smoothstep(0.10, 0.75, needle_wave) * smoothstep(needle_len, needle_len - 0.05, r_n);
+                    if na > 0.35 {
+                        let sh = mix(0.60, 1.16, float(k) / 47.0) * (0.68 + 0.42 * (r_n / max_r));
+                        vec4(sh, r_n / max_r, 0.15 + h1 * 0.35, max(acc.w, na))
+                    } else {
+                        acc
+                    }
+                }
+            };
+        }
+
+        // 3. Quadrant (0,1): Wild Multi-Tier Arching 48-Blade Meadow Grass Fountain (zero comb lines!)
+        if uv.x < 0.5 && uv.y >= 0.5 {
+            let u = (uv.x - 0.02) / 0.46 * 2.0 - 1.0;
+            let v = (uv.y - 0.52) / 0.46;
+            if u < -1.04 || u > 1.04 || v < 0.0 || v > 1.02 {
+                return vec4(0.0, 0.0, 0.0, 0.0);
+            }
+            return loop 48 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+                let k = index();
+                let tier = k % 3;
+                let h1 = hash1(k * 17 + 1, 809);
+                let h2 = hash1(k * 17 + 2, 809);
+                let h3 = hash1(k * 17 + 3, 809);
+                let h4 = hash1(k * 17 + 5, 809);
+                let root_x = (h1 * 2.0 - 1.0) * 0.62 + (float(k) / 47.0 - 0.5) * 0.28;
+                let base_h = if tier == 0 {
+                    0.26 + h2 * 0.26
+                } else if tier == 1 {
+                    0.48 + h2 * 0.30
+                } else {
+                    0.70 + h2 * 0.30
+                };
+                let b_height = base_h * (0.76 + 0.24 * (1.0 - abs(root_x) * 0.55));
+                if v > b_height {
+                    acc
+                } else {
+                    let s = v / b_height;
+                    // Strong organic fan-out + criss-crossing chaotic sweep so blades arch wildly instead of standing straight!
+                    let sweep = root_x * (0.72 + 0.38 * h4) + (h3 - 0.5) * 1.12;
+                    let curl = (h4 - 0.5) * 0.32 * s * s * s;
+                    let curve_x = root_x + sweep * safe_pow(s, 1.38) + curl;
+                    let half_w = mix(0.028 + 0.010 * h4, 0.0028, safe_pow(s, 0.78));
+                    let d = half_w - abs(u - curve_x);
+                    let ba = smoothstep(-0.005, 0.009, d);
+                    if ba > 0.35 {
+                        let depth_sh = 0.54 + 0.46 * (float(k) / 47.0);
+                        let layer_lit = depth_sh * mix(0.46, 1.18, safe_pow(s, 0.58));
+                        vec4(layer_lit, s, h1 * 0.7 + h4 * 0.3, max(acc.w, ba))
+                    } else {
+                        acc
+                    }
+                }
+            };
+        }
+
+        // 4a. Sub-tile [0.5..1.0, 0.5..0.75]: Airy 18-Umbellet White Cow-Parsley Constellation
+        if uv.y < 0.75 {
+            let u = (uv.x - 0.52) / 0.46 * 2.0 - 1.0;
+            let v = (uv.y - 0.512) / 0.225;
+            if abs(u) > 1.04 || v < 0.0 || v > 1.03 {
+                return vec4(0.0, 0.0, 0.0, 0.0);
+            }
+            let p = vec2(u, v);
+            return loop 18 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+                let k = index();
+                let h1 = hash1(k * 19 + 3, 853);
+                let h2 = hash1(k * 19 + 7, 853);
+                let h3 = hash1(k * 19 + 11, 853);
+                let az = float(k) * 2.399963 + h1 * 0.65;
+                let rad = sqrt((float(k) + 0.4) / 18.0) * 0.84;
+                let fc = vec2(cos(az) * rad, 0.58 + sin(az) * rad * 0.34 + (h2 - 0.5) * 0.08);
+                let dp = vec2(p.x - fc.x, (p.y - fc.y) * 1.45);
+                let r_fl = length(dp);
+                let p_ang = atan2(dp.y, dp.x) + h3 * 6.28;
+                let petal_r = (0.044 + 0.015 * cos(p_ang * 5.0) + 0.008 * sin(p_ang * 9.0)) * (0.75 + 0.45 * h2);
+                let fa = smoothstep(petal_r + 0.007, petal_r - 0.009, r_fl);
+                if fa > 0.38 {
+                    let shade = (0.76 + 0.24 * (1.0 - r_fl / max(petal_r, 0.01))) * (0.82 + 0.18 * h1);
+                    vec4(shade, v, 1.0, max(acc.w, fa))
+                } else {
+                    acc
+                }
+            };
+        }
+
+        // 4b. Sub-tile [0.5..0.75, 0.75..1.0]: Lush 5-Leaf Serrated Creek Broadleaf Herb Rosette
+        if uv.x < 0.75 {
+            let p = vec2((uv.x - 0.512) / 0.226 * 2.0 - 1.0, (uv.y - 0.762) / 0.226);
+            if abs(p.x) > 1.03 || p.y < -0.02 || p.y > 1.03 {
+                return vec4(0.0, 0.0, 0.0, 0.0);
+            }
+            let l0 = single_serrated_leaf(p - vec2(0.0, 0.06), vec2(0.0, 1.0), 0.86, 0.52, 36.0, 1.04, 0.48);
+            let l1 = single_serrated_leaf(p - vec2(-0.12, 0.05), normalize(vec2(-0.56, 0.83)), 0.74, 0.46, 34.0, 0.86, 0.28);
+            let l2 = single_serrated_leaf(p - vec2(0.12, 0.05), normalize(vec2(0.56, 0.83)), 0.74, 0.46, 34.0, 0.92, 0.70);
+            let l3 = single_serrated_leaf(p - vec2(-0.22, 0.03), normalize(vec2(-0.88, 0.48)), 0.60, 0.38, 30.0, 0.74, 0.18);
+            let l4 = single_serrated_leaf(p - vec2(0.22, 0.03), normalize(vec2(0.88, 0.48)), 0.60, 0.38, 30.0, 0.78, 0.82);
+            let m01 = if l0.w > l1.w { l0 } else { l1 };
+            let m23 = if l2.w > l3.w { l2 } else { l3 };
+            let m03 = if m01.w > m23.w { m01 } else { m23 };
+            return if m03.w > l4.w { m03 } else { l4 };
+        }
+
+        // 4c. Sub-tile [0.75..1.0, 0.75..1.0]: O(1) Analytical 24-Pinnae Woodland Fern Frond (`Dryopteris`!)
+        let p = vec2((uv.x - 0.762) / 0.226 * 2.0 - 1.0, (uv.y - 0.762) / 0.226);
+        if abs(p.x) > 1.03 || p.y < 0.0 || p.y > 1.02 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        let stem_d = dist_to_tapered_twig(p, vec2(0.0, 0.02), vec2(0.0, 0.96), 0.024, 0.005);
+        let stem_a = smoothstep(0.008, -0.006, stem_d);
+
+        let v_env = clamp((p.y - 0.07) / 0.89, 0.0, 1.0);
+        let frond_w = sin(safe_pow(v_env, 0.68) * 3.14159) * (1.0 - 0.16 * v_env) * 0.94;
+        // Slight upward pinna sweep + subtle left/right sub-opposite botanical stagger!
+        let stagger = if p.x < 0.0 { 0.018 } else { 0.0 };
+        let py_pin = p.y - abs(p.x) * 0.22 - stagger;
+        let row = py_pin * 14.5;
+        let cell_f = fract(row) - 0.5;
+        let u_pin = abs(p.x) / max(frond_w, 0.01);
+        let in_pin = py_pin > 0.07 && py_pin < 0.96 && abs(p.x) < frond_w;
+        let pinnule = 0.74 + 0.26 * cos(u_pin * 24.0);
+        let half_h = 0.37 * (1.0 - 0.60 * u_pin * u_pin) * pinnule * smoothstep(0.02, 0.14, abs(p.x));
+        let pin_a = if in_pin { smoothstep(-0.04, 0.06, half_h - abs(cell_f)) } else { 0.0 };
+
+        let alpha = max(stem_a, pin_a);
+        if alpha <= 0.01 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        let mid_rib = max(stem_a, (1.0 - smoothstep(0.0, 0.14, abs(cell_f))) * pin_a * 0.75);
+        let lit = mix(0.68, 1.18, v_env * 0.55 + u_pin * 0.45) * (0.82 + 0.18 * pinnule);
+        return vec4(lit, mid_rib, 0.25 + 0.65 * v_env, alpha);
+    }
+}

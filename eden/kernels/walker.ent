@@ -1,0 +1,220 @@
+// Terrain-aware continuous walker, orbit camera, 5 iconic presets, and
+// uninterrupted creek-to-hilltop cinematic walkthrough (`6` or `C` key).
+use "geometry.entpkg";
+use "controls.entpkg";
+use "orbit_camera.entpkg";
+use "world.ent";
+
+fn preset_view(k: Int) -> CameraPreset {
+    // 0 (Key 1): Woodland Creek & Cattails (Reference 1: cattails & birch on left, sky reflection down open creek, submerged cobbles on right!)
+    if k == 0 {
+        let z0 = -2.4;
+        let x0 = creek_center_x(z0) + 0.05;
+        return CameraPreset { target: vec3(x0, 0.78, z0), yaw: 0.09, pitch: 0.025, distance: 4.35, focal: 1.10 };
+    }
+    // 1 (Key 2): Creek Wet Boulder, Fluffy Left Grass Bank & Soft-DOF Right Overhanging Bough (upstream z = +11.4, Reference 2!)
+    if k == 1 {
+        let z1 = 11.40;
+        let x1 = creek_center_x(z1) - 0.10;
+        return CameraPreset { target: vec3(x1, 0.50, z1), yaw: -0.055, pitch: 0.095, distance: 3.30, focal: 1.15 };
+    }
+    // 2 (Key 3): Open Rolling Wildflower Valley, Solitary Knoll Tree, Conical Peak & Leaning Tower (24mm wide vista, Reference 3!)
+    if k == 2 {
+        let xz2 = vec2(-4.5, -56.5);
+        return CameraPreset { target: vec3(xz2.x, terrain_height(xz2) + 1.55, xz2.y), yaw: -0.05, pitch: -0.042, distance: 6.0, focal: 0.82 };
+    }
+    // 3 (Key 4): Steep Flower-Drifted Meadow Crest, Left Forest Edge, Tower Spire & Conical Peak (Reference 4!)
+    if k == 3 {
+        let xz3 = vec2(-15.5, -58.5);
+        return CameraPreset { target: vec3(xz3.x, terrain_height(xz3) + 1.50, xz3.y), yaw: -0.26, pitch: -0.035, distance: 5.8, focal: 0.84 };
+    }
+    // 4 (Key 5): Woodland Mouth — unobstructed portal emerging from shaded creek grove onto sunlit wildflower valley & tower!
+    let z4 = -35.0;
+    let x4 = creek_center_x(z4) + 0.55;
+    return CameraPreset { target: vec3(x4, terrain_height(vec2(x4, z4)) + 1.50, z4), yaw: 0.04, pitch: -0.025, distance: 4.8, focal: 1.00 };
+}
+
+// Smooth linear downstream walkthrough: Upstream Wet Boulder (p1) -> Cattail Creek (p0) -> Stream Mouth (p4) -> Wildflower Valley (p2) -> Meadow Crest (p3)!
+fn walkthrough_pose(t: Float) -> CameraPreset {
+    let u = 0.5 - 0.5 * cos(mod(t * 0.048, 6.283185));
+    let p0 = preset_view(1);
+    let p1 = preset_view(0);
+    let p4 = preset_view(4);
+    let p2 = preset_view(2);
+    let p3 = preset_view(3);
+
+    if u < 0.25 {
+        let k = smoothstep(0.0, 1.0, u / 0.25);
+        return CameraPreset {
+            target: mix(p0.target, p1.target, k),
+            yaw: mix(p0.yaw, p1.yaw, k),
+            pitch: mix(p0.pitch, p1.pitch, k),
+            distance: mix(p0.distance, p1.distance, k),
+            focal: mix(p0.focal, p1.focal, k)
+        };
+    }
+    if u < 0.52 {
+        let k = smoothstep(0.0, 1.0, (u - 0.25) / 0.27);
+        return CameraPreset {
+            target: mix(p1.target, p4.target, k),
+            yaw: mix(p1.yaw, p4.yaw, k),
+            pitch: mix(p1.pitch, p4.pitch, k),
+            distance: mix(p1.distance, p4.distance, k),
+            focal: mix(p1.focal, p4.focal, k)
+        };
+    }
+    if u < 0.78 {
+        let k = smoothstep(0.0, 1.0, (u - 0.52) / 0.26);
+        return CameraPreset {
+            target: mix(p4.target, p2.target, k),
+            yaw: mix(p4.yaw, p2.yaw, k),
+            pitch: mix(p4.pitch, p2.pitch, k),
+            distance: mix(p4.distance, p2.distance, k),
+            focal: mix(p4.focal, p2.focal, k)
+        };
+    }
+    let k = smoothstep(0.0, 1.0, (u - 0.78) / 0.22);
+    return CameraPreset {
+        target: mix(p2.target, p3.target, k),
+        yaw: mix(p2.yaw, p3.yaw, k),
+        pitch: mix(p2.pitch, p3.pitch, k),
+        distance: mix(p2.distance, p3.distance, k),
+        focal: mix(p2.focal, p3.focal, k)
+    };
+}
+
+kernel eden.camera_start@1 {
+    requires { field.write; }
+    param start_preset: Int = 0;
+    param auto_walk: Int = 0;
+    output result: Rows<OrbitCamera>;
+
+    compute {
+        let p = preset_view(clamp(start_preset, 0, 4));
+        return OrbitCamera {
+            target: p.target,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            distance: p.distance,
+            goal_target: p.target,
+            goal_yaw: p.yaw,
+            goal_pitch: p.pitch,
+            goal_distance: p.distance,
+            focal: p.focal,
+            prev_pointer: vec2(-1.0, -1.0),
+            preset: start_preset,
+            auto_drift: auto_walk,
+            last_t: 0.0
+        };
+    }
+}
+
+kernel eden.camera_step@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input previous: Rows<OrbitCamera>;
+    input controls: Rows<ActionControls>;
+    input pointer_in: Rows<PointerControls>;
+    param walk_speed: Float = 5.6;
+    output result: Rows<OrbitCamera>;
+
+    compute {
+        let s = at(previous, 0);
+        let c = at(controls, 0);
+        let p = at(pointer_in, 0);
+        let now = time();
+        let dt = clamp(if now > s.last_t { now - s.last_t } else { 1.0 / 60.0 }, 0.001, 0.1);
+        let win = max(window(), vec2(1.0, 1.0));
+
+        // Keys 1..5 select fixed biome viewpoints; Key 6 (ASCII 54) or C toggles continuous creek-to-hill walkthrough!
+        let picked = loop 5 with found = -1 {
+            let k = index();
+            if found < 0 && key(49 + k) { k } else { found }
+        };
+        let key6 = key(54);
+
+        let dragging_orbit = pointer_held(p, 0) && !pointer_pressed(p, 0) && s.prev_pointer.x >= 0.0;
+        let dragging_pan = ((pointer_held(p, 1) && !pointer_pressed(p, 1))
+            || (pointer_held(p, 2) && !pointer_pressed(p, 2))) && s.prev_pointer.x >= 0.0;
+        let delta_px = if s.prev_pointer.x >= 0.0 { p.at - s.prev_pointer } else { vec2(0.0, 0.0) };
+        let manual_move = length(c.move) > 0.01 || dragging_orbit || dragging_pan;
+
+        let next_auto = if action_pressed(c, 2) || key6 {
+            if key6 { 1 } else { 1 - s.auto_drift }
+        } else if picked >= 0 || manual_move {
+            0
+        } else {
+            s.auto_drift
+        };
+
+        let pv = if picked >= 0 { preset_view(picked) } else { walkthrough_pose(now) };
+        let use_pose = picked >= 0 || next_auto != 0;
+
+        let base_target = if use_pose { pv.target } else { s.goal_target };
+        let base_yaw = if use_pose { pv.yaw } else { s.goal_yaw };
+        let base_pitch = if use_pose { pv.pitch } else { s.goal_pitch };
+        let base_dist = if use_pose { pv.distance } else { s.goal_distance };
+        let next_focal = if use_pose { pv.focal } else { s.focal };
+
+        let drag_yaw = if dragging_orbit { -delta_px.x / win.y * 2.6 } else { 0.0 };
+        let drag_pitch = if dragging_orbit { delta_px.y / win.y * 2.0 } else { 0.0 };
+        let pad_yaw = -c.look.x * 1.9 * dt;
+        let pad_pitch = -c.look.y * 1.4 * dt;
+
+        let forward_xz = vec3(-sin(s.yaw), 0.0, -cos(s.yaw));
+        let right_xz = vec3(cos(s.yaw), 0.0, -sin(s.yaw));
+        let cam_l = lens_orbiting(s.target, s.yaw, s.pitch, s.distance, s.focal);
+        let pan_delta = if dragging_pan {
+            (-cam_l.right * delta_px.x + cam_l.up * delta_px.y) * (s.distance / max(win.y * s.focal, 1.0))
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let speed_mul = if action_held(c, 0) { 3.2 } else { 1.0 };
+        let lift = (if key(69) { 1.0 } else { 0.0 }) - (if key(81) { 1.0 } else { 0.0 });
+        let old_ground = max(terrain_height(base_target.xz), 0.0);
+        let cur_offset_y = clamp(base_target.y - old_ground, 0.45, 22.0);
+        let moved_xz = clamp(
+            base_target.xz + (right_xz.xz * c.move.x + forward_xz.xz * c.move.y) * (walk_speed * speed_mul * dt),
+            vec2(-105.0, -175.0),
+            vec2(105.0, 34.0)
+        );
+        let new_ground = max(terrain_height(moved_xz), 0.0);
+        let g_target = vec3(
+            moved_xz.x + pan_delta.x,
+            new_ground + clamp(cur_offset_y + lift * 3.5 * dt + pan_delta.y, 0.45, 24.0),
+            moved_xz.y + pan_delta.z
+        );
+
+        let wheel_zoom = p.wheel.y * 0.11 + c.zoom * 1.6 * dt;
+        let zoomed_dist = clamp(base_dist * exp(-wheel_zoom), 0.65, 28.0);
+        let g_yaw = base_yaw + drag_yaw + pad_yaw;
+        let g_pitch = clamp(base_pitch + drag_pitch + pad_pitch, -0.22, 1.15);
+
+        let blend = 1.0 - exp(-dt * (if next_auto != 0 { 3.5 } else { 9.5 }));
+        let sm_target = mix(s.target, g_target, blend);
+        let sm_yaw = mix(s.yaw, g_yaw, blend);
+        let sm_pitch = mix(s.pitch, g_pitch, blend);
+        let sm_dist = mix(s.distance, zoomed_dist, blend);
+        // Lift target smoothly if hillside rises behind orbit eye — NEVER slam pitch downward into the turf!
+        let raw_eye = orbit_eye(sm_target, sm_yaw, sm_pitch, sm_dist);
+        let min_eye_y = max(terrain_height(raw_eye.xz), 0.0) + 0.42;
+        let lift_y = max(min_eye_y - raw_eye.y, 0.0);
+        let safe_target = vec3(sm_target.x, sm_target.y + lift_y, sm_target.z);
+
+        return OrbitCamera {
+            target: safe_target,
+            yaw: sm_yaw,
+            pitch: sm_pitch,
+            distance: sm_dist,
+            goal_target: g_target,
+            goal_yaw: g_yaw,
+            goal_pitch: g_pitch,
+            goal_distance: zoomed_dist,
+            focal: mix(s.focal, next_focal, blend),
+            prev_pointer: p.at,
+            preset: if picked >= 0 { picked } else { s.preset },
+            auto_drift: next_auto,
+            last_t: now
+        };
+    }
+}

@@ -1,0 +1,213 @@
+// Phase 5 Atmospheric Cinema: Half-resolution 12-step shadow-map-sampled volumetric
+// sun shafts (God Rays), drifting creek-surface mist, valley trough haze, and
+// depth-preserving bilateral denoise (composited pre-TAA for silky temporal smoothing).
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "world.ent";
+use "lighting.ent";
+
+fn hg_phase(cos_theta: Float, g: Float) -> Float {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.08);
+    return (1.0 - g2) / (4.0 * 3.14159 * denom * sqrt(denom));
+}
+
+// Fast 1-tap volumetric shadow visibility inside the 36m real-time sun shadow frustum,
+// blending seamlessly into `world_map.z` beyond the cascade edge.
+fn sample_vol_shadow(p: Vec3, sf: ShadowFrame, shadow_surf: Grid<Surface>, world_shadow: Float) -> Float {
+    let ndc = shadow_project_point(sf, p);
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    if edge >= 0.98 || ndc.z <= 0.002 || ndc.z >= 0.996 {
+        return world_shadow;
+    }
+    let sh_ext = size(shadow_surf);
+    let sp = clamp(
+        vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y),
+        vec2(0.0, 0.0),
+        sh_ext - vec2(1.0, 1.0)
+    );
+    let ss = at(shadow_surf, sp);
+    let lit = if ss.id < 0 || ss.depth >= 0.99999 {
+        1.0
+    } else if ndc.z - 0.0014 <= ss.depth {
+        1.0
+    } else {
+        0.0
+    };
+    let fade = 1.0 - smoothstep(0.82, 0.98, edge);
+    return mix(world_shadow, lit, fade);
+}
+
+struct VolAcc {
+    scatter: Vec3;
+    trans: Float;
+    prev_d: Float;
+}
+
+// Half-res raymarched volumetric God Rays + low-lying creek/valley mist across all 4 Eden moods!
+// Outputs Vec4(inscatter.rgb, transmittance).
+kernel eden.volumetric@1 {
+    requires { field.read; field.write; time.read; }
+    input surface: Grid<Surface>;
+    input shadow_surf: Grid<Surface>;
+    input world_map: Grid<Vec4>;
+    input lens_in: Rows<Lens>;
+    input mood_in: Rows<EdenMood>;
+    param god_rays: Float = 1.0;
+    param mist_density: Float = 1.0;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let vol_ext = max(domain(), vec2(1.0, 1.0));
+        let full_ext = size(surface);
+        let q_full = clamp((q + 0.5) / vol_ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+
+        let l = at(lens_in, 0);
+        let em = at(mood_in, 0);
+        let mode = em.mood;
+        let dir = ray(l, q_full, full_ext);
+        let s = at(surface, q_full);
+        let scene_dist = if s.id < 0 || s.depth >= 0.99999 {
+            far
+        } else {
+            lens_distance(l, dir, s.depth, near, far)
+        };
+
+        let t = time();
+        let sun = world_sun_dir_for(mode);
+        let sf = shadow_frame_for_mode(l, mode);
+        let cos_sun = dot(dir, sun);
+        let phase_sun = hg_phase(cos_sun, if mode == 1 { 0.74 } else { 0.66 }) * (if mode == 1 { 2.35 } else { 1.45 }) + hg_phase(cos_sun, 0.22) * 0.45;
+        let t_max = min(scene_dist, 128.0);
+        if t_max <= 0.75 || (god_rays <= 0.001 && mist_density <= 0.001) {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let jitter = fract(interleaved_noise(q) + fract(t * 1.618034) * 0.75);
+        let sun_tint = if mode == 1 {
+            vec3(3.65, 1.82, 0.62)
+        } else if mode == 2 {
+            vec3(0.32, 0.52, 0.92)
+        } else if mode == 3 {
+            vec3(0.35, 0.44, 0.58) + vec3(2.2, 2.8, 3.8) * em.flash_pow
+        } else {
+            vec3(1.58, 1.50, 1.24)
+        };
+        let mist_tint = if mode == 1 {
+            vec3(1.15, 0.82, 0.54)
+        } else if mode == 2 {
+            vec3(0.08, 0.26, 0.34)
+        } else if mode == 3 {
+            vec3(0.24, 0.30, 0.38) + vec3(0.55, 0.72, 1.05) * em.flash_pow
+        } else {
+            vec3(0.68, 0.78, 0.88)
+        };
+        let mood_ray_boost = if mode == 1 { 1.75 } else if mode == 2 { 0.85 } else if mode == 3 { 1.25 } else { 1.0 };
+
+        let res = loop 12 with acc = VolAcc { scatter: vec3(0.0, 0.0, 0.0), trans: 1.0, prev_d: 0.65 } {
+            let k = index();
+            let u = (float(k) + jitter) / 12.0;
+            let d = mix(0.65, t_max, u * u);
+            let step_dt = max(d - acc.prev_d, 0.02);
+            let p = l.eye + dir * d;
+            let wm = sample_world(world_map, p.xz);
+            let h_above = max(p.y - max(wm.x, 0.0), 0.0);
+            let csdf = wm.y;
+
+            // 1. Gentle drifting mist ribbons right over the cool shaded woodland stream (`y in [0, 2.6m]`)
+            let wisp = 0.55 + 0.45 * sin(p.x * 0.48 + p.z * 0.31 - t * 0.38) * cos(p.z * 0.42 - p.x * 0.27 + t * 0.24);
+            let creek_band = exp(-h_above * 0.95) * (1.0 - smoothstep(1.2, 7.5, max(csdf, 0.0)))
+                * smoothstep(-34.0, -20.0, p.z) * (1.0 - smoothstep(26.0, 38.0, p.z));
+            let rho_creek = creek_band * wisp * 0.026 * mist_density;
+
+            // 2. Humid woodland air carrying crisp shadow-mapped sunbeams (`Preset 0, 1 & woodland edges`)
+            let in_wood = exp(-h_above * 0.14) * smoothstep(-40.0, -24.0, p.z) * (1.0 - smoothstep(24.0, 38.0, p.z));
+            let rho_wood = in_wood * 0.0076 * god_rays;
+
+            // 3. Soft valley trough haze pooling across the lowland forest belt (`z in [-142, -74]`)
+            let in_valley = smoothstep(-70.0, -88.0, p.z) * (1.0 - smoothstep(-132.0, -152.0, p.z))
+                * exp(-max(p.y - 2.0, 0.0) * 0.16);
+            let rho_valley = in_valley * 0.0062 * mist_density;
+
+            let rho = rho_creek + rho_wood + rho_valley;
+            if rho <= 0.00005 {
+                VolAcc { scatter: acc.scatter, trans: acc.trans, prev_d: d }
+            } else {
+                let sh = sample_vol_shadow(p, sf, shadow_surf, wm.z);
+                let shaft_light = sun_tint * (sh * phase_sun * 2.05 * god_rays * mood_ray_boost);
+                let amb_light = mist_tint * (0.28 + 0.72 * wm.w) * 0.40;
+                // Luminous emerald-gold halo around the gliding Crystalline Forest Spirit Lantern!
+                let d_sp = length(p - em.spirit_pos);
+                let sp_halo = if (mode == 2 || mode == 1 || em.pulse_active > 0.05) && d_sp < 5.5 {
+                    let sc_sp = if mode == 2 { vec3(0.55, 2.8, 2.2) } else { vec3(2.8, 2.0, 0.65) };
+                    sc_sp * (exp(-d_sp * 0.95) * 0.65)
+                } else {
+                    vec3(0.0, 0.0, 0.0)
+                };
+                let step_emit = (shaft_light + amb_light + sp_halo) * (rho * step_dt);
+                let next_trans = acc.trans * exp(-rho * step_dt * 1.25);
+                VolAcc {
+                    scatter: acc.scatter + step_emit * acc.trans,
+                    trans: next_trans,
+                    prev_d: d
+                }
+            }
+        };
+
+        return vec4(max(res.scatter, vec3(0.0, 0.0, 0.0)), clamp(res.trans, 0.35, 1.0));
+    }
+}
+
+// 3x3 depth-preserving bilateral spatial denoise over half-res volumetric scattering (zero haloing!).
+kernel eden.volumetric_blur@1 {
+    requires { field.read; field.write; }
+    input vol: Grid<Vec4 as f16>;
+    input surface: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    param near: Float = 0.08;
+    param far: Float = 265.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(vol);
+        let full_ext = size(surface);
+        let l = at(lens_in, 0);
+
+        let qf0 = clamp((q + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+        let s0 = at(surface, qf0);
+        let d0 = if s0.id < 0 || s0.depth >= 0.99999 {
+            far
+        } else {
+            lens_distance(l, ray(l, qf0, full_ext), s0.depth, near, far)
+        };
+        let inv_sig = 1.0 / max(1.2 + d0 * 0.14, 1.2);
+
+        let sum_rgb = loop 9 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let qfn = clamp((nq + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+            let sn = at(surface, qfn);
+            let dn = if sn.id < 0 || sn.depth >= 0.99999 {
+                far
+            } else {
+                lens_distance(l, ray(l, qfn, full_ext), sn.depth, near, far)
+            };
+            let dd = abs(dn - d0) * inv_sig;
+            let sp = if k == 4 { 2.0 } else if (k & 1) == 1 { 1.2 } else { 0.8 };
+            let w = sp * exp(-dd * dd * 2.0);
+            let v = at(vol, nq);
+            acc + vec4(v.x * w, v.y * w, v.z * w, w)
+        };
+        let inv_w = 1.0 / max(sum_rgb.w, 0.0001);
+        let c_mid = at(vol, q);
+        return vec4(sum_rgb.x * inv_w, sum_rgb.y * inv_w, sum_rgb.z * inv_w, c_mid.w);
+    }
+}

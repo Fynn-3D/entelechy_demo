@@ -1,0 +1,462 @@
+//! Eden — Zero-Asset Pure-Code Hardware Ray-Traced Living Biosphere (`4b669a70`, `530,720` procedural 3D tris!).
+//! Combines 3 Multi-Mesh Instanced Hardware RT Passes (`native.trace@2` + GPU Indirect Ray Compaction),
+//! 2-Phase Hi-Z Raster Culling, 6x 1024x1024 Frame-0 ONCE-Cached GPU Procedural Nature PBR Maps (0 external textures!),
+//! Interactive Hardware-RT 3D Genesis Bloom / Season Morph Waves, Live Footstep Grass Parting & Water Wakes,
+//! 1,128 3D Bioluminescent Fireflies, 24 Animated Swallows/Hawks, 6-Layer Volumetric Clouds & Storm Lightning,
+//! and 48 kHz Dynamic Nature + Thunder + Harp Soundscape!
+//!
+//! Controls (`controls.entpkg` + `orbit_camera.entpkg` + `audio.entpkg`):
+//!   - Key `Space` / `G` : Unleash 3D Hardware-RT **Genesis Bloom / Season Morph Wave** from gaze point!
+//!   - Key `L`           : Instant Weather & Time-of-Day Cycle (Overcast -> Golden Hour -> Firefly Twilight -> Electric Storm!)
+//!   - Key `X`           : Summon Live Forked Valley Lightning Bolt + 48 kHz Rolling Thunderclap!
+//!   - Keys 1..5         : Iconic Biome Viewpoints (1: Cattail Creek, 2: Creek Boulder, 3: Wildflower Valley, 4: High Crest, 5: Stream Mouth)
+//!   - Key 6 / C         : Continuous Creek-to-Hilltop Cinematic Walkthrough
+//!   - WASD / Arrows     : Terrain-following Walk with real-time grass parting & creek ripples (Shift: Sprint, Q/E: Height)
+//!   - Key T / M         : Toggle Halton 8-Sample TAA / Toggle Spatial Soundscape Mute
+use "kernels/";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "controls.entpkg";
+use "orbit_camera.entpkg";
+use "audio.entpkg";
+use "rt_cinema.entpkg";
+
+input actions: Rows<ActionBinding> = "assets/actions.csv";
+
+param start_preset: Int = 0;
+param start_mood: Int = 0;
+param auto_walk: Int = 0;
+param taa_on: Int = 1;
+param god_rays: Float = 1.0;
+param mist_density: Float = 1.0;
+param sound_volume: Float = 0.85;
+param breeze: Float = 1.0;
+param exposure: Float = 1.12;
+param bloom_amount: Float = 0.14;
+
+node act0: controls.start@1 { domain = 1; }
+node act: controls.read@1 {
+    previous <~ act.result from act0.result;
+    actions <- actions;
+    domain = 1;
+}
+
+node ptr0: controls.pointer_start@1 { domain = 1; }
+node ptr: controls.pointer@1 {
+    previous <~ ptr.result from ptr0.result;
+    domain = 1;
+}
+
+node cam0: eden.camera_start@1 {
+    start_preset = start_preset;
+    auto_walk = auto_walk;
+    domain = 1;
+}
+node cam: eden.camera_step@1 {
+    previous <~ cam.result from cam0.result;
+    controls <- act.result;
+    pointer_in <- ptr.result;
+    domain = 1;
+}
+node lens0: orbit_camera.lens@1 {
+    camera <- cam0.result;
+    domain = 1;
+}
+node lens: orbit_camera.lens@1 {
+    camera <- cam.result;
+    domain = 1;
+}
+
+node mood_cut: eden.mood_cut_id@1 {
+    mood_in <- mood.result;
+    domain = 1;
+}
+node sun_dir: eden.sun_dir@1 {
+    mood_in <- mood.result;
+    domain = 1;
+}
+
+node taa_state0: rt_cinema.taa_start@1 {
+    taa_on = taa_on;
+    domain = 1;
+}
+node taa_state: rt_cinema.taa_step@1 {
+    previous <~ taa_state.result from taa_state0.result;
+    cut_id <- mood_cut.result;
+    domain = 1;
+}
+
+// Precomputed 1024x1024 World Height + Creek SDF + Soft Canopy/Terrain Shadow + Sky AO (0.00ms/frame!)
+node world_map: eden.world_map@1 {
+    domain = vec2(1024, 1024);
+}
+
+// Precomputed 2048x2048 Multi-Species Botanical Cutout & Detail Atlas (0.00ms/frame!)
+node botanical_atlas: eden.botanical_atlas@1 {
+    domain = vec2(2048, 2048);
+}
+
+// Zero-Asset Frame-0 ONCE-Cached 1024x1024 Auto-Mipmap 16x Aniso PBR Maps via `rt_cinema.entpkg` (0 bytes on disk!)
+node granite_albedo: rt_cinema.pbr_albedo@1 { kind = 0; domain = vec2(1024, 1024); }
+node granite_normal: rt_cinema.pbr_normal@1 { kind = 0; domain = vec2(1024, 1024); }
+node bark_albedo:    rt_cinema.pbr_albedo@1 { kind = 1; domain = vec2(1024, 1024); }
+node bark_normal:    rt_cinema.pbr_normal@1 { kind = 1; domain = vec2(1024, 1024); }
+node floor_albedo:   rt_cinema.pbr_albedo@1 { kind = 2; domain = vec2(1024, 1024); }
+node floor_normal:   rt_cinema.pbr_normal@1 { kind = 2; domain = vec2(1024, 1024); }
+
+// Static continuous terrain, stream ribbon, 240 granite boulders, and leaning steel tower (0.00ms/frame!)
+node static_world: eden.static_quads@1 {
+    world_map <- world_map.result;
+    domain = 34560;
+}
+
+// ONCE-Cached Multi-Mesh Hardware RT BLAS Buffers (`0.000ms/frame` BLAS rebuild!):
+//   Mesh 0 (`69,120` tris): Static 260m Valley, 240 Granite Boulders & Weathered Steel Watchtower (`mask = 1`)
+//   Mesh 1 (`96` tris)    : Live Floating Crystalline Forest Spirit Lantern (`mask = 2`)
+node rt_spirit_q: eden.rt_spirit_quads@1 {
+    domain = 48;
+}
+node rt_verts: eden.rt_all_verts@1 {
+    static_q <- static_world.result;
+    spirit_q <- rt_spirit_q.result;
+    domain = 138432;
+}
+node rt_tris: eden.rt_all_tris@1 {
+    static_q <- static_world.result;
+    spirit_q <- rt_spirit_q.result;
+    domain = 69216;
+}
+node rt_meshes: eden.rt_meshes@1 {
+    domain = 2;
+}
+
+// Live 4-Mood Dynamic Atmosphere + Interactive Hardware-RT 3D Genesis Bloom Wave + Spirit Lantern!
+node rt_probe_rays0: rt_cinema.rt_gaze_probes@1 {
+    lens_in <- lens0.result;
+    domain = 4;
+}
+node rt_probe_hits0: rt_cinema.rt_probe_init@1 {
+    domain = 4;
+}
+node mood0: eden.mood_start@1 {
+    start_mood = start_mood;
+    domain = 1;
+}
+node mood: eden.mood_step@1 {
+    previous <~ mood.result from mood0.result;
+    lens_in <- lens.result;
+    probe_rays_prev <~ rt_probe_rays.result from rt_probe_rays0.result;
+    probe_hits_prev <~ rt_probe_trace.hits from rt_probe_hits0.result;
+    domain = 1;
+}
+
+// Live 2-Instance Hardware TLAS (`120 bytes` in JIT, shared across all 3 Hardware RT passes!)
+node rt_instances: eden.rt_instances@1 {
+    mood_in <- mood.result;
+    domain = 2;
+}
+
+// Pass 1: 4-Ray Live Interactive Hardware-RT Gaze Probe (anchors `Space` Genesis Wave to exact 3D rock/hill!)
+node rt_probe_rays: rt_cinema.rt_gaze_probes@1 {
+    lens_in <- lens.result;
+    domain = 4;
+}
+node rt_probe_trace: native.trace@2 {
+    rays <- rt_probe_rays.result;
+    vertices <- rt_verts.result;
+    triangles <- rt_tris.result;
+    meshes <- rt_meshes.result;
+    instances <- rt_instances.result;
+    flags = 0;
+    mask = 1;
+}
+
+// 460 Multi-Species Structural Woodland, Valley, Crest & Mountain Trees (Oak, Beech, Birch, Alder, Pine)
+node forest: eden.forest_quads@1 {
+    lens_in <- lens.result;
+    world_map <- world_map.result;
+    breeze = breeze;
+    domain = 119200;
+}
+
+// Interactive 3D grass rings (footstep/Genesis parting!), cattails, wildflowers, 1,128 3D fireflies, 24 birds & Spirit Lantern!
+node meadow: eden.meadow_quads@1 {
+    lens_in <- lens.result;
+    world_map <- world_map.result;
+    mood_in <- mood.result;
+    breeze = breeze;
+    domain = 111600;
+}
+
+node tags: eden.quad_tags@1 {
+    static_q <- static_world.result;
+    forest_q <- forest.result;
+    meadow_q <- meadow.result;
+    domain = 265360;
+}
+
+node faces: eden.quad_faces@1 {
+    domain = 530720;
+}
+
+// Half-res Planar Creek Canopy Reflection Pass (handles alpha-cutout trees & reeds, composited with Hardware RT!)
+node proj_refl: eden.project_reflected@1 {
+    static_q <- static_world.result;
+    forest_q <- forest.result;
+    meadow_q <- meadow.result;
+    lens_in <- lens.result;
+    domain = 1061440;
+}
+
+node rast_refl: native.rasterize@2 {
+    vertices <- proj_refl.result;
+    triangles <- faces.result;
+    mask <- botanical_atlas.result;
+    cutout = 0.45;
+    domain = max(min(ceil(window() / max(scale(), 1) / 2), vec2(640, 400)), vec2(1, 1));
+}
+
+node lit_refl: eden.shade_reflected@1 {
+    surface <- rast_refl.surface;
+    tags <- tags.result;
+    world_map <- world_map.result;
+    atlas <- botanical_atlas.result;
+    granite_albedo <- granite_albedo.result;
+    granite_normal <- granite_normal.result;
+    bark_albedo <- bark_albedo.result;
+    bark_normal <- bark_normal.result;
+    floor_albedo <- floor_albedo.result;
+    floor_normal <- floor_normal.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    breeze = breeze;
+    domain = size(surface);
+}
+
+// Real-time 1024x1024 dynamic-sun alpha-cutout foliage shadow map (merged with Full-Res Hardware RT Shadows!)
+node proj_shadow: eden.project_shadow@1 {
+    static_q <- static_world.result;
+    forest_q <- forest.result;
+    meadow_q <- meadow.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    domain = 1061440;
+}
+
+node rast_shadow: native.rasterize@2 {
+    vertices <- proj_shadow.result;
+    triangles <- faces.result;
+    mask <- botanical_atlas.result;
+    cutout = 0.45;
+    domain = vec2(768, 768);
+}
+
+// Hardware Cutout Main Rasterization (`native.rasterize@2` + 2-Phase Hi-Z Culling!) + Screen-Space GTAO
+node proj_main: eden.project_main@1 {
+    static_q <- static_world.result;
+    forest_q <- forest.result;
+    meadow_q <- meadow.result;
+    lens_in <- lens.result;
+    taa_state <- taa_state.result;
+    domain = 1061440;
+}
+
+node rast_main: native.rasterize@2 {
+    vertices <- proj_main.result;
+    triangles <- faces.result;
+    mask <- botanical_atlas.result;
+    cutout = 0.45;
+    domain = max(ceil(window() / max(scale(), 1)), vec2(1, 1));
+}
+
+// Drop-in Capped Half-Res SHADER_F16 GTAO + Dynamic-Sun Contact Shadows via `rt_cinema.entpkg`!
+node gtao: graph "rt_cinema.entpkg/graphs/gtao.esn" {
+    surface <- rast_main.surface;
+    lens <- lens.result;
+    sun <- sun_dir.result;
+}
+
+// Pass 2 & 3 Shared Capped Half-Res Hardware RT Dimensions (<= 960x600 even at HiDPI/QHD/4K for 100+ FPS!)
+node rt_dims: rt_cinema.rt_dims@1 {
+    domain = 3;
+}
+
+// Pass 2: Capped Half-Res Multi-Mesh Hardware RT Soft Sun Shadows (`native.trace@2 { flags = 1, mask = 3 }`, 11-binding GPU Compaction!)
+node rt_sh_rays: eden.rt_shadow_rays@1 {
+    dims <- rt_dims.result;
+    surface <- rast_main.surface;
+    tags <- tags.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    taa_state <- taa_state.result;
+    domain = value(dims, 0);
+}
+node rt_sh_trace: native.trace@2 {
+    rays <- rt_sh_rays.result;
+    vertices <- rt_verts.result;
+    triangles <- rt_tris.result;
+    meshes <- rt_meshes.result;
+    instances <- rt_instances.result;
+    flags = 1;
+    mask = 3;
+}
+
+// Pass 3: Capped Half-Res Multi-Mesh Hardware RT Creek & Wet-Boulder Reflections (`native.trace@2 { flags = 0, mask = 3 }`)
+node rt_refl_rays: eden.rt_refl_rays@1 {
+    dims <- rt_dims.result;
+    surface <- rast_main.surface;
+    tags <- tags.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    taa_state <- taa_state.result;
+    domain = value(dims, 0);
+}
+node rt_refl_trace: native.trace@2 {
+    rays <- rt_refl_rays.result;
+    vertices <- rt_verts.result;
+    triangles <- rt_tris.result;
+    meshes <- rt_meshes.result;
+    instances <- rt_instances.result;
+    flags = 0;
+    mask = 3;
+}
+node rt_refl_raw: eden.rt_refl_shade@1 {
+    dims <- rt_dims.result;
+    hits <- rt_refl_trace.hits;
+    rays <- rt_refl_rays.result;
+    static_q <- static_world.result;
+    world_map <- world_map.result;
+    mood_in <- mood.result;
+    domain = vec2(value(dims, 1), value(dims, 2));
+}
+
+node raw_hdr: eden.shade_main@1 {
+    surface <- rast_main.surface;
+    reflected <- lit_refl.result;
+    rt_refl <- rt_refl_raw.result;
+    rt_sh_hits <- rt_sh_trace.hits;
+    shadow_surf <- rast_shadow.surface;
+    ao_map <- gtao.result;
+    tags <- tags.result;
+    world_map <- world_map.result;
+    atlas <- botanical_atlas.result;
+    granite_albedo <- granite_albedo.result;
+    granite_normal <- granite_normal.result;
+    bark_albedo <- bark_albedo.result;
+    bark_normal <- bark_normal.result;
+    floor_albedo <- floor_albedo.result;
+    floor_normal <- floor_normal.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    taa_state <- taa_state.result;
+    breeze = breeze;
+    domain = size(surface);
+}
+
+// Capped Half-Res 4-Mood Shadow-Mapped Volumetric Cathedral Sunbeams, Mist & Spirit Lantern Halo
+node raw_vol: eden.volumetric@1 {
+    surface <- rast_main.surface;
+    shadow_surf <- rast_shadow.surface;
+    world_map <- world_map.result;
+    lens_in <- lens.result;
+    mood_in <- mood.result;
+    god_rays = god_rays;
+    mist_density = mist_density;
+    domain = max(min(ceil(size(surface) / 2), vec2(640, 400)), vec2(1, 1));
+}
+node clean_vol: eden.volumetric_blur@1 {
+    vol <- raw_vol.result;
+    surface <- rast_main.surface;
+    lens_in <- lens.result;
+    domain = size(vol);
+}
+
+node clean_hdr: rt_cinema.sanitize_hdr@1 {
+    source <- raw_hdr.result;
+    vol <- clean_vol.result;
+    domain = size(source);
+}
+
+// Zero-Flicker Halton 8-sample subpixel TAA resolve via `rt_cinema.entpkg`!
+node taa_init: rt_cinema.taa_init@1 {
+    domain = max(ceil(window() / max(scale(), 1)), vec2(1, 1));
+}
+node taa_hdr: rt_cinema.taa_resolve@1 {
+    current <- clean_hdr.result;
+    history <~ taa_hdr.result from taa_init.result;
+    lens_cur <- lens.result;
+    lens_prev <~ lens.result from lens0.result;
+    state <- taa_state.result;
+    domain = size(current);
+}
+
+node half_dof: image.shrink@1 {
+    source <- taa_hdr.result;
+    domain = max(min(ceil(size(source) / 2), vec2(640, 400)), vec2(1, 1));
+}
+node soft_dof: graph "image.entpkg/graphs/blur.esn" {
+    source <- half_dof.result;
+    sigma = 3.4;
+}
+
+node bright: eden.bright_pass@1 {
+    source <- taa_hdr.result;
+    mood_in <- mood.result;
+    domain = max(min(ceil(size(source) / 2), vec2(640, 400)), vec2(1, 1));
+}
+node bloom: graph "image.entpkg/graphs/blur.esn" {
+    source <- bright.result;
+    sigma = 3.2;
+}
+
+node graded: eden.grade@1 {
+    hdr <- taa_hdr.result;
+    soft_dof <- soft_dof.result;
+    bloom <- bloom.result;
+    camera <- cam.result;
+    mood_in <- mood.result;
+    exposure = exposure;
+    bloom_amount = bloom_amount;
+    domain = size(hdr);
+}
+
+node final_view: image.fxaa@1 {
+    image <- graded.result;
+    subpixel = 0.28;
+    domain = size(image);
+}
+
+// 48 kHz Dynamic Spatial Nature + Rain/Thunder + Night Crickets + Genesis Harp Soundscape!
+node paced0: audio.paced_start@1 { domain = 1; }
+node paced: audio.paced@1 {
+    previous <~ paced.result from paced0.result;
+    domain = 1;
+}
+node audio_clock: audio.paced_clock@1 {
+    paced <- paced.result;
+    domain = 1;
+}
+node audio_samples: audio.paced_size@1 {
+    paced <- paced.result;
+    domain = 1;
+}
+node sound_state0: eden.sound_start@1 { domain = 1; }
+node sound_state: eden.sound_step@1 {
+    previous <~ sound_state.result from sound_state0.result;
+    domain = 1;
+}
+node nature_sound: eden.soundscape@1 {
+    clock <- audio_clock.result;
+    samples <- audio_samples.result;
+    lens_in <- lens.result;
+    world_map <- world_map.result;
+    sound_state <- sound_state.result;
+    mood_in <- mood.result;
+    sound_volume = sound_volume;
+    breeze = breeze;
+    domain = value(samples, 0);
+}
+
+output result <- final_view.result;
+output sound <- nature_sound.result to sound;

@@ -1,0 +1,572 @@
+// Continuous 260m x 260m world law: meandering woodland creek hollow,
+// dense valley forest belt, sweeping rolling wildflower hills, conical wooded
+// mountain peak, and precomputed soft sun-shadow + sky-canopy AO (`eden.world_map@1`).
+use "random.entpkg";
+use "geometry.entpkg";
+
+// Material identifiers (2 triangles per quad).
+fn mat_terrain() -> Int { return 1; }
+fn mat_water() -> Int { return 2; }
+fn mat_rock() -> Int { return 3; }
+fn mat_bark_dark() -> Int { return 4; }
+fn mat_bark_birch() -> Int { return 5; }
+fn mat_canopy_leaf() -> Int { return 6; }
+fn mat_grass_blade() -> Int { return 7; }
+fn mat_broadleaf_herb() -> Int { return 8; }
+fn mat_reed_blade() -> Int { return 9; }
+fn mat_cattail_head() -> Int { return 10; }
+fn mat_umbel_flower() -> Int { return 11; }
+fn mat_tower_steel() -> Int { return 12; }
+fn mat_woodland_fern() -> Int { return 13; }
+fn mat_fallen_wood() -> Int { return 14; }
+fn mat_firefly() -> Int { return 15; }
+fn mat_bird() -> Int { return 16; }
+
+// Live 4-Mood Dynamic Atmosphere + Interactive Hardware-RT 3D Genesis Bloom / Season Morph Wave + Spirit Lantern!
+//   - Mood 0: Classic European Overcast Mist
+//   - Mood 1: Molten Golden Hour Cathedral Sunbeams
+//   - Mood 2: Avatar / Mononoke Bioluminescent Firefly Twilight
+//   - Mood 3: Electric Summer Thunderstorm + Live Forked Lightning + Creek Raindrop Splashes!
+//   - Key `Space` (32) or `G` (71): Launch expanding 3D Genesis Bloom Wave from exact Hardware-RT gaze point!
+//   - Key `L` (76): Instant Mood Cycle | Key `X` (88): Summon Live Forked Lightning Bolt + Thunderclap!
+struct EdenMood {
+    mood: Int;
+    prev_mood: Int;
+    cut_id: Int;
+    prev_l_key: Int;
+    prev_x_key: Int;
+    prev_sp_key: Int;
+    pulse_origin: Vec3;
+    pulse_t: Float;
+    pulse_r: Float;
+    pulse_active: Float;
+    bolt_t: Float;
+    bolt_seed: Int;
+    flash_pow: Float;
+    spirit_pos: Vec3;
+    last_t: Float;
+}
+
+struct MeshPoint {
+    pos: Vec3;
+    normal: Vec3;
+    uv: Vec2;
+}
+
+struct QuadTag {
+    mat: Int;
+    seed: Int;
+    tint: Float;
+    extra: Float;
+}
+
+struct Quad {
+    p0: MeshPoint;
+    p1: MeshPoint;
+    p2: MeshPoint;
+    p3: MeshPoint;
+    tag: QuadTag;
+}
+
+struct CurveFrame {
+    pos: Vec3;
+    tangent: Vec3;
+    normal: Vec3;
+    binormal: Vec3;
+}
+
+fn safe_pow(x: Float, p: Float) -> Float {
+    return if x <= 0.00001 { 0.0 } else { pow(x, p) };
+}
+
+fn sq_pos(x: Float) -> Float {
+    let t = max(x, 0.0);
+    return t * t;
+}
+
+// Fast octave-accumulating FBM & ridged noise without `pow(2.03, float(index()))`
+// so Windows WebGPU DXC compiles cleanly without cloning `pow_ref` into every noise call.
+fn fbm2_fast(p: Vec2, octaves: Int, seed: Int) -> Float {
+    let sum = loop octaves with s = vec4(0.0, 1.0, 0.0, 1.0) {
+        vec4(s.x + value2(p * s.w, seed + index()) * s.y, s.y * 0.5, s.z + s.y, s.w * 2.03)
+    };
+    return sum.x / max(sum.z, 0.0001);
+}
+
+fn fbm3_fast(p: Vec3, octaves: Int, seed: Int) -> Float {
+    let sum = loop octaves with s = vec4(0.0, 1.0, 0.0, 1.0) {
+        vec4(s.x + gradient3(p * s.w, seed + index()) * s.y, s.y * 0.5, s.z + s.y, s.w * 2.03)
+    };
+    return sum.x / max(sum.z, 0.0001);
+}
+
+fn ridged3_fast(p: Vec3, octaves: Int, seed: Int) -> Float {
+    let sum = loop octaves with s = vec4(0.0, 1.0, 0.0, 1.0) {
+        let crest = 1.0 - abs(gradient3(p * s.w, seed + index()));
+        vec4(s.x + crest * crest * s.y, s.y * 0.5, s.z + s.y, s.w * 2.03)
+    };
+    return sum.x / max(sum.z, 0.0001);
+}
+
+fn safe_norm(v: Vec3, fallback: Vec3) -> Vec3 {
+    let l = length(v);
+    return if l > 0.00001 && !isnan(l) && !isinf(l) { v / l } else { fallback };
+}
+
+fn empty_quad() -> Quad {
+    let z = MeshPoint { pos: vec3(0.0, -999.0, 0.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+    return Quad { p0: z, p1: z, p2: z, p3: z, tag: QuadTag { mat: 0, seed: 0, tint: 0.0, extra: 0.0 } };
+}
+
+fn make_quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3, uv0: Vec2, uv1: Vec2, uv2: Vec2, uv3: Vec2, tag: QuadTag) -> Quad {
+    let raw_n = cross(b - a, d - a);
+    let n = safe_norm(raw_n, vec3(0.0, 1.0, 0.0));
+    return Quad {
+        p0: MeshPoint { pos: a, normal: n, uv: uv0 },
+        p1: MeshPoint { pos: b, normal: n, uv: uv1 },
+        p2: MeshPoint { pos: c, normal: n, uv: uv2 },
+        p3: MeshPoint { pos: d, normal: n, uv: uv3 },
+        tag: tag
+    };
+}
+
+fn make_smooth_quad(
+    a: Vec3, b: Vec3, c: Vec3, d: Vec3,
+    na: Vec3, nb: Vec3, nc: Vec3, nd: Vec3,
+    uv0: Vec2, uv1: Vec2, uv2: Vec2, uv3: Vec2,
+    tag: QuadTag
+) -> Quad {
+    return Quad {
+        p0: MeshPoint { pos: a, normal: safe_norm(na, vec3(0.0, 1.0, 0.0)), uv: uv0 },
+        p1: MeshPoint { pos: b, normal: safe_norm(nb, vec3(0.0, 1.0, 0.0)), uv: uv1 },
+        p2: MeshPoint { pos: c, normal: safe_norm(nc, vec3(0.0, 1.0, 0.0)), uv: uv2 },
+        p3: MeshPoint { pos: d, normal: safe_norm(nd, vec3(0.0, 1.0, 0.0)), uv: uv3 },
+        tag: tag
+    };
+}
+
+fn bezier3(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: Float) -> Vec3 {
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let t2 = t * t;
+    return a * (u2 * u) + b * (3.0 * u2 * t) + c * (3.0 * u * t2) + d * (t2 * t);
+}
+
+fn bezier3_tangent(a: Vec3, b: Vec3, c: Vec3, d: Vec3, t: Float) -> Vec3 {
+    let u = 1.0 - t;
+    return (b - a) * (3.0 * u * u) + (c - b) * (6.0 * u * t) + (d - c) * (3.0 * t * t);
+}
+
+fn frame_along(pos: Vec3, raw_tan: Vec3, ref_dir: Vec3) -> CurveFrame {
+    let t = safe_norm(raw_tan, vec3(0.0, 1.0, 0.0));
+    let fallback = if abs(dot(t, ref_dir)) > 0.94 { vec3(0.0, 0.0, 1.0) } else { ref_dir };
+    let b = safe_norm(cross(t, fallback), vec3(1.0, 0.0, 0.0));
+    let n = safe_norm(cross(b, t), vec3(0.0, 0.0, 1.0));
+    return CurveFrame { pos: pos, tangent: t, normal: n, binormal: b };
+}
+
+// Filtered European overcast-daylight sun direction (~38 deg elevation from upper-right-front).
+fn world_sun_dir() -> Vec3 {
+    return normalize(vec3(0.36, 0.64, -0.677));
+}
+
+// Dynamic sun/moon vector per Eden mood (0=Overcast, 1=Golden Hour, 2=Firefly Twilight, 3=Electric Storm).
+fn world_sun_dir_for(mode: Int) -> Vec3 {
+    if mode == 1 {
+        return normalize(vec3(0.56, 0.21, -0.80));
+    }
+    if mode == 2 {
+        return normalize(vec3(-0.34, 0.44, -0.83));
+    }
+    if mode == 3 {
+        return normalize(vec3(0.26, 0.50, -0.82));
+    }
+    return world_sun_dir();
+}
+
+// Smoothly hovering Crystalline Forest Spirit Lantern guiding the eye down the creek & wildflower hills!
+fn spirit_lantern_pos(cam_eye: Vec3, cam_ahead: Vec3, t: Float) -> Vec3 {
+    let raw_h = vec2(cam_ahead.x, cam_ahead.z);
+    let h_len = length(raw_h);
+    let fwd_xz = if h_len > 0.001 { raw_h / h_len } else { vec2(0.0, -1.0) };
+    let rgt_xz = vec2(-fwd_xz.y, fwd_xz.x);
+    let base_xz = cam_eye.xz + fwd_xz * 6.8 + rgt_xz * (sin(t * 0.55) * 1.15);
+    let gh = max(terrain_height(base_xz), 0.0);
+    let hover_y = gh + 1.05 + sin(t * 1.45) * 0.24;
+    return vec3(base_xz.x, hover_y, base_xz.y);
+}
+
+kernel eden.sun_dir@1 {
+    requires { field.read; field.write; }
+    input mood_in: Rows<EdenMood>;
+    output result: Rows<Vec3>;
+
+    compute {
+        return world_sun_dir_for(at(mood_in, 0).mood);
+    }
+}
+
+kernel eden.mood_cut_id@1 {
+    requires { field.read; field.write; }
+    input mood_in: Rows<EdenMood>;
+    output result: Rows<Int>;
+
+    compute {
+        return at(mood_in, 0).cut_id;
+    }
+}
+
+kernel eden.mood_start@1 {
+    requires { field.write; }
+    param start_mood: Int = 0;
+    output result: Rows<EdenMood>;
+
+    compute {
+        let m = clamp(start_mood, 0, 3);
+        let init_sp = vec3(creek_center_x(-4.0), 1.05, -4.0);
+        return EdenMood {
+            mood: m,
+            prev_mood: m,
+            cut_id: 0,
+            prev_l_key: 0,
+            prev_x_key: 0,
+            prev_sp_key: 0,
+            pulse_origin: init_sp,
+            pulse_t: -20.0,
+            pulse_r: 300.0,
+            pulse_active: 0.0,
+            bolt_t: -20.0,
+            bolt_seed: 1,
+            flash_pow: 0.0,
+            spirit_pos: init_sp,
+            last_t: 0.0
+        };
+    }
+}
+
+kernel eden.mood_step@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input previous: Rows<EdenMood>;
+    input lens_in: Rows<Lens>;
+    input probe_rays_prev: Rows<TraceRay>;
+    input probe_hits_prev: Rows<TraceHit>;
+    output result: Rows<EdenMood>;
+
+    compute {
+        let prev = at(previous, 0);
+        let l = at(lens_in, 0);
+        let now = time();
+        let dt = clamp(if now > prev.last_t { now - prev.last_t } else { 1.0 / 60.0 }, 0.001, 0.1);
+
+        let l_dn = if key(76) { 1 } else { 0 };
+        let x_dn = if key(88) { 1 } else { 0 };
+        let sp_dn = if key(32) || key(71) { 1 } else { 0 };
+
+        let press_l = l_dn == 1 && prev.prev_l_key == 0;
+        let press_sp = sp_dn == 1 && prev.prev_sp_key == 0;
+        let press_x = x_dn == 1 && prev.prev_x_key == 0;
+
+        // Read live Hardware-RT gaze hit point (`probe 0`) so Genesis Bloom Waves erupt from the exact 3D surface!
+        let pr = at(probe_rays_prev, 0);
+        let ph = at(probe_hits_prev, 0);
+        let gaze_pt = if ph.triangle >= 0 && pr.tmin >= 0.0 {
+            pr.origin + pr.dir * min(ph.t, 65.0)
+        } else {
+            l.eye + l.ahead * 8.5
+        };
+
+        let next_prev_mood = if press_sp {
+            prev.mood
+        } else if press_l {
+            (prev.mood + 1) % 4
+        } else {
+            prev.prev_mood
+        };
+        let next_mood = if press_sp || press_l {
+            (prev.mood + 1) % 4
+        } else {
+            prev.mood
+        };
+
+        let next_origin = if press_sp { gaze_pt } else { prev.pulse_origin };
+        let next_pulse_t = if press_sp { now } else { prev.pulse_t };
+        let raw_r = if press_sp {
+            0.25
+        } else if press_l {
+            300.0
+        } else {
+            min(prev.pulse_r + dt * 42.0, 300.0)
+        };
+        let next_active = if raw_r < 145.0 && next_pulse_t >= 0.0 {
+            smoothstep(145.0, 95.0, raw_r)
+        } else {
+            0.0
+        };
+
+        // Live Forked Storm Lightning (`Key X` OR automatic periodic thunderbolts in Mood 3 Electric Storm!)
+        let auto_bolt = next_mood == 3 && (now - prev.bolt_t) > 4.8 && now > 0.4;
+        let trig_bolt = press_x || auto_bolt;
+        let next_bolt_t = if trig_bolt { now } else { prev.bolt_t };
+        let next_bolt_seed = if trig_bolt { prev.bolt_seed + 1 } else { prev.bolt_seed };
+        let dt_b = max(now - next_bolt_t, 0.0);
+        let f1 = exp(-dt_b * 11.0);
+        let f2 = exp(-abs(dt_b - 0.13) * 20.0) * 0.85;
+        let raw_flash = if next_bolt_t >= 0.0 && dt_b < 0.65 { clamp(f1 + f2, 0.0, 1.0) } else { 0.0 };
+        let next_flash = if next_mood == 3 { raw_flash } else if press_x || dt_b < 0.55 { raw_flash * 0.72 } else { 0.0 };
+
+        let target_sp = spirit_lantern_pos(l.eye, l.ahead, now);
+        let next_sp = mix(prev.spirit_pos, target_sp, 1.0 - exp(-dt * 4.5));
+
+        let next_cut_id = if press_l { prev.cut_id + 1 } else { prev.cut_id };
+        return EdenMood {
+            mood: next_mood,
+            prev_mood: next_prev_mood,
+            cut_id: next_cut_id,
+            prev_l_key: l_dn,
+            prev_x_key: x_dn,
+            prev_sp_key: sp_dn,
+            pulse_origin: next_origin,
+            pulse_t: next_pulse_t,
+            pulse_r: raw_r,
+            pulse_active: next_active,
+            bolt_t: next_bolt_t,
+            bolt_seed: next_bolt_seed,
+            flash_pow: next_flash,
+            spirit_pos: next_sp,
+            last_t: now
+        };
+    }
+}
+
+// World map bounds: x in [-130, 130], z in [-210, 50] (260m x 260m continuous landscape).
+fn world_to_uv(xz: Vec2) -> Vec2 {
+    return vec2((xz.x + 130.0) / 260.0, (xz.y + 210.0) / 260.0);
+}
+
+fn uv_to_world(uv: Vec2) -> Vec2 {
+    return vec2(uv.x * 260.0 - 130.0, uv.y * 260.0 - 210.0);
+}
+
+// Meandering woodland stream centerline: winds through the woodland hollow z in [-34, +38].
+fn creek_center_x(z: Float) -> Float {
+    return sin(z * 0.115 + 0.32) * 2.55 + sin(z * 0.27 - 0.55) * 0.68;
+}
+
+fn creek_half_width(z: Float) -> Float {
+    let wobble = fbm2_fast(vec2(z * 0.42, 3.1), 2, 101) * 0.32;
+    return 1.28 + wobble;
+}
+
+// Signed distance to the organic creek shoreline (terminates naturally inside the woodland grove at z = -32!).
+fn creek_sdf(xz: Vec2) -> Float {
+    let cx = creek_center_x(xz.y);
+    let hw = creek_half_width(xz.y);
+    let cove = fbm2_fast(xz * vec2(0.85, 0.55) + 1.9, 3, 107) * 0.26;
+    let end_fade = smoothstep(-26.0, -36.0, xz.y) * 32.0 + smoothstep(38.0, 48.0, xz.y) * 32.0;
+    return abs(xz.x - cx) - hw + cove + end_fade;
+}
+
+// Continuous multi-biome elevation:
+//   1. z in [-32, +38] near creek: intimate Woodland Creek Hollow (water at y = 0.0, mossy banks +0.18..1.6m)
+//   2. z in [-80, -30]: sweeping Open Rolling Wildflower Hills (left hill rises +8..+20m, center swale +6..+10m, right knoll +8..+13m)
+//   3. z in [-136, -80]: low Valley Forest Floor (+1.8..+4.2m) so hillside views look cleanly OVER the dark green treetops into wide-open sky!
+//   4. z < -138: crisp Conical Wooded Mountain Peak on left-center (-44, -158 -> +25m), low horizon saddle for the Leaning Tower (-2, -156 -> +6.5m), and secondary right peak (+38, -166 -> +17m)!
+fn terrain_height(xz: Vec2) -> Float {
+    let csdf = creek_sdf(xz);
+    // `csdf` already fades out smoothly past z = -68, so `in_corridor` keeps the entire stream channel
+    // level at y = 0.0 while letting hills (`csdf > 16m`) & distant mountains (`z < -75`) rise freely!
+    let in_corridor = 1.0 - smoothstep(2.8, 17.5, max(csdf, 0.0));
+
+    let macro_undul = fbm2_fast(xz * 0.022 + vec2(1.7, -0.8), 3, 211) * 2.1;
+    let mid_knoll = fbm2_fast(xz * 0.055 - vec2(0.5, 2.3), 3, 223) * 0.95;
+    let micro_turf = fbm2_fast(xz * 0.28, 2, 229) * 0.07;
+
+    // Meadow hills crest around z = -52 and roll gently DOWNHILL (`z = -52 -> -84`) into the wooded valley!
+    let meadow_band = smoothstep(-22.0, -42.0, xz.y) * (1.0 - smoothstep(-60.0, -86.0, xz.y));
+    let left_hill = smoothstep(-2.0, -42.0, xz.x) * smoothstep(-24.0, -44.0, xz.y)
+        * (1.0 - smoothstep(-68.0, -90.0, xz.y)) * (10.5 + 1.6 * sin(xz.y * 0.07 + 0.4));
+    let center_meadow = meadow_band * (4.6 + 1.0 * sin(xz.x * 0.09 + 0.8));
+    let right_knoll = exp(-sq_pos((xz.x - 25.0) / 19.0) - sq_pos((xz.y + 70.0) / 14.0)) * 5.2;
+
+    // Valley floor (`z in [-136, -86]`) sits low (`~0.8..1.8m`), with majestic conical mountain peaks behind (`Reference 3 & 4`!)
+    let valley_dip = smoothstep(-78.0, -92.0, xz.y) * (1.0 - smoothstep(-128.0, -142.0, xz.y)) * 1.1;
+    let peak_left = exp(-sq_pos((xz.x + 36.0) / 20.0) - sq_pos((xz.y + 154.0) / 17.5)) * 20.5;
+    let peak_mid_r = exp(-sq_pos((xz.x - 24.0) / 17.5) - sq_pos((xz.y + 160.0) / 16.0)) * 17.8;
+    let peak_far_r = exp(-sq_pos((xz.x - 58.0) / 22.0) - sq_pos((xz.y + 168.0) / 18.5)) * 15.2;
+    let tower_saddle = exp(-sq_pos((xz.x + 2.0) / 20.0) - sq_pos((xz.y + 158.0) / 15.0)) * 2.2;
+    let mountain_rough = smoothstep(-134.0, -154.0, xz.y)
+        * ridged3_fast(vec3(xz.x * 0.052, 0.4, xz.y * 0.052), 3, 241) * 2.6;
+
+    let open_world = max(1.3 + macro_undul * 0.45 + mid_knoll * 0.50 - valley_dip, 0.35)
+        + left_hill + center_meadow + right_knoll
+        + peak_left + peak_mid_r + peak_far_r + tower_saddle + mountain_rough + micro_turf;
+
+    // Carved meandering woodland creek bed (water surface at y = 0.0) with a natural shallow right-margin cobble shelf (`Reference 1`!):
+    let bank_profile = if csdf < 0.0 {
+        let depth_u = saturate(-csdf / 1.05);
+        let right_shelf = smoothstep(-0.2, 1.0, xz.x - creek_center_x(xz.y)) * 0.44;
+        let cobble = value2(xz * 3.6, 251) * 0.035;
+        (-0.025 - 0.32 * safe_pow(depth_u, 0.72)) * (1.0 - right_shelf) + cobble
+    } else {
+        // Gentle, natural mossy bank lip (+0.12m..+0.55m) rising smoothly into woodland hollow
+        let bank_rise = smoothstep(0.0, 1.15, csdf) * 0.38 + smoothstep(0.9, 6.2, csdf) * 0.85;
+        0.02 + bank_rise + micro_turf * 0.85
+    };
+
+    return mix(open_world, bank_profile, in_corridor);
+}
+
+fn terrain_normal(xz: Vec2) -> Vec3 {
+    let e = 0.16;
+    let hx = terrain_height(xz + vec2(e, 0.0)) - terrain_height(xz - vec2(e, 0.0));
+    let hz = terrain_height(xz + vec2(0.0, e)) - terrain_height(xz - vec2(0.0, e));
+    return safe_norm(vec3(-hx, 2.0 * e, -hz), vec3(0.0, 1.0, 0.0));
+}
+
+// Forest biome mask (0 = open rolling wildflower meadow, 1 = dense broadleaf woodland):
+fn forest_density(xz: Vec2) -> Float {
+    let csdf = creek_sdf(xz);
+    let riparian_wood = smoothstep(1.75, 3.8, csdf) * (1.0 - smoothstep(14.0, 24.0, csdf))
+        * smoothstep(-32.0, -18.0, xz.y) * (1.0 - smoothstep(28.0, 40.0, xz.y));
+
+    let valley_belt = smoothstep(-74.0, -84.0, xz.y) * (1.0 - smoothstep(-132.0, -148.0, xz.y))
+        * (1.0 - smoothstep(52.0, 74.0, xz.x));
+
+    let left_crest_wood = smoothstep(-28.0, -40.0, xz.x + sin(xz.y * 0.05) * 4.5)
+        * smoothstep(-22.0, -38.0, xz.y) * (1.0 - smoothstep(-130.0, -150.0, xz.y));
+
+    let clumping = smoothstep(-0.18, 0.36, fbm2_fast(xz * 0.07 + 4.2, 3, 271));
+    return saturate(max(max(riparian_wood, valley_belt * (0.65 + 0.35 * clumping)), left_crest_wood));
+}
+
+fn canopy_height_above(xz: Vec2) -> Float {
+    let fd = forest_density(xz);
+    if fd < 0.12 {
+        return 0.0;
+    }
+    let crown_lumps = 0.58 + 0.42 * fbm2_fast(xz * 0.25 - 1.9, 3, 283);
+    let gap = smoothstep(0.20, 0.46, fbm2_fast(xz * 0.62 + 7.1, 2, 293));
+    return fd * crown_lumps * gap * 8.2;
+}
+
+// Coherent travelling wind-wave gusts sweeping dynamically across creek reeds and rolling wildflower hills!
+fn world_wind(pos: Vec3, t: Float, breeze: Float) -> Vec3 {
+    let dir = normalize(vec2(0.84, -0.54));
+    let perp = vec2(-dir.y, dir.x);
+    let lateral_warp = sin(dot(pos.xz, perp) * 0.085 + 0.7) * 1.65;
+    let wave_phase = dot(pos.xz, dir) * 0.135 - t * 1.68 + lateral_warp;
+    let gust_base = 0.50 + 0.50 * sin(wave_phase);
+    let billow = gust_base * gust_base * (0.68 + 0.32 * sin(wave_phase * 0.37 + 1.1));
+    let eddy = sin(pos.x * 0.41 - t * 0.65) * cos(pos.z * 0.37 + t * 0.48) * 0.72
+        + sin((pos.x + pos.z) * 0.23 + pos.y * 0.19 - t * 0.34) * 0.28;
+    let flutter = sin(t * 5.6 + pos.x * 4.3 + pos.z * 3.9) * 0.13;
+    let amp = (0.042 + 0.145 * billow + 0.036 * eddy) * breeze;
+    return vec3(
+        dir.x * amp + eddy * 0.028 * breeze + flutter * 0.011 * breeze,
+        -abs(amp) * 0.17,
+        dir.y * amp + flutter * 0.013 * breeze
+    );
+}
+
+struct BakeAcc {
+    h0: Float;
+    shadow: Float;
+    ao_sum: Float;
+    local_canopy: Float;
+    occ1: Float;
+}
+
+// Precomputed 1024x1024 World Field (runs ONCE at startup, 0.00ms/frame!):
+//   .x = terrain_height(xz)
+//   .y = creek_sdf(xz)
+//   .z = soft directional sun shadow (terrain + dappled forest canopy)
+//   .w = sky-dome ambient occlusion (open hills = 1.0, shaded creek hollow = 0.28..0.55)
+kernel eden.world_map@1 {
+    requires { field.write; }
+    output result: Grid<Vec4>;
+
+    compute {
+        let q = coord();
+        let ext = vec2(1024.0, 1024.0);
+        let uv = (q + 0.5) / ext;
+        let xz = uv_to_world(uv);
+        let csdf = creek_sdf(xz);
+        let sun = world_sun_dir();
+
+        // Unified 33-step sampler (0: center, 1..16: sun shadow march, 17..32: 8-dir near/far sky AO)
+        // so Windows WebGPU DXC inlines `terrain_height` and `canopy_height_above` only ONCE.
+        let baked = loop 33 with st = BakeAcc { h0: 0.0, shadow: 1.0, ao_sum: 0.0, local_canopy: 0.0, occ1: 0.0 } {
+            let step_i = index();
+            let is_center = step_i == 0;
+            let is_shadow = step_i >= 1 && step_i <= 16;
+            let ao_idx = max(step_i - 17, 0);
+            let ao_dir_k = ao_idx / 2;
+            let is_far = (ao_idx & 1) != 0;
+
+            let dist = float(step_i) * 1.35 + float(step_i * step_i) * 0.14;
+            let base_y = max(st.h0, 0.0);
+            let sh_p = vec3(xz.x, base_y + 0.18, xz.y) + sun * dist;
+
+            let ang = float(ao_dir_k) / 8.0 * 6.283185;
+            let d = vec2(cos(ang), sin(ang));
+            let t_xz = if is_center {
+                xz
+            } else if is_shadow {
+                sh_p.xz
+            } else if !is_far {
+                xz + d * 2.4
+            } else {
+                xz + d * 7.5
+            };
+            let c_xz = if is_center {
+                xz
+            } else if is_shadow {
+                sh_p.xz
+            } else if !is_far {
+                xz + d * 3.0
+            } else {
+                xz + d * 7.5
+            };
+
+            let th = terrain_height(t_xz);
+            let ch = canopy_height_above(c_xz);
+
+            if is_center {
+                BakeAcc { h0: th, shadow: 1.0, ao_sum: 0.0, local_canopy: ch, occ1: 0.0 }
+            } else if is_shadow {
+                let terrain_hit = if sh_p.y < th { 0.16 } else { 1.0 };
+                let in_crown = if ch > 0.5 && sh_p.y > th + 1.4 && sh_p.y < th + ch {
+                    0.28
+                } else {
+                    1.0
+                };
+                BakeAcc { h0: st.h0, shadow: min(st.shadow, min(terrain_hit, in_crown)), ao_sum: st.ao_sum, local_canopy: st.local_canopy, occ1: st.occ1 }
+            } else if !is_far {
+                let near_h = th + ch * 0.68;
+                let occ1 = saturate((near_h - base_y) / 5.2);
+                BakeAcc { h0: st.h0, shadow: st.shadow, ao_sum: st.ao_sum, local_canopy: st.local_canopy, occ1: occ1 }
+            } else {
+                let far_h = th + ch * 0.60;
+                let occ2 = saturate((far_h - base_y) / 12.0);
+                let next_ao = st.ao_sum + (1.0 - max(st.occ1 * 0.72, occ2 * 0.58));
+                BakeAcc { h0: st.h0, shadow: st.shadow, ao_sum: next_ao, local_canopy: st.local_canopy, occ1: 0.0 }
+            }
+        };
+        let under_tree = mix(1.0, 0.42, saturate(baked.local_canopy / 6.8));
+        let sky_ao = clamp((baked.ao_sum / 8.0) * under_tree, 0.20, 1.0);
+
+        return vec4(baked.h0, csdf, baked.shadow, sky_ao);
+    }
+}
+
+fn sample_world(world_map: Grid<Vec4>, xz: Vec2) -> Vec4 {
+    let uv = clamp(world_to_uv(xz), vec2(0.001, 0.001), vec2(0.999, 0.999));
+    return at_linear(world_map, uv * size(world_map));
+}
+
+fn sample_world_normal(world_map: Grid<Vec4>, xz: Vec2) -> Vec3 {
+    let e = 0.26;
+    let hx = sample_world(world_map, xz + vec2(e, 0.0)).x - sample_world(world_map, xz - vec2(e, 0.0)).x;
+    let hz = sample_world(world_map, xz + vec2(0.0, e)).x - sample_world(world_map, xz - vec2(0.0, e)).x;
+    return safe_norm(vec3(-hx, 2.0 * e, -hz), vec3(0.0, 1.0, 0.0));
+}
