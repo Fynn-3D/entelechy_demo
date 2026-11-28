@@ -1,0 +1,214 @@
+//! Nimbus IMAX — Pure-Code Hollywood Volumetric Clouds powered by `nimbus_clouds.entpkg` & `rt_cinema.entpkg`!
+use "kernels/";
+use "geometry.entpkg";
+use "image.entpkg";
+use "controls.entpkg";
+use "orbit_camera.entpkg";
+use "audio.entpkg";
+use "rt_cinema.entpkg";
+use "nimbus_clouds.entpkg";
+
+input actions: Rows<ActionBinding> = "assets/actions.csv";
+
+param start_preset: Int = 0;
+param start_regime: Int = 0;
+param auto_drift: Int = 0;
+param taa_on: Int = 1;
+param sim_running: Int = 1;
+param diag_mode: Int = 0;
+param coverage_offset: Float = 0.0;
+param cloud_scale: Float = 0.78;
+param exposure: Float = 1.08;
+param bloom_amount: Float = 0.22;
+param sound_volume: Float = 0.72;
+
+// 1. Controls, Camera (`orbit_camera.entpkg` + `controls.entpkg`), Weather & `rt_cinema` TAA State
+node act0: controls.start@1 { domain = 1; }
+node act: controls.read@1 {
+    previous <~ act.result from act0.result;
+    actions <- actions;
+    domain = 1;
+}
+
+node ptr0: controls.pointer_start@1 { domain = 1; }
+node ptr: controls.pointer@1 {
+    previous <~ ptr.result from ptr0.result;
+    domain = 1;
+}
+
+node cam0: nimbus.camera_start@1 {
+    start_preset = start_preset;
+    auto_drift = auto_drift;
+    domain = 1;
+}
+node cam: nimbus.camera_step@1 {
+    previous <~ cam.result from cam0.result;
+    controls <- act.result;
+    pointer_in <- ptr.result;
+    domain = 1;
+}
+node lens: orbit_camera.lens@1 {
+    camera <- cam.result;
+    domain = 1;
+}
+
+node state0: nimbus.state_start@1 {
+    start_regime = start_regime;
+    taa_on = taa_on;
+    sim_running = sim_running;
+    diag_mode = diag_mode;
+    coverage_offset = coverage_offset;
+    domain = 1;
+}
+node state: nimbus.state_step@1 {
+    previous <~ state.result from state0.result;
+    lens_in <- lens.result;
+    coverage_offset = coverage_offset;
+    domain = 1;
+}
+node weather: nimbus.pack_weather@1 {
+    state <- state.result;
+    domain = 1;
+}
+
+node cut_id: nimbus.cut_id@1 {
+    state <- state.result;
+    domain = 1;
+}
+node taa_state0: rt_cinema.taa_start@1 {
+    taa_on = taa_on;
+    domain = 1;
+}
+node taa_state: rt_cinema.taa_step@1 {
+    previous <~ taa_state.result from taa_state0.result;
+    cut_id <- cut_id.result;
+    domain = 1;
+}
+
+// 2. Alpine Fjord Map & Reusable 5-Pillar SOTA Cloud Volumes via `nimbus_clouds.entpkg`!
+node terrain_map: nimbus.terrain_map@1 {
+    domain = vec2(512, 512);
+}
+
+node cloud_vols: graph "nimbus_clouds.entpkg/graphs/volumes.esn" {
+    weather <- weather.result;
+    lens <- lens.result;
+    thermal_map <- terrain_map.result;
+    world_scale_km = 1.0;
+}
+
+// 3. Alpine Fjord World + Planar-Mirrored Ocean Cloud Reflections + Sub-25m Volumetric Clouds
+node world_bg: nimbus.world_bg@1 {
+    terrain_map <- terrain_map.result;
+    trans_lut <- cloud_vols.trans_lut;
+    ms_lut <- cloud_vols.ms_lut;
+    sky_lut <- cloud_vols.sky_lut;
+    shadow_map <- cloud_vols.shadow_map;
+    lens_in <- lens.result;
+    weather <- weather.result;
+    domain = max(min(ceil(window() / max(scale(), 1)), vec2(1920, 1080)), vec2(1, 1));
+}
+
+node water_refl: nimbus.water_cloud_refl@1 {
+    world_bg <- world_bg.result;
+    water_meta <- world_bg.water_meta;
+    sim_vol <- cloud_vols.sim_vol;
+    sdf_vol <- cloud_vols.sdf_vol;
+    rad_vol <- cloud_vols.rad_vol;
+    shape_vol <- cloud_vols.shape_vol;
+    detail_vol <- cloud_vols.detail_vol;
+    trans_lut <- cloud_vols.trans_lut;
+    sky_lut <- cloud_vols.sky_lut;
+    lens_in <- lens.result;
+    weather <- weather.result;
+    domain = max(min(ceil(size(world_bg) / 2.5), vec2(512, 288)), vec2(1, 1));
+}
+
+node clouds: nimbus_clouds.march_world@1 {
+    sim_vol <- cloud_vols.sim_vol;
+    sdf_vol <- cloud_vols.sdf_vol;
+    rad_vol <- cloud_vols.rad_vol;
+    shape_vol <- cloud_vols.shape_vol;
+    detail_vol <- cloud_vols.detail_vol;
+    trans_lut <- cloud_vols.trans_lut;
+    ms_lut <- cloud_vols.ms_lut;
+    sky_lut <- cloud_vols.sky_lut;
+    shadow_map <- cloud_vols.shadow_map;
+    world_bg <- world_bg.result;
+    lens_in <- lens.result;
+    weather <- weather.result;
+    world_scale_km = 1.0;
+    domain = max(min(ceil(size(world_bg) * cloud_scale), vec2(1280, 720)), vec2(1, 1));
+}
+
+node composed: nimbus.world_compose@1 {
+    world_bg <- world_bg.result;
+    water_meta <- world_bg.water_meta;
+    water_refl <- water_refl.result;
+    cloud_rad <- clouds.radiance;
+    cloud_meta <- clouds.meta;
+    sim_vol <- cloud_vols.sim_vol;
+    sdf_vol <- cloud_vols.sdf_vol;
+    rad_vol <- cloud_vols.rad_vol;
+    shadow_map <- cloud_vols.shadow_map;
+    state <- state.result;
+    domain = size(world_bg);
+}
+
+// 4. Drop-In `rt_cinema.entpkg` Complete SHADER_F16 Cinema Finish Stack
+node vol_none: rt_cinema.vol_none@1 { domain = vec2(1, 1); }
+
+node cinema: graph "rt_cinema.entpkg/graphs/cinema_finish.esn" {
+    hdr <- composed.result;
+    vol <- vol_none.result;
+    lens <- lens.result;
+    taa_state <- taa_state.result;
+    near = 0.05;
+    far = 240.0;
+    exposure = exposure;
+    bloom_threshold = 1.55;
+    bloom_amount = bloom_amount;
+    dof_near = 0.0;
+    dof_far = 0.0;
+    dof_strength = 0.0;
+    sharpen = 0.28;
+    saturation = 1.15;
+    contrast = 0.11;
+    shadow_tint = vec3(0.92, 0.96, 1.05);
+    highlight_tint = vec3(1.05, 1.00, 0.92);
+    vignette = 0.09;
+    grain = 0.006;
+}
+
+// 5. 48 kHz Spatial Atmospheric Wind, Cloud Immersion, Sonic Boom & Rolling Thunder Audio
+node paced0: audio.paced_start@1 { domain = 1; }
+node paced: audio.paced@1 {
+    previous <~ paced.result from paced0.result;
+    domain = 1;
+}
+node audio_clock: audio.paced_clock@1 {
+    paced <- paced.result;
+    domain = 1;
+}
+node audio_samples: audio.paced_size@1 {
+    paced <- paced.result;
+    domain = 1;
+}
+node sound_state0: nimbus.sound_start@1 { domain = 1; }
+node sound_state: nimbus.sound_step@1 {
+    previous <~ sound_state.result from sound_state0.result;
+    domain = 1;
+}
+node atmo_sound: nimbus.soundscape@1 {
+    clock <- audio_clock.result;
+    samples <- audio_samples.result;
+    lens_in <- lens.result;
+    sim_vol <- cloud_vols.sim_vol;
+    state <- state.result;
+    sound_state <- sound_state.result;
+    sound_volume = sound_volume;
+    domain = value(samples, 0);
+}
+
+output result <- cinema.result;
+output sound <- atmo_sound.result to sound;

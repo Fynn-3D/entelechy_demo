@@ -1,0 +1,23 @@
+scene ../scene.esn
+window 320 180 1.0
+frame 0.0
+expect state.result[0].regime = 0
+expect state.result[0].sim_running = 1
+frame 0.1 to 0.3 every 0.1
+key 32 down
+frame 0.4
+key 32 up
+expect state.result[0].carve_t > 0.2
+key 88 down
+frame 0.5
+key 88 up
+expect state.result[0].bolt_t > 0.3
+key 76 down
+frame 0.6
+key 76 up
+expect state.result[0].regime = 1
+key 50 down
+frame 0.7
+key 50 up
+expect cam.result[0].preset = 1
+show state.result[0]

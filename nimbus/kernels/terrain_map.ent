@@ -1,0 +1,36 @@
+// 100% Seamless Periodic Norwegian/Patagonian Alpine Fjord & Glacier Mountain Range (`512x512`).
+use "random.entpkg";
+use "nimbus_clouds.entpkg";
+
+kernel nimbus.terrain_map@1 {
+    requires { field.write; }
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = domain();
+        let uv = (q + 0.5) / ext;
+        let ax = uv.x * 6.2831853;
+        let az = uv.y * 6.2831853;
+        let p3 = vec3(uv.x, uv.y, 0.25);
+
+        let m1 = 1.0 - abs(nc_tileable_perlin3(p3, 4, 1129));
+        let m2 = 1.0 - abs(nc_tileable_perlin3(p3, 8, 1153));
+        let m3 = 1.0 - abs(nc_tileable_perlin3(p3, 16, 1187));
+        let crag = 1.0 - abs(nc_tileable_perlin3(p3, 32, 1213));
+        let macro = nc_tileable_perlin3(p3, 2, 1103) * 0.5 + 0.5;
+
+        let meander = sin(az) * 0.38 + sin(az * 2.0 + 0.8) * 0.16;
+        let fjord_wave = cos(ax - meander);
+        let island_ridge = 0.5 + 0.5 * cos(az + 0.9) * cos(ax * 2.0 - 0.5);
+        let shore_noise = (macro - 0.5) * 0.58 + (m2 - 0.5) * 0.28;
+        let land_env = smoothstep(-0.12, 0.62, fjord_wave * 0.76 + island_ridge * 0.26 + shore_noise);
+
+        let ridge = pow(saturate(m1 * 0.42 + m2 * 0.34 + m3 * 0.24), 1.32);
+        let elev_km = max(land_env * (0.26 + ridge * 2.25 + crag * 0.26) - 0.05, 0.0);
+
+        let snow = smoothstep(0.55, 1.15, elev_km + (m3 - 0.5) * 0.30);
+        let thermal = saturate(land_env * 0.55 + smoothstep(0.22, 0.95, elev_km) * 0.45);
+        return vec4(elev_km, crag, snow, thermal);
+    }
+}

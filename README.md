@@ -11,6 +11,7 @@ Interactive showcase worlds, games, and real-time simulations built purely in **
 | Demo | Highlights | Required `entpkg` Packages | Entry Scene |
 | --- | --- | --- | --- |
 | **[Eden](./eden/README.md)** | `260m × 260m` hardware-RT living woodland creek & wildflower valley (`530,720` procedural triangles, 4-mood Genesis Bloom wavefront, forked lightning & thunder, ONCE-cached 16× aniso PBR, 48 kHz procedural nature audio, ~260 KB total, zero external assets) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`eden/scene.esn`](./eden/scene.esn) |
+| **[Nimbus](./nimbus/README.md)** | 5-Pillar SOTA closed-loop real-time volumetric cloudscape & alpine fjord (`64×64×24` live 3D JFA SDF + 3D multi-bounce radiance GI + incompressible 3D Navier-Stokes with rain/virga & shockwave carving, planar-mirrored ocean cloud reflections, Hillaire planetary atmosphere LUTs, 48 kHz spatial wind & thunder audio, zero external assets) | [`nimbus_clouds.entpkg`](https://github.com/entpkg/nimbus_clouds.entpkg), [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`nimbus/scene.esn`](./nimbus/scene.esn) |
 
 ---
 
@@ -34,6 +35,7 @@ Place composed packages side-by-side in a local package shelf directory:
 mkdir -p entelechy-shelf && cd entelechy-shelf
 git clone https://github.com/entpkg/rt_cinema.entpkg
 git clone https://github.com/entpkg/orbit_camera.entpkg
+git clone https://github.com/entpkg/nimbus_clouds.entpkg
 ```
 
 Point `ENTELECHY_PACKAGES` at both the engine's built-in atom packages and your shelf:
@@ -52,13 +54,14 @@ export ENTELECHY_PACKAGES="<path-to-entelechy>/packages:<path-to-entelechy-shelf
 
 ```sh
 entelechy-player eden/scene.esn --backend gpu --window 1280x720
+entelechy-player nimbus/scene.esn --backend gpu --window 1280x720 --memory 2048
 ```
 
 ### 4. Verify Deterministically
 
 ```sh
-entelechy check eden/scene.esn
-entelechy replay --backend gpu eden/tests/atlas.replay
+entelechy check eden/scene.esn nimbus/scene.esn
+entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay
 ```
 
 ---

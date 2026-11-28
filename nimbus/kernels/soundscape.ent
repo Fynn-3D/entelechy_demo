@@ -1,0 +1,133 @@
+// 48 kHz Stereo Spatial Atmospheric Soundscape (`audio.entpkg` + `audio.paced@1`):
+//   1. Altitude-adaptive stratospheric wind & jetstream rush (shifts smoothly from valley breeze -> cloud wind -> silent high orbit!)
+//   2. Live 3D Cloud-Immersion Whoosh (samples live `sim_vol` density right at camera eye!)
+//   3. Supersonic Shockwave Sonic Boom synced to `Space`/`G` cloud carving!
+//   4. 3D Distance-Attenuated & Stereo-Panned Rolling Supercell Thunder synced to `X` / Storm lightning!
+// Press `M` (ASCII 77) to toggle audio mute cleanly.
+use "random.entpkg";
+use "geometry.entpkg";
+use "audio.entpkg";
+use "nimbus_clouds.entpkg";
+use "state_camera.ent";
+
+struct NimbusAudioState {
+    muted: Int;
+    prev_m: Int;
+}
+
+kernel nimbus.sound_start@1 {
+    requires { field.write; }
+    output result: Rows<NimbusAudioState>;
+
+    compute {
+        return NimbusAudioState { muted: 0, prev_m: 0 };
+    }
+}
+
+kernel nimbus.sound_step@1 {
+    requires { field.read; field.write; input.read; }
+    input previous: Rows<NimbusAudioState>;
+    output result: Rows<NimbusAudioState>;
+
+    compute {
+        let prev = at(previous, 0);
+        let down = if key(77) { 1 } else { 0 };
+        let next_m = if down == 1 && prev.prev_m == 0 { 1 - prev.muted } else { prev.muted };
+        return NimbusAudioState { muted: next_m, prev_m: down };
+    }
+}
+
+fn wind_band(t: Float, seed_off: Int, alt_km: Float, in_cloud: Float) -> Float {
+    let gust = 0.62 + 0.38 * soft_noise(t * 0.38, 503 + seed_off);
+    let low_air = soft_noise(t * 78.0, 521 + seed_off) * 0.52
+        + soft_noise(t * 165.0, 541 + seed_off) * 0.32;
+    let jet_rush = soft_noise(t * 440.0, 557 + seed_off) * 0.24
+        + soft_noise(t * 980.0, 569 + seed_off) * 0.14;
+    let cloud_wisp = (soft_noise(t * 1550.0, 587 + seed_off) * 0.16
+        + soft_noise(t * 2800.0, 593 + seed_off) * 0.08) * in_cloud;
+    // Thin stratospheric air above 14 km softens into a hushed ethereal hum!
+    let air_dens = exp(-max(alt_km - 1.5, 0.0) / 11.5);
+    let jet_boost = smoothstep(2.0, 8.0, alt_km) * smoothstep(22.0, 11.0, alt_km);
+    return (low_air * (0.45 + 0.45 * air_dens) + jet_rush * (0.28 + 0.55 * jet_boost + 0.42 * in_cloud) + cloud_wisp) * gust * 0.36;
+}
+
+fn shock_boom_lr(t: Float, carve_t: Float) -> Vec2 {
+    let dt = t - carve_t;
+    if carve_t < 0.0 || dt < 0.0 || dt > 2.8 {
+        return vec2(0.0, 0.0);
+    }
+    let thump = sin(tau() * fract((52.0 - dt * 14.0) * dt)) * exp(-dt * 4.5) * 0.58;
+    let whoosh = soft_noise(t * 360.0, 701) * exp(-dt * 2.2) * smoothstep(0.0, 0.08, dt) * 0.34;
+    let s = thump + whoosh;
+    return vec2(s, s * 0.96);
+}
+
+fn supercell_thunder_lr(t: Float, bolt_t: Float, bolt_seed: Int, pan: Float, dist_km: Float) -> Vec2 {
+    let delay = clamp(dist_km * 0.08, 0.05, 0.85);
+    let dt = t - bolt_t - delay;
+    if bolt_t < 0.0 || dt < 0.0 || dt > 5.2 {
+        return vec2(0.0, 0.0);
+    }
+    let att = 1.0 / (1.0 + dist_km * 0.065);
+    let crack = exp(-dt * 12.0) * 0.44;
+    let rumble = smoothstep(0.0, 0.32, dt) * exp(-dt * 0.72) * (0.68 + 0.32 * sin(dt * 4.2 + float(bolt_seed)));
+    let n_l = soft_noise(t * 46.0, 811 + bolt_seed) * 0.68 + soft_noise(t * 135.0, 823) * 0.32;
+    let n_r = soft_noise(t * 50.0, 829 + bolt_seed) * 0.68 + soft_noise(t * 148.0, 839) * 0.32;
+    let sub = sin(tau() * fract(38.0 * t)) * 0.42;
+    let env = (crack + rumble * 0.65) * att;
+    let p_c = clamp(pan, -0.75, 0.75);
+    return vec2((n_l + sub) * env * (0.62 - 0.38 * p_c), (n_r + sub) * env * (0.62 + 0.38 * p_c));
+}
+
+kernel nimbus.soundscape@1 {
+    requires { field.read; field.write; time.read; }
+    input clock: Clocks;
+    input samples: Rows<Float>;
+    input lens_in: Rows<Lens>;
+    input sim_vol: Volume<Vec4 as f16>;
+    input state: Rows<NimbusState>;
+    input sound_state: Rows<NimbusAudioState>;
+    param sound_volume: Float = 0.75;
+    output result: Rows<Vec2>;
+
+    compute {
+        let block_len = at(samples, 0);
+        let st = at(sound_state, 0);
+        if st.muted != 0 || sound_volume <= 0.001 || block_len <= 0.0 {
+            return vec2(0.0, 0.0);
+        }
+
+        let i = element();
+        let n = at(clock, 0).n + long(i);
+        let sr = hz();
+        let wrap_n = long(sr * 3600.0);
+        let n_mod = n - (n / max(wrap_n, 1l)) * wrap_n;
+        let t = float(n_mod) / sr;
+
+        let l = at(lens_in, 0);
+        let s = at(state, 0);
+        let alt = nc_planet_altitude(l.eye);
+        let eye_tc = nc_world_to_sim_texel(l.eye, sim_vol);
+        let in_cloud = if alt >= nc_sim_low_km() && alt <= nc_sim_high_km() {
+            saturate(at_repeat(sim_vol, eye_tc).x * 1.4)
+        } else {
+            0.0
+        };
+
+        let w_l = wind_band(t, 0, alt, in_cloud);
+        let w_r = wind_band(t, 31, alt, in_cloud);
+        let wind_lr = vec2(w_l, w_r) * (if s.regime == 3 { 1.45 } else { 1.0 });
+
+        let to_bolt = s.bolt_pos - l.eye;
+        let bolt_dist = length(to_bolt);
+        let bolt_pan = dot(nc_safe_norm(to_bolt, vec3(0.0, 0.0, -1.0)), l.right);
+        let thunder_lr = supercell_thunder_lr(t, s.bolt_t, s.bolt_seed, bolt_pan, bolt_dist);
+        let boom_lr = shock_boom_lr(t, s.carve_t);
+
+        let mixed = (wind_lr + thunder_lr + boom_lr) * sound_volume;
+        return vec2(
+            mixed.x / (1.0 + abs(mixed.x)),
+            mixed.y / (1.0 + abs(mixed.y))
+        );
+    }
+}

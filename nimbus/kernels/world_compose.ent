@@ -1,0 +1,361 @@
+// Procedural 3D Alpine Mountain Range & Reflective Fjord Ocean Horizon
+// + True Planar-Mirrored Volumetric Cloud & Lightning Ocean Reflections (via `nimbus_clouds.entpkg`!)
+// + Interactive Scientific Diagnostic Overlays (`U`: 3D Navier-Stokes/Virga, 3D JFA SDF/Beer Shadow, 3D Radiance GI Split)!
+use "geometry.entpkg";
+use "random.entpkg";
+use "nimbus_clouds.entpkg";
+use "state_camera.ent";
+
+fn terrain_span_km() -> Float { return 72.0; }
+
+fn sample_terrain(terrain_map: Grid<Vec4 as f16>, xz_km: Vec2) -> Vec4 {
+    let uv = (xz_km / terrain_span_km() + 0.5) * size(terrain_map);
+    return at_repeat(terrain_map, uv);
+}
+
+fn terrain_normal(terrain_map: Grid<Vec4 as f16>, xz_km: Vec2) -> Vec3 {
+    let e = 0.16;
+    let h_px = sample_terrain(terrain_map, xz_km + vec2(e, 0.0)).x;
+    let h_nx = sample_terrain(terrain_map, xz_km - vec2(e, 0.0)).x;
+    let h_pz = sample_terrain(terrain_map, xz_km + vec2(0.0, e)).x;
+    let h_nz = sample_terrain(terrain_map, xz_km - vec2(0.0, e)).x;
+    return nc_safe_norm(vec3(h_nx - h_px, 2.0 * e, h_nz - h_pz), vec3(0.0, 1.0, 0.0));
+}
+
+// Pass 1: Full-Resolution Sky-Atmosphere + Sun Disk + Curved Alpine Mountains & Reflective Fjord Sea!
+kernel nimbus.world_bg@1 {
+    requires { field.read; field.write; }
+    input terrain_map: Grid<Vec4 as f16>;
+    input trans_lut: Grid<Vec4 as f16>;
+    input ms_lut: Grid<Vec4 as f16>;
+    input sky_lut: Grid<Vec4 as f16>;
+    input shadow_map: Grid<Vec4 as f16>;
+    input lens_in: Rows<Lens>;
+    input weather: Rows<CloudWeather>;
+    output result: Grid<Vec4 as f16>;
+    output water_meta: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = domain();
+        let l = at(lens_in, 0);
+        let w = at(weather, 0);
+        let dir = ray(l, q, ext);
+        let sun_dir = nc_safe_norm(w.sun_dir, vec3(0.4, 0.5, -0.75));
+        let cos_t = dot(dir, sun_dir);
+        let eye_alt = nc_planet_altitude(l.eye);
+
+        let sky = nc_sample_sky_view(sky_lut, dir, sun_dir);
+        let sun_tr_eye = nc_sample_transmittance(trans_lut, max(eye_alt, 0.02), sun_dir.y);
+        let g_hit = nc_planet_ground_dist(l.eye, dir);
+        let sun_unoccluded = if g_hit > 0.0 { 0.0 } else { 1.0 };
+        let sun_disc = sun_tr_eye * (smoothstep(0.99970, 0.99993, cos_t) * w.sun_irrad * 4.2 * sun_unoccluded);
+        let star_vis = saturate(smoothstep(13.0, 24.0, eye_alt) * 0.95 + w.star_intensity);
+        let stars = nc_eval_stars(dir, star_vis) * sun_unoccluded;
+        let sky_total = sky + sun_disc + stars;
+
+        let peak_hit = nc_intersect_shell(l.eye, dir, 2.65);
+        let can_hit_land = g_hit > 0.0 || (eye_alt < 2.70 && dir.y < 0.14) || peak_hit.x > 0.0;
+        if !can_hit_land {
+            return { result: vec4(sky_total, 240.0), water_meta: vec4(0.0, 1.0, 0.0, 0.0) };
+        }
+
+        let t_min = if eye_alt > 2.65 { max(peak_hit.x, 0.05) } else { 0.05 };
+        let t_max = if g_hit > 0.0 { min(g_hit + 0.5, 165.0) } else { 145.0 };
+        if t_max <= t_min {
+            return { result: vec4(sky_total, 240.0), water_meta: vec4(0.0, 1.0, 0.0, 0.0) };
+        }
+
+        let march = loop 44 with st = vec3(t_min, 0.0, 0.0) until st.z > 0.5 || st.x >= t_max {
+            let t = st.x;
+            let p = l.eye + dir * t;
+            let alt = nc_planet_altitude(p);
+            let h = sample_terrain(terrain_map, p.xz).x;
+            if alt <= h {
+                vec3(t, st.y, 1.0)
+            } else {
+                let gap = max(alt - h, 0.02);
+                let step_t = clamp(gap * 0.62 + t * 0.022, 0.06, 4.5);
+                vec3(t + step_t, t, 0.0)
+            }
+        };
+
+        let hit_sea = march.z < 0.5 && g_hit > 0.0 && g_hit < 185.0;
+        if march.z < 0.5 && !hit_sea {
+            return { result: vec4(sky_total, 240.0), water_meta: vec4(0.0, 1.0, 0.0, 0.0) };
+        }
+
+        let hit_t = if hit_sea {
+            g_hit
+        } else {
+            let ref_r = loop 4 with ab = vec2(march.y, march.x) {
+                let mid = 0.5 * (ab.x + ab.y);
+                let pm = l.eye + dir * mid;
+                let hm = sample_terrain(terrain_map, pm.xz).x;
+                if nc_planet_altitude(pm) <= hm { vec2(ab.x, mid) } else { vec2(mid, ab.y) }
+            };
+            0.5 * (ref_r.x + ref_r.y)
+        };
+
+        let hp = l.eye + dir * hit_t;
+        let h_alt = max(nc_planet_altitude(hp), 0.0);
+        let t_data = sample_terrain(terrain_map, hp.xz);
+        let is_ocean = hit_sea || t_data.x <= 0.012;
+
+        let beer_sh = nc_sample_beer_shadow(shadow_map, hp, sun_dir).x;
+        let sun_at_p = nc_sample_transmittance(trans_lut, h_alt, dot(nc_planet_up(hp), sun_dir)) * w.sun_irrad;
+        let sky_zen = nc_sample_sky_view(sky_lut, vec3(0.0, 1.0, 0.0), sun_dir);
+        let sky_hor = nc_sample_sky_view(sky_lut, normalize(vec3(dir.x, 0.12, dir.z)), sun_dir);
+
+        let ap = nc_integrate_atmosphere(
+            trans_lut, ms_lut, l.eye, dir, sun_dir,
+            min(hit_t, 160.0), w.haze, w.sun_irrad, 10
+        );
+
+        if is_ocean {
+            let t_w = w.sim_time;
+            let p_a = hp.xz * vec2(1.9, 5.2) + vec2(t_w * 0.28, -t_w * 0.19);
+            let p_b = hp.xz * vec2(4.8, 12.6) - vec2(t_w * 0.42, t_w * 0.31);
+            let p_c = hp.xz * vec2(11.5, 27.0) + vec2(-t_w * 0.64, t_w * 0.52);
+            let h0 = sin(p_a.x * 1.1 + p_a.y * 0.7) * 0.36
+                   + value2(p_a, 1409) * 0.42
+                   + value2(p_b, 1433) * 0.26
+                   + value2(p_c, 1451) * 0.14;
+            let eps = 0.035;
+            let hx = sin((p_a.x + eps * 1.9) * 1.1 + p_a.y * 0.7) * 0.36
+                   + value2(p_a + vec2(eps * 1.9, 0.0), 1409) * 0.42
+                   + value2(p_b + vec2(eps * 4.8, 0.0), 1433) * 0.26
+                   + value2(p_c + vec2(eps * 11.5, 0.0), 1451) * 0.14;
+            let hz = sin(p_a.x * 1.1 + (p_a.y + eps * 5.2) * 0.7) * 0.36
+                   + value2(p_a + vec2(0.0, eps * 5.2), 1409) * 0.42
+                   + value2(p_b + vec2(0.0, eps * 12.6), 1433) * 0.26
+                   + value2(p_c + vec2(0.0, eps * 27.0), 1451) * 0.14;
+            let damp = 0.056 / (1.0 + hit_t * 0.062);
+            let rip = clamp(vec2(h0 - hx, h0 - hz) * (damp / eps) * 0.032, vec2(-0.16, -0.16), vec2(0.16, 0.16));
+            let n_w = nc_safe_norm(nc_planet_up(hp) + vec3(rip.x, 0.0, rip.y), vec3(0.0, 1.0, 0.0));
+            let ndv = max(dot(n_w, -dir), 0.02);
+            let fres = 0.035 + 0.965 * pow(1.0 - ndv, 4.2);
+
+            let refl_dir = normalize(dir - n_w * (2.0 * dot(dir, n_w)));
+            let refl_sky = nc_sample_sky_view(sky_lut, vec3(refl_dir.x, max(refl_dir.y, 0.02), refl_dir.z), sun_dir);
+            let h_vec = nc_safe_norm(sun_dir - dir, n_w);
+            let ndh = max(dot(n_w, h_vec), 0.0);
+            let spec = pow(ndh, 240.0) * 18.0 + pow(ndh, 32.0) * 0.55;
+            let deep_sea = vec3(0.007, 0.023, 0.044) * (0.28 + 0.72 * beer_sh) * (sky_zen * 0.45 + sun_at_p * 0.035);
+            let surf_col = mix(deep_sea, refl_sky, fres) + sun_at_p * (spec * fres * beer_sh * 0.20);
+            let final_ocean = surf_col * ap.trans + ap.lum;
+            let refl_weight = saturate(fres * (ap.trans.x + ap.trans.y + ap.trans.z) * 0.333);
+            return {
+                result: vec4(final_ocean, hit_t),
+                water_meta: vec4(rip.x, rip.y, hit_t, refl_weight)
+            };
+        }
+
+        let n_t = terrain_normal(terrain_map, hp.xz);
+        let slope = 1.0 - saturate(n_t.y);
+        let rock_col = mix(vec3(0.085, 0.082, 0.078), vec3(0.14, 0.135, 0.13), t_data.y);
+        let pine_col = vec3(0.032, 0.056, 0.036);
+        let snow_col = vec3(0.76, 0.80, 0.86);
+        let forest_m = smoothstep(0.55, 0.18, h_alt) * smoothstep(0.42, 0.14, slope);
+        let snow_m = saturate(t_data.z * smoothstep(0.56, 0.22, slope));
+        let albedo = mix(mix(rock_col, pine_col, forest_m), snow_col, snow_m);
+
+        let ndl = max(dot(n_t, sun_dir), 0.0);
+        let direct = sun_at_p * (ndl * beer_sh * 0.16);
+        let amb = mix(sky_hor * 0.45, sky_zen * 0.85, saturate(n_t.y * 0.5 + 0.5)) * 0.26;
+        let final_land = albedo * (direct + amb) * ap.trans + ap.lum;
+        return {
+            result: vec4(final_land, hit_t),
+            water_meta: vec4(0.0, 1.0, 0.0, 0.0)
+        };
+    }
+}
+
+// Pass 1B: Planar-Mirrored Volumetric Cloud & Lightning Ocean Reflection (`512x288`, ~0.35 ms!)
+kernel nimbus.water_cloud_refl@1 {
+    requires { field.read; field.write; }
+    input world_bg: Grid<Vec4 as f16>;
+    input water_meta: Grid<Vec4 as f16>;
+    input sim_vol: Volume<Vec4 as f16>;
+    input sdf_vol: Volume<Float as f16>;
+    input rad_vol: Volume<Vec4 as f16>;
+    input shape_vol: Volume<Vec4 as f16>;
+    input detail_vol: Volume<Vec4 as f16>;
+    input trans_lut: Grid<Vec4 as f16>;
+    input sky_lut: Grid<Vec4 as f16>;
+    input lens_in: Rows<Lens>;
+    input weather: Rows<CloudWeather>;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = domain();
+        let uv_bg = (q + 0.5) / ext * size(world_bg);
+        let wm = at_linear(water_meta, uv_bg);
+        if wm.w <= 0.02 {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let hit_t = at_linear(world_bg, uv_bg).w;
+        if hit_t > 95.0 {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let l = at(lens_in, 0);
+        let w = at(weather, 0);
+        let view_dir = ray(l, q, ext);
+        let hp = l.eye + view_dir * hit_t;
+        let n_flat = nc_planet_up(hp);
+        let r_dir = nc_safe_norm(view_dir - n_flat * (2.0 * dot(view_dir, n_flat)), vec3(0.0, 1.0, 0.0));
+        if r_dir.y <= 0.020 {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let sun_dir = nc_safe_norm(w.sun_dir, vec3(0.4, 0.5, -0.75));
+        let cos_r = dot(r_dir, sun_dir);
+        let lo_hit = nc_intersect_shell(hp, r_dir, nc_cloud_low_alt());
+        let hi_hit = nc_intersect_shell(hp, r_dir, nc_cloud_high_alt());
+        if lo_hit.y <= 0.0 || hi_hit.y <= lo_hit.y {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        let t0 = lo_hit.y;
+        let t1 = min(hi_hit.y, t0 + 48.0);
+        let sky_z = nc_sample_sky_view(sky_lut, vec3(0.0, 1.0, 0.0), sun_dir);
+        let phase_r = nc_phase_cloud_mie(cos_r, 12.0, 0.65) * 4.0 * nc_pi();
+        let jitter = nc_blue_ign(q, if w.taa_on != 0 { w.frame } else { 0 });
+
+        return loop 28 with st = vec4(0.0, 0.0, 0.0, 1.0) until st.w < 0.04 {
+            let t = t0 + (float(index()) + jitter) * ((t1 - t0) / 28.0);
+            let p = hp + r_dir * t;
+            let d_sdf = nc_sample_jfa_leap_km(sdf_vol, p, w);
+            if d_sdf > 0.45 {
+                st
+            } else {
+                let d = nc_eval_cloud_density(sim_vol, shape_vol, detail_vol, p, w, 1).x;
+                if d <= 0.01 {
+                    st
+                } else {
+                    let dt = (t1 - t0) / 28.0;
+                    let gi = nc_sample_rad_gi(rad_vol, p);
+                    let alt = nc_planet_altitude(p);
+                    let sun_c = nc_sample_transmittance(trans_lut, alt, sun_dir.y) * w.sun_irrad;
+                    let rad_in = gi.xyz * (0.58 + 0.35 * phase_r) + sun_c * (0.018 * phase_r * (1.0 - gi.w)) + sky_z * 0.25;
+                    let step_tr = exp(-d * dt * 0.72);
+                    let scat = rad_in * (1.0 - step_tr);
+                    vec4(st.xyz + scat * st.w, st.w * step_tr)
+                }
+            }
+        };
+    }
+}
+
+// Pass 2: Full-Resolution Composite + Scientific Diagnostic Views (`U` key)!
+kernel nimbus.world_compose@1 {
+    requires { field.read; field.write; }
+    input world_bg: Grid<Vec4 as f16>;
+    input water_meta: Grid<Vec4 as f16>;
+    input water_refl: Grid<Vec4 as f16>;
+    input cloud_rad: Grid<Vec4 as f16>;
+    input cloud_meta: Grid<Vec4 as f16>;
+    input sim_vol: Volume<Vec4 as f16>;
+    input sdf_vol: Volume<Float as f16>;
+    input rad_vol: Volume<Vec4 as f16>;
+    input shadow_map: Grid<Vec4 as f16>;
+    input state: Rows<NimbusState>;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = domain();
+        let s = at(state, 0);
+
+        let bg = at(world_bg, q);
+        let wm = at(water_meta, q);
+        let r_sz = size(water_refl);
+        let wave_uv_off = vec2(wm.x * 0.44, wm.y * 0.28) * r_sz;
+        let r_uv = clamp((q + 0.5) / ext * r_sz + wave_uv_off, vec2(0.5, 0.5), r_sz - vec2(0.5, 0.5));
+        let wr = at_linear(water_refl, r_uv);
+
+        let ocean_rgb = if wm.w > 0.01 {
+            let refl_tr = saturate(wr.w);
+            bg.xyz * mix(1.0, refl_tr, wm.w * 0.72) + wr.xyz * (wm.w * 0.88)
+        } else {
+            bg.xyz
+        };
+
+        let c_uv = (q + 0.5) / ext * size(cloud_rad);
+        let cr = at_linear(cloud_rad, c_uv);
+        let cm = at_linear(cloud_meta, c_uv);
+
+        let c_trans = saturate(cr.w);
+        let raw_cinema = ocean_rgb * c_trans + cr.xyz;
+        let reg_exp = match s.regime {
+            0 => 1.04,
+            1 => 0.86,
+            2 => 1.32,
+            3 => 1.54,
+            _ => 1.18
+        };
+        let cinema_rgb = raw_cinema * reg_exp;
+        let eff_depth = if c_trans < 0.92 { min(cm.x, bg.w) } else { bg.w };
+
+        let uv = (q + 0.5) / ext;
+        let out_rgb = if s.diag_mode == 0 {
+            cinema_rgb
+        } else if s.diag_mode == 1 {
+            if uv.x > 0.64 && uv.y > 0.56 {
+                let p_u = (uv.x - 0.65) / 0.34;
+                let p_v = (uv.y - 0.57) / 0.42;
+                if p_u >= 0.0 && p_u <= 1.0 && p_v >= 0.0 && p_v <= 1.0 {
+                    let sz = size(sim_vol);
+                    let v_s = if p_u < 0.5 {
+                        at_repeat(sim_vol, vec3(p_u * 2.0 * sz.x, p_v * sz.y, 0.38 * sz.z))
+                    } else {
+                        at_repeat(sim_vol, vec3((p_u - 0.5) * 2.0 * sz.x, 0.16 * sz.y, (1.0 - p_v) * sz.z))
+                    };
+                    let col_qc = vec3(1.15, 1.12, 1.08) * v_s.x;
+                    let col_qv = vec3(0.08, 0.42, 0.82) * (v_s.y * 0.40);
+                    let col_qr = vec3(0.20, 0.95, 1.25) * v_s.z;
+                    col_qc + col_qv + col_qr + vec3(0.02, 0.03, 0.05)
+                } else {
+                    vec3(0.85, 0.92, 1.0)
+                }
+            } else {
+                cinema_rgb
+            }
+        } else if s.diag_mode == 2 {
+            if uv.x > 0.64 && uv.y > 0.56 {
+                let p_u = (uv.x - 0.65) / 0.34;
+                let p_v = (uv.y - 0.57) / 0.42;
+                if p_u >= 0.0 && p_u <= 1.0 && p_v >= 0.0 && p_v <= 1.0 {
+                    if p_u < 0.5 {
+                        let d = at_repeat(sdf_vol, vec3(p_u * 2.0 * 64.0, p_v * 64.0, 9.0));
+                        let iso = smoothstep(0.08, 0.0, abs(fract(d * 0.8) - 0.5));
+                        mix(vec3(0.04, 0.12, 0.24), vec3(0.18, 0.82, 0.95), saturate(d / 6.0)) + vec3(0.65, 0.92, 1.0) * iso * 0.35
+                    } else {
+                        let sh = at_linear(shadow_map, vec2((p_u - 0.5) * 2.0, p_v) * size(shadow_map));
+                        let tr = saturate(sh.w);
+                        vec3(tr * 0.95 + sh.y * 0.08, tr * 0.82, tr * 0.55 + (1.0 - tr) * 0.45)
+                    }
+                } else {
+                    vec3(0.95, 0.82, 0.45)
+                }
+            } else {
+                cinema_rgb
+            }
+        } else {
+            if uv.x > 0.502 {
+                let gi_v = saturate(cm.z * 0.85);
+                let gi_col = mix(vec3(0.04, 0.08, 0.22), vec3(1.55, 0.82, 0.34), gi_v);
+                gi_col * (1.0 - c_trans) + ocean_rgb * 0.16 * c_trans
+            } else if abs(uv.x - 0.5) <= 0.002 {
+                vec3(1.2, 1.2, 1.2)
+            } else {
+                cinema_rgb
+            }
+        };
+
+        return vec4(out_rgb, eff_depth);
+    }
+}
