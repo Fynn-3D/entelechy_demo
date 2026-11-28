@@ -1,0 +1,739 @@
+// ONE Undisputed Hard-Surface Hero Vehicle (`craft_id == 0`, `1,024` chiseled automotive quads!):
+//   *TESLA CYBER-BEAST / SPINNER INTERCEPTOR v2* — true hard-surface industrial concept-car architecture:
+//   - ZERO blobby egg/soap roundness & ZERO razor-thin aliased CG paper edges:
+//     13-station x 20-rib faceted automotive monocoque combining taut planar stamped metal panels
+//     with explicit 45-degree specular catchlight bevel chamfers (`hard-surface panel + bevel shading`!).
+//   - UNMISTAKABLE CYBERTRUCK + BLADE RUNNER SPINNER SILHOUETTE:
+//     * Iconic peaked triangular brushed-stainless roof & steep panoramic raked glass windshield
+//     * Left & right bold brushed-stainless Flying Buttress Sail Pillars framing a 10-slat recessed armored vault
+//     * Four sculpted angular trapezoidal widebody hover wheel-arch pods with forward intakes & flush underside thrusters
+//     * Deep hooded Kammback tail cavity housing twin razor-angled blazing solar-amber LED lightblades (`= =`)
+//     * Flush rear carbon aero diffuser, twin rectangular vectoring exhaust nozzles & armored underbelly keel ribs!
+use "geometry.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+use "cyber_beast_v3.ent";
+
+struct StationSpec {
+    z: Float;
+    w_roof: Float;
+    w_belt: Float;
+    w_flank: Float;
+    w_belly: Float;
+    y_bot: Float;
+    y_belt: Float;
+    y_roof: Float;
+}
+
+// 13-station chiseled Tesla Cybertruck-meets-Spinner wedge profile (`st = 0..12`, `z: +2.92 nose -> -2.82 Kammback -> -2.64 recessed tail`).
+fn cb_station(st: Int) -> StationSpec {
+    if st == 0 {
+        return StationSpec { z: 2.92, w_roof: 0.56, w_belt: 0.78, w_flank: 0.72, w_belly: 0.54, y_bot: -0.20, y_belt: 0.14, y_roof: 0.22 };
+    }
+    if st == 1 {
+        return StationSpec { z: 2.72, w_roof: 0.80, w_belt: 1.08, w_flank: 1.02, w_belly: 0.82, y_bot: -0.34, y_belt: 0.24, y_roof: 0.34 };
+    }
+    if st == 2 {
+        return StationSpec { z: 2.12, w_roof: 0.90, w_belt: 1.22, w_flank: 1.18, w_belly: 0.96, y_bot: -0.46, y_belt: 0.32, y_roof: 0.50 };
+    }
+    if st == 3 {
+        return StationSpec { z: 1.40, w_roof: 0.92, w_belt: 1.26, w_flank: 1.22, w_belly: 1.00, y_bot: -0.50, y_belt: 0.36, y_roof: 0.64 };
+    }
+    if st == 4 {
+        return StationSpec { z: 0.72, w_roof: 0.84, w_belt: 1.27, w_flank: 1.23, w_belly: 1.00, y_bot: -0.52, y_belt: 0.38, y_roof: 0.86 };
+    }
+    if st == 5 {
+        // Iconic Cybertruck roof apex peak!
+        return StationSpec { z: 0.16, w_roof: 0.78, w_belt: 1.28, w_flank: 1.24, w_belly: 1.00, y_bot: -0.52, y_belt: 0.38, y_roof: 1.04 };
+    }
+    if st == 6 {
+        // Crisp narrow chamfer across roof peak
+        return StationSpec { z: -0.10, w_roof: 0.79, w_belt: 1.29, w_flank: 1.25, w_belly: 1.00, y_bot: -0.52, y_belt: 0.38, y_roof: 1.02 };
+    }
+    if st == 7 {
+        // Muscular fastback vault slope & widest rear shoulder haunches!
+        return StationSpec { z: -0.82, w_roof: 0.84, w_belt: 1.32, w_flank: 1.29, w_belly: 1.02, y_bot: -0.50, y_belt: 0.38, y_roof: 0.86 };
+    }
+    if st == 8 {
+        // Sloped vault deck recessed slightly between left/right sail pillars
+        return StationSpec { z: -1.62, w_roof: 0.88, w_belt: 1.31, w_flank: 1.28, w_belly: 1.00, y_bot: -0.46, y_belt: 0.36, y_roof: 0.68 };
+    }
+    if st == 9 {
+        // Aft muscular haunch & rear Kammback deck
+        return StationSpec { z: -2.35, w_roof: 0.92, w_belt: 1.26, w_flank: 1.22, w_belly: 0.94, y_bot: -0.40, y_belt: 0.34, y_roof: 0.56 };
+    }
+    if st == 10 {
+        // Hard-beveled rear Kammback outer lip
+        return StationSpec { z: -2.68, w_roof: 0.90, w_belt: 1.20, w_flank: 1.14, w_belly: 0.86, y_bot: -0.34, y_belt: 0.32, y_roof: 0.50 };
+    }
+    if st == 11 {
+        // Hooded Kammback rear shroud rim (overhangs the glowing twin taillight cavity!)
+        return StationSpec { z: -2.84, w_roof: 0.84, w_belt: 1.12, w_flank: 1.04, w_belly: 0.80, y_bot: -0.28, y_belt: 0.30, y_roof: 0.46 };
+    }
+    // st == 12: Deep inward-recessed shadowed taillight pocket bulkhead (`z` steps forward 20cm!)
+    return StationSpec { z: -2.62, w_roof: 0.76, w_belt: 1.00, w_flank: 0.92, w_belly: 0.70, y_bot: -0.22, y_belt: 0.28, y_roof: 0.40 };
+}
+
+// 20-rib chiseled hard-surface automotive cross-section (`k = 0..19` clockwise from nose +Z):
+// Alternates taut planar body panels with narrow 45-deg specular catchlight bevels!
+//   k=0: roof spine | k=1: roof outer edge | k=2: roof bevel | k=3: greenhouse base |
+//   k=4: shoulder upper bevel | k=5: shoulder lower bevel | k=6: upper door crease |
+//   k=7: lower rocker undercut | k=8: armored lower hull | k=9: belly chamfer | k=10: flat bottom spine
+fn cb_pt(st: Int, k_in: Int) -> Vec3 {
+    let sp = cb_station(st);
+    let k = ((k_in % 20) + 20) % 20;
+    let mir = if k > 10 { -1.0 } else { 1.0 };
+    let r = if k > 10 { 20 - k } else { k };
+
+    let y_mid = mix(sp.y_bot, sp.y_belt, 0.56);
+    let y_rock = mix(sp.y_bot, sp.y_belt, 0.28);
+    // Subtle integrated widebody arch swell on flank ribs around front (`st=2..3`) and rear (`st=7..9`)
+    let swell = if (st == 2 || st == 3) { 1.04 } else if (st >= 7 && st <= 9) { 1.05 } else { 1.0 };
+
+    if r == 0 {
+        // Subtle architectural crown ridge on Cybertruck roof/hood
+        let ridge = if st >= 3 && st <= 7 { 0.025 } else { 0.012 };
+        return vec3(0.0, sp.y_roof + ridge, sp.z);
+    }
+    if r == 1 {
+        return vec3(mir * (sp.w_roof - 0.07), sp.y_roof - 0.01, sp.z);
+    }
+    if r == 2 {
+        // Crisp 45-deg roof rail bevel strip
+        return vec3(mir * (sp.w_roof + 0.03), sp.y_roof - 0.07, sp.z);
+    }
+    if r == 3 {
+        // Taut angled side glass / upper flank wall meeting beltline
+        return vec3(mir * (sp.w_belt - 0.09), sp.y_belt + 0.07, sp.z);
+    }
+    if r == 4 {
+        // Iconic widebody razor shoulder crease (upper chamfer)
+        return vec3(mir * (sp.w_belt * swell), sp.y_belt + 0.015, sp.z);
+    }
+    if r == 5 {
+        // Iconic widebody shoulder lower chamfer (catches crisp horizon light line!)
+        return vec3(mir * ((sp.w_belt + 0.025) * swell), sp.y_belt - 0.065, sp.z);
+    }
+    if r == 6 {
+        // Flat armored side door panel
+        return vec3(mir * (sp.w_flank * swell), y_mid, sp.z);
+    }
+    if r == 7 {
+        // Sharp fighter-jet inward lower rocker crease
+        return vec3(mir * (sp.w_flank - 0.05), y_rock, sp.z);
+    }
+    if r == 8 {
+        // Heavy chamfered lower dark obsidian armor tumblehome
+        return vec3(mir * (sp.w_belly + 0.09), sp.y_bot + 0.08, sp.z);
+    }
+    if r == 9 {
+        // Belly keel edge chamfer
+        return vec3(mir * sp.w_belly, sp.y_bot + 0.01, sp.z);
+    }
+    // r == 10: Flat armored bottom keel centerline
+    return vec3(0.0, sp.y_bot, sp.z);
+}
+
+fn cb_vertex_smooth_normal(st: Int, k: Int) -> Vec3 {
+    let p_c = cb_pt(st, k);
+    let p_prev = cb_pt(st, k - 1);
+    let p_next = cb_pt(st, k + 1);
+    let t_u = p_next - p_prev;
+    let st_a = max(st - 1, 0);
+    let st_b = min(st + 1, 11);
+    let t_v = cb_pt(st_b, k) - cb_pt(st_a, k);
+    let n = cross(t_u, t_v);
+    let fb = safe_norm(vec3(p_c.x, p_c.y - 0.12, p_c.z * 0.12), vec3(0.0, 1.0, 0.0));
+    return safe_norm(n, fb);
+}
+
+// Helper: emits a crisp beveled 3D trapezoidal armor fin/panel from 8 local points (front quad `a0..a3` to rear quad `b0..b3`).
+fn emit_prism_face(
+    pose: CraftPose,
+    a0: Vec3, a1: Vec3, a2: Vec3, a3: Vec3,
+    b0: Vec3, b1: Vec3, b2: Vec3, b3: Vec3,
+    face: Int, tag: QuadTag
+) -> Quad {
+    let w_a0 = hull_world(pose, a0);
+    let w_a1 = hull_world(pose, a1);
+    let w_a2 = hull_world(pose, a2);
+    let w_a3 = hull_world(pose, a3);
+    let w_b0 = hull_world(pose, b0);
+    let w_b1 = hull_world(pose, b1);
+    let w_b2 = hull_world(pose, b2);
+    let w_b3 = hull_world(pose, b3);
+    let u0 = vec2(0.0, 0.0);
+    let u1 = vec2(1.0, 0.0);
+    let u2 = vec2(1.0, 1.0);
+    let u3 = vec2(0.0, 1.0);
+    if face == 0 {
+        return make_quad(w_a0, w_a1, w_a2, w_a3, u0, u1, u2, u3, tag); // Front face
+    }
+    if face == 1 {
+        return make_quad(w_b1, w_b0, w_b3, w_b2, u0, u1, u2, u3, tag); // Rear face
+    }
+    if face == 2 {
+        return make_quad(w_a1, w_b1, w_b2, w_a2, u0, u1, u2, u3, tag); // Right/Outer face
+    }
+    if face == 3 {
+        return make_quad(w_b0, w_a0, w_a3, w_b3, u0, u1, u2, u3, tag); // Left/Inner face
+    }
+    if face == 4 {
+        return make_quad(w_a3, w_a2, w_b2, w_b3, u0, u1, u2, u3, tag); // Top face
+    }
+    return make_quad(w_b0, w_b1, w_a1, w_a0, u0, u1, u2, u3, tag); // Bottom face
+}
+
+// Emits quad `q_idx` (`0..2047`) of our ONE Undisputed Hard-Surface Hero Flying *TESLA CYBER-BEAST v3*!
+fn emit_hero_cyber_beast_quad(pose: CraftPose, q_idx: Int, t: Float) -> Quad {
+    if q_idx >= 1024 {
+        return emit_hero_cyber_beast_detail(pose, q_idx - 1024, t);
+    }
+    let steel_tag = QuadTag { mat: mat_craft_body(), seed: pose.seed, tint: 0.22, extra: 3.0 }; // 30X Cold-Rolled Brushed Stainless Steel!
+    let armor_tag = QuadTag { mat: mat_craft_trim(), seed: pose.seed, tint: 0.08, extra: 3.0 }; // Forged Dark-Obsidian Carbon Armor!
+    let glass_tag = QuadTag { mat: mat_craft_canopy(), seed: pose.seed, tint: 0.22, extra: 3.0 }; // Deep Smoked Cyber-Glass!
+    let amber_bar = QuadTag { mat: mat_craft_taillight(), seed: pose.seed, tint: 1.0, extra: 3.0 }; // TWIN RAZOR-ANGLED AMBER LIGHTBLADES!
+    let head_bar = QuadTag { mat: mat_craft_headlight(), seed: pose.seed, tint: 1.0, extra: 3.0 }; // Cybertruck Cold-White Laser Visor!
+    let grav_pin = QuadTag { mat: mat_craft_trail(), seed: pose.seed, tint: 0.22, extra: 3.0 }; // Crisp Underside Anti-Grav Thruster Core!
+    let exhaust_glow = QuadTag { mat: mat_craft_thruster(), seed: pose.seed, tint: 1.0, extra: 3.0 }; // Twin Vectoring Thruster Plasma Core!
+    let side_glow = QuadTag { mat: mat_sf_hangar(), seed: pose.seed, tint: 1.0, extra: 3.0 }; // Subtle Warm Amber Side Marker Slits!
+
+    // -------------------------------------------------------------------------
+    // 0 .. 239: HARD-SURFACE FACETED + CHAMFERED MONOCOQUE BODY (`12` segs x `20` ribs = 240 quads!)
+    //           Flat panels get crisp planar metallic normals (`90%` flat + `10%` smooth) so facets read like
+    //           real folded stainless-steel & forged carbon; bevel strips get smooth normals for liquid catchlights!
+    // -------------------------------------------------------------------------
+    if q_idx < 240 {
+        let st = q_idx / 20;
+        let k = q_idx % 20;
+        let p00 = cb_pt(st, k);
+        let p10 = cb_pt(st, k + 1);
+        let p11 = cb_pt(st + 1, k + 1);
+        let p01 = cb_pt(st + 1, k);
+
+        let w00 = hull_world(pose, p00);
+        let w10 = hull_world(pose, p10);
+        let w11 = hull_world(pose, p11);
+        let w01 = hull_world(pose, p01);
+        let f_norm = safe_norm(cross(w10 - w00, w01 - w00), pose.up);
+
+        // Identify narrow chamfer strips (`k = 1, 3, 4, 6, 8` and mirrored `11, 13, 15, 16, 18`) vs flat sculptural panels!
+        let is_bevel = (k == 1 || k == 3 || k == 4 || k == 6 || k == 8
+                     || k == 11 || k == 13 || k == 15 || k == 16 || k == 18) && st < 11;
+        let smooth_w = if is_bevel { 0.88 } else { 0.10 };
+        let n00 = safe_norm(mix(f_norm, hull_norm(pose, cb_vertex_smooth_normal(st, k)), smooth_w), f_norm);
+        let n10 = safe_norm(mix(f_norm, hull_norm(pose, cb_vertex_smooth_normal(st, k + 1)), smooth_w), f_norm);
+        let n11 = safe_norm(mix(f_norm, hull_norm(pose, cb_vertex_smooth_normal(st + 1, k + 1)), smooth_w), f_norm);
+        let n01 = safe_norm(mix(f_norm, hull_norm(pose, cb_vertex_smooth_normal(st + 1, k)), smooth_w), f_norm);
+
+        // Material zoning:
+        //   - Panoramic Cybertruck Windshield (`st = 3..4`, top ribs `k = 0, 1, 18, 19`)
+        //   - Angled Side Cabin Windows (`st = 4..6`, greenhouse ribs `k = 2, 17`)
+        //   - Folded Brushed-Stainless Steel Upper Exoskeleton (hood, roof, shoulders `k <= 4 || k >= 15`, `st = 1..10`)
+        //   - Recessed Dark Vault Deck (`st = 7..9`, inner roof `k = 0, 19`) -> framed by bright Stainless Sail Pillars!
+        //   - Deep Hooded Matte-Obsidian Kammback Cavity (`st == 11`) & Armored Forged-Carbon Lower Hull (`k = 5..14`)!
+        let is_windshield = (st == 3 || st == 4) && (k == 0 || k == 1 || k == 18 || k == 19);
+        let is_side_open = st == 5 && (k == 2 || k == 17);
+        if is_side_open {
+            // Open side greenhouse viewport framed by sculpted A/B/C pillars -> reveals the 3D cockpit seats & HUD!
+            return empty_quad();
+        }
+        let is_side_win = (st == 4 || st == 6) && (k == 2 || k == 17);
+        let is_vault_bed = (st >= 7 && st <= 9) && (k == 0 || k == 19);
+        let is_kamm_cavity = st == 11;
+        let is_upper_steel = (st >= 1 && st <= 10) && (k <= 4 || k >= 15);
+
+        let tag = if is_kamm_cavity || is_vault_bed {
+            armor_tag
+        } else if is_windshield || is_side_win {
+            glass_tag
+        } else if is_upper_steel {
+            steel_tag
+        } else {
+            armor_tag
+        };
+
+        let u0 = float(k) / 20.0;
+        let u1 = float(k + 1) / 20.0;
+        let v0 = float(st) / 12.0;
+        let v1 = float(st + 1) / 12.0;
+        return make_smooth_quad(w00, w10, w11, w01, n00, n10, n11, n01,
+            vec2(u0, v0), vec2(u1, v0), vec2(u1, v1), vec2(u0, v1), tag);
+    }
+
+    // -------------------------------------------------------------------------
+    // 240 .. 279: CHISELED NOSE PROW CAP (`20`) + DEEP RECESSED TAIL BULKHEAD (`20`)
+    // -------------------------------------------------------------------------
+    if q_idx < 280 {
+        let is_rear = q_idx >= 260;
+        let k = q_idx % 20;
+        let st = if is_rear { 12 } else { 0 };
+        let ctr = vec3(0.0, if is_rear { 0.12 } else { -0.02 }, if is_rear { -2.62 } else { 2.94 });
+        let p0 = cb_pt(st, k);
+        let p1 = cb_pt(st, k + 1);
+        let n_cap = hull_norm(pose, vec3(0.0, 0.0, if is_rear { -1.0 } else { 1.0 }));
+        if is_rear {
+            return make_smooth_quad(hull_world(pose, ctr), hull_world(pose, p1), hull_world(pose, p0), hull_world(pose, ctr),
+                n_cap, n_cap, n_cap, n_cap, vec2(0.5, 0.5), vec2(1.0, 0.0), vec2(0.0, 0.0), vec2(0.5, 0.5), armor_tag);
+        }
+        return make_smooth_quad(hull_world(pose, ctr), hull_world(pose, p0), hull_world(pose, p1), hull_world(pose, ctr),
+            n_cap, n_cap, n_cap, n_cap, vec2(0.5, 0.5), vec2(1.0, 0.0), vec2(0.0, 0.0), vec2(0.5, 0.5), armor_tag);
+    }
+
+    // -------------------------------------------------------------------------
+    // 280 .. 407: TWIN PARALLEL RAZOR-ANGLED AMBER-ORANGE CYBER LIGHTBLADES (`= =`)!!
+    //             Nested proudly inside the deep hooded Kammback rear pocket (`z = -2.74`),
+    //             with aggressive downward-angled outer claw tips + dark metallic center bezel!
+    // -------------------------------------------------------------------------
+    if q_idx < 408 {
+        let li = q_idx - 280;
+        if li < 112 {
+            let bar = li / 56; // 0 = upper solar-amber blade, 1 = lower parallel solar-amber blade!
+            let rem = li % 56;
+            let seg = rem / 4; // 0..13 across full rear width
+            let f = rem % 4;
+            let u0 = float(seg) / 14.0 * 2.0 - 1.0;
+            let u1 = float(seg + 1) / 14.0 * 2.0 - 1.0;
+
+            let w_span = if bar == 0 { 0.96 } else { 0.90 };
+            let bh = if bar == 0 { 0.036 } else { 0.032 };
+            // Crisp angular cyber-wing bend on outer corners (`|u| > 0.68`)!
+            let wing0 = max(abs(u0) - 0.68, 0.0) / 0.32;
+            let wing1 = max(abs(u1) - 0.68, 0.0) / 0.32;
+            let y0 = (if bar == 0 { 0.34 } else { 0.18 }) - wing0 * 0.045;
+            let y1 = (if bar == 0 { 0.34 } else { 0.18 }) - wing1 * 0.045;
+            let z0 = -2.73 + wing0 * 0.14;
+            let z1 = -2.73 + wing1 * 0.14;
+            let x0 = u0 * w_span;
+            let x1 = u1 * w_span;
+            let zb0 = z0 - 0.055;
+            let zb1 = z1 - 0.055;
+
+            if f == 0 {
+                return make_quad(
+                    hull_world(pose, vec3(x0, y0 - bh, zb0)), hull_world(pose, vec3(x1, y1 - bh, zb1)),
+                    hull_world(pose, vec3(x1, y1 + bh, zb1)), hull_world(pose, vec3(x0, y0 + bh, zb0)),
+                    vec2(u0 * 0.5 + 0.5, 0.0), vec2(u1 * 0.5 + 0.5, 0.0), vec2(u1 * 0.5 + 0.5, 1.0), vec2(u0 * 0.5 + 0.5, 1.0),
+                    amber_bar
+                );
+            }
+            if f == 1 {
+                return make_quad(
+                    hull_world(pose, vec3(x0, y0 + bh, zb0)), hull_world(pose, vec3(x1, y1 + bh, zb1)),
+                    hull_world(pose, vec3(x1, y1 + bh, z1 + 0.08)), hull_world(pose, vec3(x0, y0 + bh, z0 + 0.08)),
+                    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), amber_bar
+                );
+            }
+            if f == 2 {
+                return make_quad(
+                    hull_world(pose, vec3(x0, y0 - bh, z0 + 0.08)), hull_world(pose, vec3(x1, y1 - bh, z1 + 0.08)),
+                    hull_world(pose, vec3(x1, y1 - bh, zb1)), hull_world(pose, vec3(x0, y0 - bh, zb0)),
+                    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), amber_bar
+                );
+            }
+            // Crisp dark forged-carbon divider bar tucked directly between upper & lower amber lightblades!
+            let ym0 = 0.26 - wing0 * 0.045;
+            let ym1 = 0.26 - wing1 * 0.045;
+            return make_quad(
+                hull_world(pose, vec3(x0, ym0 - 0.025, zb0 + 0.015)), hull_world(pose, vec3(x1, ym1 - 0.025, zb1 + 0.015)),
+                hull_world(pose, vec3(x1, ym1 + 0.025, zb1 + 0.015)), hull_world(pose, vec3(x0, ym0 + 0.025, zb0 + 0.015)),
+                vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), armor_tag
+            );
+        }
+        // 112..127: Left & right vertical dark-metallic rear louver pillars framing the lightblades (`2` x 6 = 12 quads)
+        let pi = li - 112;
+        if pi < 12 {
+            let sx = if pi < 6 { -1.01 } else { 1.01 };
+            return oriented_box_face(
+                hull_world(pose, vec3(sx, 0.24, -2.68)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.045, 0.17, 0.14) * pose.scale, pi % 6, armor_tag
+            );
+        }
+        return empty_quad();
+    }
+
+    // -------------------------------------------------------------------------
+    // 408 .. 479: CYBERTRUCK SIGNATURE STAINLESS-STEEL FLYING SAIL PILLARS (`72` quads!)
+    //             Bold triangular angled buttresses running from the roof peak (`st=5`) straight
+    //             back to the rear Kammback shoulders (`st=11`), framing the recessed dark vault bed!
+    // -------------------------------------------------------------------------
+    if q_idx < 480 {
+        let si = q_idx - 408;
+        let side = if si < 36 { -1.0 } else { 1.0 };
+        let rem = si % 36;
+        let seg = rem / 6; // 0..5 along z from +0.12 to -2.76
+        let face = rem % 6;
+        let u0 = float(seg) / 6.0;
+        let u1 = float(seg + 1) / 6.0;
+
+        let z0 = mix(0.12, -2.76, u0);
+        let z1 = mix(0.12, -2.76, u1);
+        let xi0 = mix(0.70, 0.78, u0);
+        let xi1 = mix(0.70, 0.78, u1);
+        let xo0 = mix(0.84, 1.02, u0);
+        let xo1 = mix(0.84, 1.02, u1);
+        let yb0 = mix(0.94, 0.44, u0);
+        let yb1 = mix(0.94, 0.44, u1);
+        // Proud chiseled flying-buttress ridge rising cleanly above the recessed slatted vault deck!
+        let yt0 = mix(1.05, 0.62, u0);
+        let yt1 = mix(1.05, 0.62, u1);
+
+        let xl0 = if side < 0.0 { -xo0 } else { xi0 };
+        let xr0 = if side < 0.0 { -xi0 } else { xo0 };
+        let xl1 = if side < 0.0 { -xo1 } else { xi1 };
+        let xr1 = if side < 0.0 { -xi1 } else { xo1 };
+        let a0 = vec3(xl0, yb0, z0);
+        let a1 = vec3(xr0, yb0, z0);
+        let a2 = vec3(if side < 0.0 { -xi0 } else { xo0 - 0.05 }, yt0, z0);
+        let a3 = vec3(if side < 0.0 { -xo0 + 0.05 } else { xi0 }, yt0, z0);
+        let b0 = vec3(xl1, yb1, z1);
+        let b1 = vec3(xr1, yb1, z1);
+        let b2 = vec3(if side < 0.0 { -xi1 } else { xo1 - 0.05 }, yt1, z1);
+        let b3 = vec3(if side < 0.0 { -xo1 + 0.05 } else { xi1 }, yt1, z1);
+        return emit_prism_face(pose, a0, a1, a2, a3, b0, b1, b2, b3, face, steel_tag);
+    }
+
+    // -------------------------------------------------------------------------
+    // 480 .. 671: FOUR SCULPTED TRAPEZOIDAL ARMORED WIDEBODY HOVER WHEEL-ARCH PODS (`4 x 48 = 192` quads!)
+    //             Signature Tesla Cybertruck angular trapezoidal fender flares + Blade Runner Spinner
+    //             integrated side hover nacelles with forward intake ducts & crisp underside hover emitters!
+    // -------------------------------------------------------------------------
+    if q_idx < 672 {
+        let ui = q_idx - 480;
+        let pod = ui / 48; // 0: FL, 1: FR, 2: RL, 3: RR
+        let local = ui % 48;
+        let sx = if (pod & 1) == 0 { -1.0 } else { 1.0 };
+        let is_rear = pod >= 2;
+        let cz = if is_rear { -1.42 } else { 1.50 };
+        let x_in = if is_rear { 1.12 } else { 1.06 };
+        let x_out = if is_rear { 1.44 } else { 1.38 };
+        let y_bot = if is_rear { -0.46 } else { -0.48 };
+        let y_top = if is_rear { 0.26 } else { 0.21 };
+
+        // 0..17: 3-segment angular Cybertruck trapezoidal widebody wheel-arch armor flare (`18` quads, flush-sealed to skirt!)
+        if local < 18 {
+            let piece = local / 6; // 0 = front 45-deg bevel cheek, 1 = flat horizontal top fender, 2 = rear 45-deg cheek
+            let face = local % 6;
+            let za = if piece == 0 { cz + 0.58 } else if piece == 1 { cz + 0.32 } else { cz - 0.32 };
+            let zb = if piece == 0 { cz + 0.32 } else if piece == 1 { cz - 0.32 } else { cz - 0.58 };
+            let thick = 0.12;
+            // Base of front/rear cheeks terminates flush at `y_bot + thick` so bottom edge sits 100% level with chassis!
+            let ya0 = if piece == 0 { y_bot + thick } else { y_top };
+            let yb0 = if piece == 2 { y_bot + thick } else { y_top };
+            let xo_top = x_out - 0.04;
+            let xl_in = if sx < 0.0 { -x_out } else { x_in };
+            let xr_in = if sx < 0.0 { -x_in } else { x_out };
+            let xl_t = if sx < 0.0 { -xo_top } else { x_in };
+            let xr_t = if sx < 0.0 { -x_in } else { xo_top };
+            return emit_prism_face(
+                pose,
+                vec3(xl_in, ya0 - thick, za), vec3(xr_in, ya0 - thick, za), vec3(xr_t, ya0, za), vec3(xl_t, ya0, za),
+                vec3(xl_in, yb0 - thick, zb), vec3(xr_in, yb0 - thick, zb), vec3(xr_t, yb0, zb), vec3(xl_t, yb0, zb),
+                face, armor_tag
+            );
+        }
+
+        // 18..29: Armored Hover-Pod Inner Turbine Drum Housing + Forward Aero Intake Vane (`12` quads)
+        if local < 30 {
+            let sub = (local - 18) / 6;
+            let face = (local - 18) % 6;
+            if sub == 0 {
+                // Solid recessed dark turbine nacelle core inside the trapezoidal arch
+                return oriented_box_face(
+                    hull_world(pose, vec3(sx * (x_in + 0.14), (y_bot + y_top) * 0.5 - 0.06, cz)),
+                    pose.right, pose.up, pose.fwd,
+                    vec3(0.18, 0.24, 0.38) * pose.scale, face, armor_tag
+                );
+            }
+            // Sleek narrow forged-titanium shoulder trim strake (replaces bright flat side block in close-up!)
+            return oriented_box_face(
+                hull_world(pose, vec3(sx * (x_out - 0.015), y_top - 0.11, cz)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.025, 0.020, 0.36) * pose.scale, face, armor_tag
+            );
+        }
+
+        // 30..47: Flush Underside 12-Sided Recessed Anti-Grav Thruster Ring (`12`) + Glowing White-Ice Core (`6`)!
+        let cx_t = sx * (x_in - 0.12);
+        let rad = 0.26;
+        if local < 42 {
+            let k = local - 30;
+            let a0 = float(k) / 12.0 * 6.283185;
+            let a1 = float(k + 1) / 12.0 * 6.283185;
+            let p00 = vec3(cx_t + cos(a0) * rad, y_bot + 0.03, cz + sin(a0) * rad);
+            let p10 = vec3(cx_t + cos(a1) * rad, y_bot + 0.03, cz + sin(a1) * rad);
+            let p11 = vec3(cx_t + cos(a1) * rad * 0.72, y_bot - 0.06, cz + sin(a1) * rad * 0.72);
+            let p01 = vec3(cx_t + cos(a0) * rad * 0.72, y_bot - 0.06, cz + sin(a0) * rad * 0.72);
+            let n0 = hull_norm(pose, vec3(cos(a0), -0.45, sin(a0)));
+            let n1 = hull_norm(pose, vec3(cos(a1), -0.45, sin(a1)));
+            return make_smooth_quad(
+                hull_world(pose, p00), hull_world(pose, p10), hull_world(pose, p11), hull_world(pose, p01),
+                n0, n1, n1, n0, vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), armor_tag
+            );
+        }
+        let k = local - 42;
+        let a0 = float(k) / 6.0 * 6.283185;
+        let a1 = float(k + 1) / 6.0 * 6.283185;
+        let rc = rad * 0.72;
+        let ctr = hull_world(pose, vec3(cx_t, y_bot - 0.02, cz));
+        let p0 = hull_world(pose, vec3(cx_t + cos(a0) * rc, y_bot - 0.055, cz + sin(a0) * rc));
+        let p1 = hull_world(pose, vec3(cx_t + cos(a1) * rc, y_bot - 0.055, cz + sin(a1) * rc));
+        let n_dn = hull_norm(pose, vec3(0.0, -1.0, 0.0));
+        return make_smooth_quad(
+            ctr, p0, p1, ctr, n_dn, n_dn, n_dn, n_dn,
+            vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), vec2(0.0, 0.0), grav_pin
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 672 .. 767: RAZOR FRONT LASER VISOR (`48`) + CARBON CHIN SPLITTER (`18`) + SIDE INTAKE GILLS (`30`)
+    // -------------------------------------------------------------------------
+    if q_idx < 768 {
+        let hi = q_idx - 672;
+        if hi < 48 {
+            let seg = hi / 4; // 0..11 across front wedge brow
+            let f = hi % 4;
+            let u0 = float(seg) / 12.0 * 2.0 - 1.0;
+            let u1 = float(seg + 1) / 12.0 * 2.0 - 1.0;
+            let w0 = max(abs(u0) - 0.62, 0.0) / 0.38;
+            let w1 = max(abs(u1) - 0.62, 0.0) / 0.38;
+            let x0 = u0 * 0.96;
+            let x1 = u1 * 0.96;
+            let z0 = 2.91 - w0 * 0.24;
+            let z1 = 2.91 - w1 * 0.24;
+            let yc = 0.21;
+            let bh = 0.028;
+            if f == 0 {
+                return make_quad(
+                    hull_world(pose, vec3(x1, yc - bh, z1 + 0.04)), hull_world(pose, vec3(x0, yc - bh, z0 + 0.04)),
+                    hull_world(pose, vec3(x0, yc + bh, z0 + 0.04)), hull_world(pose, vec3(x1, yc + bh, z1 + 0.04)),
+                    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), head_bar
+                );
+            }
+            if f == 1 {
+                return make_quad(
+                    hull_world(pose, vec3(x0, yc + bh, z0 - 0.04)), hull_world(pose, vec3(x1, yc + bh, z1 - 0.04)),
+                    hull_world(pose, vec3(x1, yc + bh, z1 + 0.04)), hull_world(pose, vec3(x0, yc + bh, z0 + 0.04)),
+                    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), head_bar
+                );
+            }
+            return empty_quad();
+        }
+        if hi < 66 {
+            // Heavy chiseled dark carbon front aero chin splitter + corner winglet lips (`3` boxes x 6)
+            let p = (hi - 48) / 6;
+            let f = (hi - 48) % 6;
+            if p == 0 {
+                return oriented_box_face(
+                    hull_world(pose, vec3(0.0, -0.26, 2.86)),
+                    pose.right, pose.up, pose.fwd,
+                    vec3(0.86, 0.036, 0.22) * pose.scale, f, armor_tag
+                );
+            }
+            let side = if p == 1 { -0.94 } else { 0.94 };
+            return oriented_box_face(
+                hull_world(pose, vec3(side, -0.22, 2.66)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.16, 0.045, 0.24) * pose.scale, f, armor_tag
+            );
+        }
+        // 66..95: Side cheek glowing amber cyber markers (`12`) + Armored door rocker aero skirts (`18`)
+        let si = hi - 66;
+        if si < 12 {
+            let side = if si < 6 { -1.32 } else { 1.32 };
+            return oriented_box_face(
+                hull_world(pose, vec3(side, 0.16, 0.85)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.030, 0.024, 0.22) * pose.scale, si % 6, side_glow
+            );
+        }
+        if si < 24 {
+            let side = if si < 18 { -1.24 } else { 1.24 };
+            // Sleek continuous armored side skirt linking front & rear trapezoidal wheel arches!
+            return oriented_box_face(
+                hull_world(pose, vec3(side, -0.40, 0.04)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.12, 0.065, 1.05) * pose.scale, (si - 12) % 6, armor_tag
+            );
+        }
+        return empty_quad();
+    }
+
+    // -------------------------------------------------------------------------
+    // 768 .. 911: 10-SLAT RECESSED ARMORED VAULT LOUVERS (`60`) + FLUSH REAR DIFFUSER (`48`) +
+    //             TWIN BEVELED VECTORING THRUSTER EXHAUST NOZZLES (`36`)!
+    // -------------------------------------------------------------------------
+    if q_idx < 912 {
+        let ri = q_idx - 768;
+        if ri < 60 {
+            // 10 sharp horizontal stepped engine-deck / Cybertruck vault armor louvers between Sail Pillars!
+            let slat = ri / 6;
+            let face = ri % 6;
+            let u = float(slat) / 9.0;
+            let lz = mix(-0.32, -2.42, u);
+            let ly = mix(0.95, 0.54, u);
+            let lw = mix(0.68, 0.74, u);
+            return oriented_box_face(
+                hull_world(pose, vec3(0.0, ly, lz)),
+                pose.right, pose.up, pose.fwd,
+                vec3(lw, 0.022, 0.082) * pose.scale, face, armor_tag
+            );
+        }
+        if ri < 108 {
+            let di = ri - 60;
+            if di < 12 {
+                // Heavy armored lower rear bumper beam + flush recessed diffuser pan (tucked tightly into chassis!)
+                let is_lip = di < 6;
+                let cy = if is_lip { 0.02 } else { -0.22 };
+                let cz = if is_lip { -2.72 } else { -2.56 };
+                let half = if is_lip { vec3(0.96, 0.045, 0.14) } else { vec3(0.82, 0.032, 0.24) };
+                return oriented_box_face(
+                    hull_world(pose, vec3(0.0, cy, cz)),
+                    pose.right, pose.up, pose.fwd, half * pose.scale, di % 6, armor_tag
+                );
+            }
+            // 5 recessed rear carbon aero diffuser strakes (`30` quads, flush inside lower apron!)
+            let fi = di - 12;
+            if fi < 30 {
+                let fin = fi / 6;
+                let face = fi % 6;
+                let fx = (float(fin) - 2.0) * 0.26;
+                return oriented_box_face(
+                    hull_world(pose, vec3(fx, -0.14, -2.66)),
+                    pose.right, pose.up, pose.fwd,
+                    vec3(0.020, 0.085, 0.12) * pose.scale, face, armor_tag
+                );
+            }
+            return empty_quad();
+        }
+        // 108..143: Twin wide beveled rectangular VECTORING THRUSTER EXHAUST NOZZLES (`2` nozzles x 18 quads!)
+        let ei = ri - 108;
+        let side = if ei < 18 { -0.66 } else { 0.66 };
+        let sub = (ei % 18) / 6;
+        let face = (ei % 18) % 6;
+        if sub == 0 {
+            // Sleek dark forged-titanium outer nozzle housing (clean silhouette, zero noisy texture speckles!)
+            return oriented_box_face(
+                hull_world(pose, vec3(side, -0.06, -2.67)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.24, 0.072, 0.13) * pose.scale, face, armor_tag
+            );
+        }
+        if sub == 1 {
+            // Inner recessed heat shroud
+            return oriented_box_face(
+                hull_world(pose, vec3(side, -0.06, -2.71)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.19, 0.052, 0.10) * pose.scale, face, armor_tag
+            );
+        }
+        // Subtle crisp cyan-blue vectoring afterburner core deep inside nozzle!
+        return oriented_box_face(
+            hull_world(pose, vec3(side, -0.06, -2.74)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.14, 0.028, 0.025) * pose.scale, face, exhaust_glow
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 912 .. 1023: ROOF TACTICAL SPINE (`24`) + SPLIT REAR DUCKTAIL AERO SPOILER (`36`) +
+    //              ARMORED UNDERBELLY KEEL RIBS (`52`)!
+    // -------------------------------------------------------------------------
+    let ti = q_idx - 912;
+    if ti < 24 {
+        let sub = ti / 6;
+        let face = ti % 6;
+        if sub == 0 {
+            // Low-profile carbon central roof LiDAR / tactical aero spine
+            return oriented_box_face(
+                hull_world(pose, vec3(0.0, 1.07, 0.02)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.18, 0.036, 0.36) * pose.scale, face, armor_tag
+            );
+        }
+        if sub == 1 {
+            // Stainless roof crown cap over LiDAR pod
+            return oriented_box_face(
+                hull_world(pose, vec3(0.0, 1.10, -0.04)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.14, 0.018, 0.24) * pose.scale, face, steel_tag
+            );
+        }
+        // Twin subtle dark tactical roof rail bars (left & right)
+        let sx = if sub == 2 { -0.66 } else { 0.66 };
+        return oriented_box_face(
+            hull_world(pose, vec3(sx, 1.00, 0.22)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.035, 0.028, 0.56) * pose.scale, face, armor_tag
+        );
+    }
+    if ti < 60 {
+        // Sharp split rear Kammback ducktail spoiler blade + left/right corner aero endplates (`6` boxes x 6)
+        let sub = (ti - 24) / 6;
+        let face = (ti - 24) % 6;
+        if sub == 0 {
+            // Wide sleek stainless-steel rear Kammback lip spoiler crowning the twin amber lightblades!
+            return oriented_box_face(
+                hull_world(pose, vec3(0.0, 0.55, -2.76)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.96, 0.028, 0.16) * pose.scale, face, steel_tag
+            );
+        }
+        if sub == 1 || sub == 2 {
+            // Angled dark forged-carbon corner aero endplates
+            let sx = if sub == 1 { -1.00 } else { 1.00 };
+            return oriented_box_face(
+                hull_world(pose, vec3(sx, 0.54, -2.74)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.045, 0.085, 0.22) * pose.scale, face, armor_tag
+            );
+        }
+        if sub == 3 || sub == 4 {
+            // Rear quarter intake cooling scoop bezels behind side windows
+            let sx = if sub == 3 { -1.26 } else { 1.26 };
+            return oriented_box_face(
+                hull_world(pose, vec3(sx, 0.36, -0.92)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.055, 0.095, 0.44) * pose.scale, face, armor_tag
+            );
+        }
+        // Hood front aero intake recess slot
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, 0.46, 2.24)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.46, 0.020, 0.16) * pose.scale, face, armor_tag
+        );
+    }
+    // 60..111: Engineered Dark-Stealth Armored Underbelly Keel Ribs & Central Spine Plate (sleek stealth belly!)
+    let bi = ti - 60;
+    if bi < 42 {
+        let sub = bi / 6;
+        let face = bi % 6;
+        if sub == 0 {
+            // Central heavy matte-obsidian armored keel spine running full belly length
+            return oriented_box_face(
+                hull_world(pose, vec3(0.0, -0.53, 0.05)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.22, 0.028, 1.85) * pose.scale, face, armor_tag
+            );
+        }
+        if sub == 1 || sub == 2 {
+            // Twin longitudinal belly structural strake rails
+            let sx = if sub == 1 { -0.52 } else { 0.52 };
+            return oriented_box_face(
+                hull_world(pose, vec3(sx, -0.52, 0.05)),
+                pose.right, pose.up, pose.fwd,
+                vec3(0.055, 0.030, 1.72) * pose.scale, face, armor_tag
+            );
+        }
+        // 4 transverse armored belly bulkhead cross-ribs (`sub = 3..6`)
+        let rz = mix(1.30, -1.30, float(sub - 3) / 3.0);
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, -0.52, rz)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.76, 0.025, 0.09) * pose.scale, face, armor_tag
+        );
+    }
+    return empty_quad();
+}

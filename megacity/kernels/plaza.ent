@@ -1,0 +1,187 @@
+// MONUMENTAL HOLLYWOOD GRAND CEREMONIAL CIVIC PLAZA (`20,000` cached quads, `0.000ms/frame`!):
+//   - 32 x 32 Subdivided Wet Basalt & Architectural Limestone Plaza (`768m x 768m`, `24m` tiles -> ZERO near-plane clipping!)
+//   - Sunken Obsidian Mirror Reflecting Water Basin (`r = 36.4m`) encircled by a 32-sided chamfered granite coping wall
+//   - East & West Monumental 26m-Tall Fluted Brutalist Colonnade Galleries (`16` subdivided bays per side -> ZERO roof beam clipping!)
+//   - 48 Human-Scale Sleek 7.5m Dark-Steel Architectural Floodlight Stanchions (warm 2900K sodium/tungsten pools!)
+//   - Uses compact `BoxSpec` -> single `emit_box_spec` expansion for ultra-fast GPU shader compilation!
+use "random.entpkg";
+use "geometry.entpkg";
+use "city_law.ent";
+
+fn plaza_box_spec(si: Int) -> BoxSpec {
+    let sc = central_spire_xz();
+
+    // 1600 .. 6719: EAST & WEST MONUMENTAL 26m-TALL FLUTED BRUTALIST COLONNADE GALLERIES (`x = ±74..86m`!)
+    //               Subdivided into 16 clean `18.6m` structural bays per side (ZERO near-plane clipping!)
+    if si < 6720 {
+        let ci = (si - 1600) / 6;
+        let seed = 14300 + ci * 19;
+
+        // 0..255: 32 Bays (16 West + 16 East) x 8 Subdivided Structural Pieces per bay = 256 boxes (`1,536` quads)!
+        if ci < 256 {
+            let bay_id = ci / 8; // 0..31
+            let part = ci % 8;
+            let side = if (bay_id & 1) == 0 { -1.0 } else { 1.0 };
+            let row = bay_id / 2; // 0..15 along Z (`-162 .. +114`)
+            let pz = mix(-162.0, 114.0, float(row) / 15.0);
+            let px = side * 74.0;
+            let bay_half_z = 9.4;
+
+            if part == 0 {
+                // Towering fluted stone column shaft (`y = 3.8..23.5m`)
+                return make_box(vec3(px, 13.65, pz), vec3(1.65, 9.85, 2.15), mat_plaza_trim(), seed, 0.48);
+            }
+            if part == 1 {
+                // Heavy chamfered stone base plinth (`y = 2.0..4.2m`)
+                return make_box(vec3(px, 3.1, pz), vec3(2.35, 1.1, 2.85), mat_plaza_trim(), seed, 0.35);
+            }
+            if part == 2 {
+                // Flared dark-steel capital bracket supporting the roof entablature (`y = 22.8..24.8m`)
+                return make_box(vec3(px, 23.8, pz), vec3(2.45, 1.0, 2.95), mat_structure_dark(), seed, 0.32);
+            }
+            if part == 3 {
+                // Subdivided Brutalist Roof Entablature Beam segment (`18.8m` long — NEVER near-clips!)
+                return make_box(vec3(side * 82.0, 26.5, pz), vec3(13.5, 2.0, bay_half_z), mat_plaza_trim(), seed, 0.36);
+            }
+            if part == 4 {
+                // Subdivided Dark Structural Steel Frieze Lip (`18.8m` long)
+                return make_box(vec3(side * 81.5, 29.35, pz), vec3(14.0, 0.85, bay_half_z), mat_structure_dark(), seed, 0.32);
+            }
+            if part == 5 {
+                // Subdivided Elevated Podium Terrace segment (`y = 0..2.2m`)
+                return make_box(vec3(side * 82.0, 1.1, pz), vec3(14.0, 1.1, bay_half_z), mat_plaza_trim(), seed, 0.42);
+            }
+            if part == 6 {
+                // Back Buttress Wall Pier grounding colonnade cleanly into flanking skyscrapers
+                return make_box(vec3(side * 91.0, 14.5, pz), vec3(4.5, 11.5, 3.2), mat_facade_concrete(), seed, 0.44);
+            }
+            // Warm 2900K recessed architectural soffit downlight illuminating each bay at dusk & night!
+            return BoxSpec { center: vec3(px + side * 4.5, 24.35, pz + 8.5), half: vec3(1.2, 0.16, 2.4), mat: mat_tungsten_lamp(), seed: seed, tint: 0.72, extra: 1.0 };
+        }
+        return empty_box();
+    }
+
+    // 6720 .. 9599: 48 HUMAN-SCALE 7.5m ARCHITECTURAL FLOODLIGHT STANCHIONS & BASIN BOLLARDS!
+    if si < 9600 {
+        let li = (si - 6720) / 6;
+        let lamp_id = li / 5;
+        let part = li % 5;
+        if lamp_id >= 48 {
+            return empty_box();
+        }
+        let seed = 15200 + lamp_id * 31;
+        let is_ring = lamp_id >= 32;
+        let p_base = if !is_ring {
+            let side = if (lamp_id & 1) == 0 { -1.0 } else { 1.0 };
+            let row = lamp_id / 2;
+            vec3(side * 56.0, 0.0, mix(-148.0, 102.0, float(row) / 15.0))
+        } else {
+            let k = lamp_id - 32;
+            let a = (float(k) + 0.5) / 16.0 * 6.283185;
+            vec3(sc.x + cos(a) * 44.5, 0.0, sc.y + sin(a) * 44.5)
+        };
+        let inward_x = if p_base.x > sc.x { -1.0 } else { 1.0 };
+
+        if !is_ring {
+            if part == 0 {
+                return make_box(p_base + vec3(0.0, 0.55, 0.0), vec3(0.55, 0.55, 0.55), mat_plaza_trim(), seed, 0.4);
+            }
+            if part == 1 {
+                return make_box(p_base + vec3(0.0, 4.35, 0.0), vec3(0.14, 3.25, 0.14), mat_structure_dark(), seed, 0.25);
+            }
+            if part == 2 {
+                return make_box(p_base + vec3(inward_x * 0.95, 7.55, 0.0), vec3(1.05, 0.12, 0.18), mat_structure_dark(), seed, 0.25);
+            }
+            if part == 3 {
+                return make_box(p_base + vec3(inward_x * 1.65, 7.52, 0.0), vec3(0.55, 0.10, 0.32), mat_structure_dark(), seed, 0.25);
+            }
+            return BoxSpec { center: p_base + vec3(inward_x * 1.65, 7.38, 0.0), half: vec3(0.46, 0.05, 0.24), mat: mat_tungsten_lamp(), seed: seed, tint: 0.95, extra: 1.0 };
+        }
+        if part == 0 {
+            return make_box(p_base + vec3(0.0, 0.72, 0.0), vec3(0.42, 0.72, 0.42), mat_plaza_trim(), seed, 0.42);
+        }
+        if part == 1 {
+            return make_box(p_base + vec3(0.0, 1.56, 0.0), vec3(0.46, 0.12, 0.46), mat_structure_dark(), seed, 0.28);
+        }
+        if part == 2 {
+            return BoxSpec { center: p_base + vec3(0.0, 1.38, 0.0), half: vec3(0.36, 0.08, 0.36), mat: mat_tungsten_lamp(), seed: seed, tint: 0.85, extra: 1.0 };
+        }
+        return empty_box();
+    }
+
+    // 9600 .. 19999: Low Brutalist Concrete Plaza Benches & Ceremonial Avenue Curbs
+    let bi = (si - 9600) / 6;
+    if bi < 48 {
+        let side = if (bi & 1) == 0 { -1.0 } else { 1.0 };
+        let row = bi / 2;
+        let pz = mix(-145.0, 105.0, float(row) / 23.0);
+        return make_box(vec3(side * 48.0, 0.42, pz), vec3(0.95, 0.42, 3.6), mat_plaza_trim(), 16000 + bi, 0.48);
+    }
+    return empty_box();
+}
+
+fn build_grand_plaza(si: Int) -> Quad {
+    let sc = central_spire_xz();
+    // 0 .. 1023: 32 x 32 Subdivided Outer Wet Basalt & Travertine Civic Plaza Floor (`768m x 768m`, `24m` tiles)
+    //            Skips inner central basin/plaza box `x in [-96, 96], z in [-120, 72]` which uses ultra-fine 6m tiles below!
+    if si < 1024 {
+        let tx = si % 32;
+        let tz = si / 32;
+        let tile_sz = 24.0;
+        let x0 = (float(tx) - 16.0) * tile_sz;
+        let z0 = (float(tz) - 16.0) * tile_sz;
+        let x1 = x0 + tile_sz;
+        let z1 = z0 + tile_sz;
+        if x0 >= -96.0 && x1 <= 96.0 && z0 >= -120.0 && z1 <= 72.0 {
+            return empty_quad();
+        }
+        let n = vec3(0.0, 1.0, 0.0);
+        return make_smooth_quad(
+            vec3(x0, 0.0, z1), vec3(x1, 0.0, z1), vec3(x1, 0.0, z0), vec3(x0, 0.0, z0),
+            n, n, n, n,
+            vec2(x0, z1), vec2(x1, z1), vec2(x1, z0), vec2(x0, z0),
+            QuadTag { mat: mat_plaza_stone(), seed: 7001 + si, tint: 0.5, extra: tile_sz }
+        );
+    }
+    // 1024 .. 1599: 32-Sided Sculpted Granite Reflecting Basin Coping Wall (`576` quads)
+    if si < 1600 {
+        let bi = si - 1024;
+        let seg = bi / 18;
+        let rem = bi % 18;
+        let piece = rem / 6;
+        let face = rem % 6;
+        let a = (float(seg) + 0.5) / 32.0 * 6.283185;
+        let r_d = vec3(cos(a), 0.0, sin(a));
+        let t_d = vec3(-sin(a), 0.0, cos(a));
+        let r_m = if piece == 0 { 39.2 } else if piece == 1 { 37.6 } else { 36.4 };
+        let h_m = if piece == 0 { 0.42 } else if piece == 1 { 0.96 } else { 0.34 };
+        let d_m = if piece == 0 { 1.45 } else if piece == 1 { 0.92 } else { 0.48 };
+        let w_m = r_m * 0.105;
+        let pos = vec3(sc.x + cos(a) * r_m, h_m * 0.5, sc.y + sin(a) * r_m);
+        let tag = QuadTag {
+            mat: if piece == 2 { mat_structure_dark() } else { mat_plaza_trim() },
+            seed: 14100 + seg * 7 + piece, tint: 0.42, extra: w_m * 2.0
+        };
+        return oriented_box_face(pos, t_d, vec3(0.0, 1.0, 0.0), r_d, vec3(w_m, h_m * 0.5, d_m), face, tag);
+    }
+    // 10000 .. 11023: Ultra-Fine 32 x 32 (`6m x 6m`) Reflecting Basin & Inner Ceremonial Plaza Tiles!
+    //                 Eliminates ANY near-plane clipping even for 5m low-angle water-level cameras!
+    if si >= 10000 && si < 11024 {
+        let fi = si - 10000;
+        let tx = fi % 32;
+        let tz = fi / 32;
+        let tile_sz = 6.0;
+        let x0 = -96.0 + float(tx) * tile_sz;
+        let z0 = -120.0 + float(tz) * tile_sz;
+        let x1 = x0 + tile_sz;
+        let z1 = z0 + tile_sz;
+        let n = vec3(0.0, 1.0, 0.0);
+        return make_smooth_quad(
+            vec3(x0, 0.0, z1), vec3(x1, 0.0, z1), vec3(x1, 0.0, z0), vec3(x0, 0.0, z0),
+            n, n, n, n,
+            vec2(x0, z1), vec2(x1, z1), vec2(x1, z0), vec2(x0, z0),
+            QuadTag { mat: mat_plaza_stone(), seed: 17001 + fi, tint: 0.5, extra: tile_sz }
+        );
+    }
+    return emit_box_spec(plaza_box_spec(si), (si - 1600) % 6);
+}

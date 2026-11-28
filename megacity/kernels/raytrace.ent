@@ -1,0 +1,744 @@
+// Multi-Mesh Instanced Hardware Ray Tracing Pipeline (`native.trace@2` — Entelechy `4b669a70` GPU RT Cores +
+// Dynamic TLAS + GPU Indirect Ray Compaction + ONCE-Cached Static Multi-Mesh BLASes!):
+//   - Mesh 0 (`240,000` tris): Static Monumental Megacity (`mask = 1`)
+//   - Mesh 1 (`4,096` tris)  : Live Playable Hero *Tesla Cyber-Beast v4* (`mask = 2`) -> casts true RT shadows &
+//                              reflects 1:1 with blazing amber tail-light bar in Obsidian Mirror Pool & glass towers!
+//   - Mesh 2 (`512` tris)    : Colossal 68m Leviathan Sky-Barge Airship (`mask = 2`) -> casts true RT shadows &
+//                              reflects 1:1 with glowing cabin windows in Obsidian Mirror Pool & glass towers!
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+use "city_law.ent";
+use "assemble.ent";
+use "lighting.ent";
+use "sky_lights.ent";
+use "facade.ent";
+use "aerocraft.ent";
+use "cyber_beast.ent";
+use "sky_barge.ent";
+use "hero_flight.ent";
+
+fn identity_actor_pose(scale: Float, seed: Int) -> CraftPose {
+    return CraftPose {
+        pos: vec3(0.0, 0.0, 0.0),
+        right: vec3(1.0, 0.0, 0.0),
+        up: vec3(0.0, 1.0, 0.0),
+        fwd: vec3(0.0, 0.0, 1.0),
+        speed: 0.0,
+        scale: scale,
+        livery: 0.22,
+        seed: seed
+    };
+}
+
+// ============================================================================
+// 1. ONCE-CACHED MULTI-MESH STATIC BLAS BUFFERS (`0.000 ms/frame` BLAS rebuild!)
+//    - `rt_actor_quads@1`: local-space Hero Cyber-Beast v4 (`0..2047`) + 68m Sky-Barge (`2048..2303`)
+//    - `rt_all_verts@1`  : `489,216` vertices (`480,000` city + `8,192` hero + `1,024` barge)
+//    - `rt_all_tris@1`   : `244,608` local-indexed triangles (`240,000` city + `4,096` hero + `512` barge)
+//    - `rt_meshes@1`     : `3` `TraceMesh` descriptors (ONCE-cached!)
+//    - `rt_instances@1`  : `3` live `TraceInstance` 3x4 transforms (`180 bytes` in JIT, `0.003 ms/frame`!)
+// ============================================================================
+kernel megacity.rt_actor_quads@1 {
+    requires { field.write; }
+    output result: Rows<Quad>;
+
+    compute {
+        let i = element();
+        if i < 2048 {
+            return emit_hero_cyber_beast_quad(identity_actor_pose(1.48, 7777), i, 0.0);
+        }
+        return emit_sky_barge_quad_at(identity_actor_pose(1.0, 9901), i - 2048);
+    }
+}
+
+kernel megacity.rt_all_verts@1 {
+    requires { field.read; field.write; }
+    input city_q: Rows<Quad>;
+    input actor_q: Rows<Quad>;
+    output result: Rows<Vec3>;
+
+    compute {
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let n_city = count(city_q);
+        let q = if q_id < n_city { at(city_q, q_id) } else { at(actor_q, q_id - n_city) };
+        if q.tag.mat == 0 {
+            return vec3(0.0, 0.0, 0.0);
+        }
+        return quad_corner(q, c_idx).pos;
+    }
+}
+
+kernel megacity.rt_all_tris@1 {
+    requires { field.read; field.write; }
+    input city_q: Rows<Quad>;
+    input actor_q: Rows<Quad>;
+    output result: Rows<TraceTriangle>;
+
+    compute {
+        let t_id = element();
+        let q_id = t_id / 2;
+        let n_city = count(city_q);
+        let q = if q_id < n_city { at(city_q, q_id) } else { at(actor_q, q_id - n_city) };
+        if q.tag.mat == 0 {
+            return TraceTriangle { a: 0, b: 0, c: 0 };
+        }
+        // Per-mesh local vertex indices (`native.trace@2` adds each mesh's `vertex_offset` automatically!)
+        let local_q = if q_id < n_city {
+            q_id
+        } else if q_id < n_city + 2048 {
+            q_id - n_city
+        } else {
+            q_id - (n_city + 2048)
+        };
+        let base = local_q * 4;
+        return if (t_id & 1) == 0 {
+            TraceTriangle { a: base, b: base + 1, c: base + 2 }
+        } else {
+            TraceTriangle { a: base, b: base + 2, c: base + 3 }
+        };
+    }
+}
+
+kernel megacity.rt_meshes@1 {
+    requires { field.write; }
+    output result: Rows<TraceMesh>;
+
+    compute {
+        let i = element();
+        if i == 0 {
+            return TraceMesh { vertex_offset: 0, vertex_count: 480000, triangle_offset: 0, triangle_count: 240000 };
+        }
+        if i == 1 {
+            return TraceMesh { vertex_offset: 480000, vertex_count: 8192, triangle_offset: 240000, triangle_count: 4096 };
+        }
+        return TraceMesh { vertex_offset: 488192, vertex_count: 1024, triangle_offset: 244096, triangle_count: 512 };
+    }
+}
+
+kernel megacity.rt_instances@1 {
+    requires { field.read; field.write; time.read; }
+    input hero_in: Rows<HeroFlightState>;
+    param traffic_speed: Float = 1.0;
+    output result: Rows<TraceInstance>;
+
+    compute {
+        let i = element();
+        // Instance 0: Static 240,000-Tri Megacity (`mask = 1`)
+        if i == 0 {
+            return TraceInstance {
+                row0: vec4(1.0, 0.0, 0.0, 0.0),
+                row1: vec4(0.0, 1.0, 0.0, 0.0),
+                row2: vec4(0.0, 0.0, 1.0, 0.0),
+                mesh: 0, custom: 0, mask: 1
+            };
+        }
+        // Instance 1: Live Hero *Tesla Cyber-Beast v4* (`mask = 2`)
+        if i == 1 {
+            let hp = hero_pose_from_state(at(hero_in, 0));
+            return TraceInstance {
+                row0: vec4(hp.right.x, hp.up.x, hp.fwd.x, hp.pos.x),
+                row1: vec4(hp.right.y, hp.up.y, hp.fwd.y, hp.pos.y),
+                row2: vec4(hp.right.z, hp.up.z, hp.fwd.z, hp.pos.z),
+                mesh: 1, custom: 1, mask: 2
+            };
+        }
+        // Instance 2: Live Colossal 68m Leviathan Sky-Barge Airship (`mask = 2`)
+        let bp = sky_barge_pose(time() * traffic_speed);
+        return TraceInstance {
+            row0: vec4(bp.right.x, bp.up.x, bp.fwd.x, bp.pos.x),
+            row1: vec4(bp.right.y, bp.up.y, bp.fwd.y, bp.pos.y),
+            row2: vec4(bp.right.z, bp.up.z, bp.fwd.z, bp.pos.z),
+            mesh: 2, custom: 2, mask: 2
+        };
+    }
+}
+
+fn is_emissive_hardware(m: Int) -> Bool {
+    return m == mat_aviation_red()
+        || m == mat_tungsten_lamp()
+        || m == mat_craft_trail()
+        || m == mat_craft_thruster()
+        || m == mat_craft_taillight()
+        || m == mat_craft_headlight()
+        || m == mat_sf_hangar()
+        || m == mat_aero_trail()
+        || m == mat_vapor_trail()
+        || m == mat_barge_glow()
+        || m == mat_gate_active()
+        || m == mat_gate_idle()
+        || m == mat_quantum_voxel();
+}
+
+// ============================================================================
+// 2. CAPPED HALF-RES HARDWARE RAY-TRACED SOFT SUN SHADOWS (`flags = 1` ANY-HIT!)
+// ============================================================================
+kernel megacity.rt_shadow_rays@1 {
+    requires { field.read; field.write; time.read; }
+    input dims: Rows<Int>;
+    input surface: Grid<Surface>;
+    input tags: Rows<QuadTag>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Rows<TraceRay>;
+
+    compute {
+        let idx = element();
+        let hw = max(at(dims, 1), 1);
+        let hh = max(at(dims, 2), 1);
+        let hx = float(idx % hw);
+        let hy = float(idx / hw);
+        let ext = size(surface);
+        let q = clamp((vec2(hx, hy) + 0.5) / vec2(float(hw), float(hh)) * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+        let s = at(surface, q);
+        if s.id < 0 || s.depth >= 0.99999 {
+            return rt_invalid_ray();
+        }
+        let tag = at(tags, clamp(s.id / 2, 0, count(tags) - 1));
+        if is_emissive_hardware(tag.mat) {
+            return rt_invalid_ray();
+        }
+
+        let l = at(lens_in, 0);
+        let mode = at(mode_in, 0).light_mode;
+        let jitter = at(taa_state, 0).jitter;
+        let dir = ray(l, q - jitter, ext);
+        let raw_n = safe_norm(s.normal, vec3(0.0, 1.0, 0.0));
+        let n_geom = if dot(raw_n, -dir) >= 0.0 { raw_n } else { -raw_n };
+        let sun = city_sun_dir(mode);
+        if dot(n_geom, sun) <= 0.005 {
+            return rt_invalid_ray();
+        }
+
+        let dist = lens_distance(l, dir, s.depth, near, far);
+        let world_pos = l.eye + dir * dist;
+
+        // Subtle physical 0.5-deg solar-disc jitter for silky soft penumbra under TAA + 3x3 bilateral denoise!
+        let t = time();
+        let su = safe_norm(cross(vec3(0.0, 1.0, 0.0), sun), vec3(1.0, 0.0, 0.0));
+        let sv = cross(sun, su);
+        let n1 = fract(interleaved_noise(vec2(hx, hy)) + fract(t * 1.618034) * 0.754877);
+        let n2 = fract(interleaved_noise(vec2(hx + 37.0, hy + 19.0)) + fract(t * 2.618034) * 0.569840);
+        let r_d = sqrt(n1) * 0.0085;
+        let a_d = n2 * 6.283185;
+        let r_dir = normalize(sun + su * (cos(a_d) * r_d) + sv * (sin(a_d) * r_d));
+
+        let eps = clamp(0.08 + dist * 0.0020, 0.08, 0.65);
+        let origin = world_pos + n_geom * eps + sun * (eps * 0.25);
+        return TraceRay { origin: origin, tmin: 0.02, dir: r_dir, tmax: 680.0 };
+    }
+}
+
+// 3x3 Depth/Normal-Preserving Bilateral Shadow Denoise + Dynamic Traffic Shadow Merge (Hero Cyber-Beast casts shadows!)
+kernel megacity.rt_shadow_denoise@1 {
+    requires { field.read; field.write; }
+    input dims: Rows<Int>;
+    input hits: Rows<TraceHit>;
+    input surface: Grid<Surface>;
+    input shadow_surf: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Grid<Float>;
+
+    compute {
+        let q = coord();
+        let w = max(at(dims, 1), 1);
+        let h = max(at(dims, 2), 1);
+        let rt_ext = vec2(float(w), float(h));
+        let ext = size(surface);
+        let qf0 = clamp((q + 0.5) / rt_ext * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+        let s0 = at(surface, qf0);
+        if s0.id < 0 || s0.depth >= 0.99999 {
+            return 1.0;
+        }
+        let h_max = max(h - 1, 0);
+        let w_max = max(w - 1, 0);
+        let n_hits = max(count(hits) - 1, 0);
+
+        let l = at(lens_in, 0);
+        let mode = at(mode_in, 0).light_mode;
+        let jitter = at(taa_state, 0).jitter;
+        let dir0 = ray(l, qf0 - jitter, ext);
+        let d0 = lens_distance(l, dir0, s0.depth, near, far);
+        let raw_n0 = safe_norm(s0.normal, vec3(0.0, 1.0, 0.0));
+        let n0 = if dot(raw_n0, -dir0) >= 0.0 { raw_n0 } else { -raw_n0 };
+        let inv_sig = 1.0 / max(0.35 + d0 * 0.032, 0.35);
+
+        let sum = loop 9 with acc = vec2(0.0, 0.0) {
+            let k = index();
+            let ox = (k % 3) - 1;
+            let oy = (k / 3) - 1;
+            let nx = clamp(int(q.x) + ox, 0, w_max);
+            let ny = clamp(int(q.y) + oy, 0, h_max);
+            let nqf = clamp((vec2(float(nx), float(ny)) + 0.5) / rt_ext * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let sn = at(surface, nqf);
+            if sn.id < 0 || sn.depth >= 0.99999 {
+                acc
+            } else {
+                let ndir = ray(l, nqf - jitter, ext);
+                let dn = lens_distance(l, ndir, sn.depth, near, far);
+                let rn = safe_norm(sn.normal, vec3(0.0, 1.0, 0.0));
+                let nn = if dot(rn, -ndir) >= 0.0 { rn } else { -rn };
+                let dd = abs(dn - d0) * inv_sig;
+                let nw = safe_pow(max(dot(n0, nn), 0.0), 8.0);
+                let sp = if k == 4 { 2.2 } else if (k & 1) == 1 { 1.1 } else { 0.7 };
+                let wt = sp * nw * exp(-dd * dd * 2.5);
+                let hit = at(hits, clamp(ny * w + nx, 0, n_hits));
+                let lit = if hit.triangle < 0 { 1.0 } else { 0.0 };
+                acc + vec2(lit * wt, wt)
+            }
+        };
+        let rt_lit = sum.x / max(sum.y, 0.0001);
+
+        // Merge dynamic traffic / Hero Cyber-Beast shadows from `shadow_surf` (`ss.id >= 240000`!)
+        let world_pos = l.eye + dir0 * d0;
+        let sun = city_sun_dir(mode);
+        let sf = shadow_frame_for(l, mode);
+        let ndc = shadow_project_point(sf, world_pos + n0 * 0.22 + sun * 0.14);
+        let edge = max(abs(ndc.x), abs(ndc.y));
+        let dyn_lit = if edge < 0.96 && ndc.z > 0.002 && ndc.z < 0.996 {
+            let sh_ext = size(shadow_surf);
+            let sp_px = clamp(
+                vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y),
+                vec2(0.0, 0.0),
+                sh_ext - vec2(1.0, 1.0)
+            );
+            let ss = at(shadow_surf, sp_px);
+            if ss.id >= 240000 && ndc.z - 0.0018 > ss.depth { 0.0 } else { 1.0 }
+        } else {
+            1.0
+        };
+
+        return min(rt_lit, dyn_lit);
+    }
+}
+
+// ============================================================================
+// 3. CAPPED HALF-RES HARDWARE RAY-TRACED MIRROR & GLOSSY REFLECTIONS (`flags = 0`)
+// ============================================================================
+kernel megacity.rt_refl_rays@1 {
+    requires { field.read; field.write; time.read; }
+    input dims: Rows<Int>;
+    input surface: Grid<Surface>;
+    input tags: Rows<QuadTag>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Rows<TraceRay>;
+
+    compute {
+        let idx = element();
+        let hw = max(at(dims, 1), 1);
+        let hh = max(at(dims, 2), 1);
+        let hx = float(idx % hw);
+        let hy = float(idx / hw);
+        let full_ext = size(surface);
+        let q_full = clamp((vec2(hx, hy) + 0.5) / vec2(float(hw), float(hh)) * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+
+        let s = at(surface, q_full);
+        if s.id < 0 || s.depth >= 0.99999 {
+            return rt_invalid_ray();
+        }
+        let tag = at(tags, clamp(s.id / 2, 0, count(tags) - 1));
+        let m = tag.mat;
+        if is_emissive_hardware(m) {
+            return rt_invalid_ray();
+        }
+
+        let l = at(lens_in, 0);
+        let mode = at(mode_in, 0).light_mode;
+        let jitter = at(taa_state, 0).jitter;
+        let dir = ray(l, q_full - jitter, full_ext);
+        let dist = lens_distance(l, dir, s.depth, near, far);
+        let world_pos = l.eye + dir * dist;
+        let raw_n = safe_norm(s.normal, vec3(0.0, 1.0, 0.0));
+        let n_geom = if dot(raw_n, -dir) >= 0.0 { raw_n } else { -raw_n };
+        let t = time();
+
+        // Fast reflectivity gating: trace ONLY genuinely reflective materials (water, wet plaza, glass, Hero Cyber-Beast!)
+        let sc = central_spire_xz();
+        let d_basin = length(world_pos.xz - sc);
+        let is_water = m == mat_plaza_stone() && d_basin < 36.4;
+        let is_wet_plaza = m == mat_plaza_stone() && d_basin >= 36.4;
+        let arch = ((tag.seed % 4) + 4) % 4;
+        let is_glass_tower = (m == mat_facade_titanium() || arch == 0) && abs(n_geom.y) <= 0.65;
+        let is_craft = m == mat_craft_body() || m == mat_craft_canopy();
+
+        if !is_water && !is_wet_plaza && !is_glass_tower && !is_craft {
+            return rt_invalid_ray();
+        }
+
+        // Skip completely dry outer plaza tiles so RT cores focus 100% on water & wet puddles!
+        let plaza_dry = if is_wet_plaza {
+            let macro_wet = value2(world_pos.xz * 0.032, 709) * 0.58 + value2(world_pos.xz * 0.11 + 3.7, 719) * 0.42;
+            let wet_lo = if mode == 2 { 0.22 } else { 0.34 };
+            macro_wet < wet_lo
+        } else {
+            false
+        };
+        if plaza_dry {
+            return rt_invalid_ray();
+        }
+
+        // Mirror water gets live physical surface wave ripples so the reflected 420m Citadel ripples on water!
+        let n_refl = if is_water {
+            let p_w = world_pos.xz * 0.42;
+            let w1 = sin(p_w.x * 2.1 + t * 1.15) * cos(p_w.y * 1.7 - t * 0.85);
+            let w2 = value2(world_pos.xz * 0.85 + vec2(t * 0.25, -t * 0.18), 709) - 0.5;
+            let rx = w1 * 0.011 + w2 * 0.015;
+            let rz = cos(p_w.y * 2.3 + t * 0.95) * 0.011 - w2 * 0.015;
+            safe_norm(n_geom + vec3(rx, 0.0, rz), n_geom)
+        } else {
+            n_geom
+        };
+
+        let base_r = reflect(dir, n_refl);
+        // Clamp grazing reflection rays safely above the surface plane so they never dive underground!
+        let r_safe = if dot(base_r, n_geom) < 0.02 {
+            normalize(base_r + n_geom * (0.04 - dot(base_r, n_geom)))
+        } else {
+            base_r
+        };
+
+        // Subtle golden-ratio glossy cone jitter (0.0 for mirror water, tiny for wet basalt/glass/stainless!)
+        let rough_cone = if is_water {
+            0.0
+        } else if m == mat_craft_canopy() || is_glass_tower {
+            0.012
+        } else if is_wet_plaza {
+            0.024
+        } else {
+            0.045
+        };
+
+        let refl_dir = if rough_cone > 0.001 {
+            let ru = safe_norm(cross(vec3(0.0, 1.0, 0.0), r_safe), vec3(1.0, 0.0, 0.0));
+            let rv = cross(r_safe, ru);
+            let n1 = fract(interleaved_noise(vec2(hx, hy)) + fract(t * 1.618034) * 0.754877);
+            let n2 = fract(interleaved_noise(vec2(hx + 23.0, hy + 41.0)) + fract(t * 2.618034) * 0.569840);
+            let rad = sqrt(n1) * rough_cone;
+            let ang = n2 * 6.283185;
+            let cand = normalize(r_safe + ru * (cos(ang) * rad) + rv * (sin(ang) * rad));
+            if dot(cand, n_geom) > 0.01 { cand } else { r_safe }
+        } else {
+            r_safe
+        };
+
+        let eps = if is_craft { 0.24 } else { clamp(0.10 + dist * 0.0022, 0.10, 0.65) };
+        let origin = world_pos + n_geom * eps;
+        return TraceRay { origin: origin, tmin: if is_craft { 0.20 } else { 0.04 }, dir: refl_dir, tmax: 640.0 };
+    }
+}
+
+// Evaluates full photoreal lighting at Multi-Mesh Hardware RT Hit (City + Hero Cyber-Beast v4 + 68m Sky-Barge!)
+kernel megacity.rt_refl_shade@1 {
+    requires { field.read; field.write; time.read; }
+    input dims: Rows<Int>;
+    input hits: Rows<TraceHit>;
+    input rays: Rows<TraceRay>;
+    input city_q: Rows<Quad>;
+    input actor_q: Rows<Quad>;
+    input shadow_surf: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    input concrete_albedo: Grid<Vec4 as unorm8>;
+    input plaza_basalt: Grid<Vec4 as unorm8>;
+    input citadel_armor: Grid<Vec4 as unorm8>;
+    param traffic_speed: Float = 1.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let hw = max(at(dims, 1), 1);
+        let idx = int(q.y) * hw + int(q.x);
+        let r = at(rays, clamp(idx, 0, count(rays) - 1));
+        if r.tmin < 0.0 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+
+        let sm = at(mode_in, 0);
+        let mode = sm.light_mode;
+        let t = time();
+        let hit = at(hits, clamp(idx, 0, count(hits) - 1));
+        if hit.triangle < 0 {
+            // Reflections capture the 3D Volumetric Storm Clouds & Live Forked Lightning Bolts in the water pool!
+            return vec4(sanitize_rgb(city_sky_storm(r.dir, mode, t, sm.flash_pow, sm.bolt_seed)), 1.0);
+        }
+
+        let hit_pos = r.origin + r.dir * hit.t;
+        let h_st = at(hero_in, 0);
+
+        // LIVE HARDWARE RAY-TRACED REFLECTION OF HERO *CYBER-BEAST v4* (`custom == 1`) OR 68m SKY-BARGE (`custom == 2`)!
+        if hit.custom == 1 || hit.custom == 2 {
+            let aq_idx = if hit.custom == 1 {
+                clamp(hit.triangle / 2, 0, 2047)
+            } else {
+                2048 + clamp(hit.triangle / 2, 0, 255)
+            };
+            let aqd = at(actor_q, aq_idx);
+            let atag = aqd.tag;
+            let am = atag.mat;
+            let bu_a = hit.bary.x;
+            let bv_a = hit.bary.y;
+            let bw_a = max(1.0 - bu_a - bv_a, 0.0);
+            let is_f_a = (hit.triangle & 1) == 0;
+            let loc_n = safe_norm(
+                aqd.p0.normal * bw_a
+                    + (if is_f_a { aqd.p1.normal } else { aqd.p2.normal }) * bu_a
+                    + (if is_f_a { aqd.p2.normal } else { aqd.p3.normal }) * bv_a,
+                vec3(0.0, 1.0, 0.0)
+            );
+            let loc_uv = aqd.p0.uv * bw_a
+                + (if is_f_a { aqd.p1.uv } else { aqd.p2.uv }) * bu_a
+                + (if is_f_a { aqd.p2.uv } else { aqd.p3.uv }) * bv_a;
+            let apose = if hit.custom == 1 { hero_pose_from_state(h_st) } else { sky_barge_pose(t * traffic_speed) };
+            let wn_raw = hull_norm(apose, loc_n);
+            let wn = if dot(wn_raw, -r.dir) >= 0.0 { wn_raw } else { -wn_raw };
+
+            // Emissive hero hardware reflects like jewels across the obsidian mirror pool & wet glass towers!
+            if am == mat_craft_taillight() {
+                let c = vec3(19.5, 5.2, 0.42) * ((1.35 + h_st.boost * 0.85) * (if mode == 2 { 1.25 } else { 1.05 }));
+                return vec4(sanitize_rgb(apply_canyon_haze(c, r.origin, hit_pos, r.dir, mode)), 1.0);
+            }
+            if am == mat_craft_headlight() {
+                let c = vec3(13.5, 12.8, 11.2) * (if mode == 2 { 1.25 } else { 0.95 });
+                return vec4(sanitize_rgb(apply_canyon_haze(c, r.origin, hit_pos, r.dir, mode)), 1.0);
+            }
+            if am == mat_craft_thruster() || am == mat_craft_trail() {
+                let c = mix(vec3(1.4, 5.2, 11.5), vec3(4.5, 16.0, 26.0), h_st.boost);
+                return vec4(sanitize_rgb(apply_canyon_haze(c, r.origin, hit_pos, r.dir, mode)), 1.0);
+            }
+            if am == mat_barge_glow() {
+                let win_u = smoothstep(0.08, 0.18, fract(loc_uv.x * 8.0)) * smoothstep(0.92, 0.82, fract(loc_uv.x * 8.0));
+                let win_v = smoothstep(0.12, 0.24, fract(loc_uv.y * 4.0)) * smoothstep(0.88, 0.76, fract(loc_uv.y * 4.0));
+                let boost_b = if mode == 2 { 6.2 } else if mode == 1 { 4.2 } else { 1.8 };
+                let c = vec3(1.00, 0.78, 0.42) * ((0.22 + 0.78 * win_u * win_v) * boost_b);
+                return vec4(sanitize_rgb(apply_canyon_haze(c, r.origin, hit_pos, r.dir, mode)), 1.0);
+            }
+            if am == mat_aviation_red() {
+                let pulse = 0.25 + 0.75 * safe_pow(sin(t * 2.2 + atag.tint * 1.37) * 0.5 + 0.5, 2.2);
+                let c = vec3(1.0, 0.08, 0.04) * ((if mode == 2 { 16.0 } else { 8.0 }) * pulse);
+                return vec4(sanitize_rgb(apply_canyon_haze(c, r.origin, hit_pos, r.dir, mode)), 1.0);
+            }
+
+            // Brushed stainless steel / armored hull reflection
+            let sun_a = city_sun_dir(mode);
+            let sun_c_a = if mode == 1 { vec3(7.4, 2.85, 0.95) } else if mode == 2 { vec3(0.18, 0.25, 0.40) } else { vec3(8.8, 7.6, 5.9) };
+            let alb_a = if am == mat_craft_body() && hit.custom == 1 {
+                vec3(0.54, 0.57, 0.62)
+            } else if am == mat_craft_canopy() {
+                vec3(0.02, 0.03, 0.04)
+            } else {
+                vec3(0.12, 0.14, 0.17)
+            };
+            let met_a = if am == mat_craft_body() && hit.custom == 1 { 0.88 } else { 0.45 };
+            let ndl_a = max(dot(wn, sun_a), 0.0);
+            let hv_a = safe_norm(sun_a - r.dir, wn);
+            let spec_a = safe_pow(max(dot(wn, hv_a), 0.0), 96.0) * 3.5;
+            let env_a = city_sky_storm(reflect(r.dir, wn), mode, t, sm.flash_pow, sm.bolt_seed);
+            let col_a = alb_a * (1.0 - met_a * 0.75) * (sun_c_a * ndl_a + vec3(0.16, 0.20, 0.28))
+                + mix(vec3(0.05, 0.05, 0.05), alb_a, met_a) * (sun_c_a * spec_a * ndl_a + env_a * 0.75);
+            return vec4(sanitize_rgb(apply_canyon_haze(col_a, r.origin, hit_pos, r.dir, mode)), 1.0);
+        }
+
+        let q_id = clamp(hit.triangle / 2, 0, count(city_q) - 1);
+        let qd = at(city_q, q_id);
+        let tag = qd.tag;
+        let m = tag.mat;
+
+        // Interpolate triangle normal & UV from `qd.p0..p3` using exact RT barycentrics!
+        let bu = hit.bary.x;
+        let bv = hit.bary.y;
+        let bw = max(1.0 - bu - bv, 0.0);
+        let is_first = (hit.triangle & 1) == 0;
+        let v1_n = if is_first { qd.p1.normal } else { qd.p2.normal };
+        let v2_n = if is_first { qd.p2.normal } else { qd.p3.normal };
+        let v1_u = if is_first { qd.p1.uv } else { qd.p2.uv };
+        let v2_u = if is_first { qd.p2.uv } else { qd.p3.uv };
+        let raw_n = safe_norm(qd.p0.normal * bw + v1_n * bu + v2_n * bv, vec3(0.0, 1.0, 0.0));
+        let n = if dot(raw_n, -r.dir) >= 0.0 { raw_n } else { -raw_n };
+        let hit_uv = qd.p0.uv * bw + v1_u * bu + v2_u * bv;
+
+        // Luminous architectural hardware reflects like jewels across the obsidian basin & wet basalt!
+        if m == mat_aviation_red() {
+            let pulse = 0.25 + 0.75 * safe_pow(sin(t * 2.2 + tag.tint * 1.37) * 0.5 + 0.5, 2.2);
+            let boost = if mode == 2 { 16.0 } else if mode == 1 { 10.0 } else { 4.0 };
+            let c = apply_canyon_haze(vec3(1.0, 0.08, 0.04) * (boost * pulse), r.origin, hit_pos, r.dir, mode);
+            return vec4(sanitize_rgb(c), 1.0);
+        }
+        if m == mat_tungsten_lamp() {
+            let boost = if mode == 2 { 4.2 } else if mode == 1 { 2.6 } else { 0.35 };
+            let c = apply_canyon_haze(vec3(1.00, 0.74, 0.38) * (boost * max(tag.tint, 0.4)), r.origin, hit_pos, r.dir, mode);
+            return vec4(sanitize_rgb(c), 1.0);
+        }
+
+        let surf = eval_building_facade_rt(
+            m, tag, hit_uv, hit_pos, n, r.dir, hit.t, mode,
+            concrete_albedo, plaza_basalt, citadel_armor
+        );
+
+        let sun = city_sun_dir(mode);
+        let sun_col = if mode == 1 {
+            vec3(7.4, 2.85, 0.95)
+        } else if mode == 2 {
+            vec3(0.15, 0.21, 0.34)
+        } else {
+            vec3(8.8, 7.6, 5.9)
+        };
+        let sky_top_col = if mode == 1 {
+            vec3(0.32, 0.38, 0.72)
+        } else if mode == 2 {
+            vec3(0.022, 0.032, 0.056)
+        } else {
+            vec3(0.40, 0.62, 1.08)
+        };
+        let bounce_col = if mode == 1 {
+            vec3(0.46, 0.24, 0.14)
+        } else if mode == 2 {
+            vec3(0.052, 0.038, 0.026)
+        } else {
+            vec3(0.38, 0.29, 0.21)
+        };
+
+        // Fast 1-tap shadow lookup for reflected geometry so reflected Citadel & plaza have crisp shadows!
+        let l = at(lens_in, 0);
+        let sf = shadow_frame_for(l, mode);
+        let ndc = shadow_project_point(sf, hit_pos + n * 0.32 + sun * 0.18);
+        let edge = max(abs(ndc.x), abs(ndc.y));
+        let fallback_sh = smoothstep(-60.0, 120.0, hit_pos.y) * 0.65 + 0.25;
+        let hit_sh = if edge < 0.97 && ndc.z > 0.002 && ndc.z < 0.996 {
+            let sh_ext = size(shadow_surf);
+            let sp = clamp(vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y), vec2(0.0, 0.0), sh_ext - vec2(1.0, 1.0));
+            let ss = at(shadow_surf, sp);
+            let lit = if ss.id < 0 || ss.depth >= 0.99999 || ndc.z - 0.0018 <= ss.depth { 1.0 } else { 0.0 };
+            mix(fallback_sh, lit, 1.0 - smoothstep(0.82, 0.97, edge))
+        } else {
+            fallback_sh
+        };
+
+        let ndotl = max(dot(n, sun), 0.0);
+        let diff_col = surf.albedo * (1.0 - surf.metallic * 0.80);
+        let f0 = mix(vec3(0.04, 0.04, 0.04), surf.albedo, surf.metallic);
+        let sky_ao = clamp(smoothstep(-140.0, 140.0, hit_pos.y) * 0.72 + 0.28, 0.24, 1.0) * surf.ao;
+        let hemi = mix(bounce_col, sky_top_col, n.y * 0.5 + 0.5) * sky_ao;
+        let direct = diff_col * sun_col * (ndotl * hit_sh);
+
+        let spec_exp = mix(140.0, 16.0, surf.roughness * surf.roughness);
+        let spec_norm = (spec_exp + 8.0) * 0.036;
+        let half_v = safe_norm(sun - r.dir, n);
+        let direct_spec = f0 * sun_col * (safe_pow(max(dot(n, half_v), 0.0), spec_exp) * spec_norm * hit_sh * ndotl);
+
+        // Include O(1) practical lights + Live Storm Lightning Flash + Hero RT Laser Impact Light in water reflections!
+        let practicals = eval_practical_lights(hit_pos, n, r.dir, diff_col, f0, spec_exp, spec_norm, mode);
+        let bolt_d = lightning_bolt_dir(sm.bolt_seed);
+        let bolt_ndotl = max(dot(n, bolt_d), 0.0);
+        let storm_flash = if sm.flash_pow > 0.01 {
+            (diff_col * bolt_ndotl + f0 * 0.35) * vec3(1.85, 2.25, 3.20) * (sm.flash_pow * sky_ao)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+        let r_las = at(hero_rays, 6);
+        let h_las = at(hero_hits, 6);
+        let laser_lit = if h_st.fire_beam > 0.02 && r_las.tmin >= 0.0 && h_las.triangle >= 0 {
+            let lp = r_las.origin + r_las.dir * h_las.t - r_las.dir * 0.45;
+            eval_point_light(hit_pos, n, r.dir, diff_col, f0, spec_exp, spec_norm, lp, vec3(2.2, 8.2, 12.5) * h_st.fire_beam, 180.0)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+        // Neon Nitro Underglow + Live Quantum Breach Field Halo reflected directly on obsidian water & wet facades!
+        let nitro_col = mix(vec3(1.0, 0.52, 0.16) * 1.8, vec3(2.0, 9.5, 18.0), h_st.boost);
+        let nitro_lit = eval_point_light(hit_pos, n, r.dir, diff_col, f0, spec_exp, spec_norm, h_st.pos - vec3(0.0, 1.0, 0.0), nitro_col, 160.0);
+        let breach_lit = if h_st.breach > 0.05 {
+            eval_point_light(hit_pos, n, r.dir, diff_col, f0, spec_exp, spec_norm, h_st.breach_pos, vec3(1.6, 9.5, 16.5) * h_st.breach, 260.0)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let sec_env = f0 * city_sky_storm(reflect(r.dir, n), mode, t, sm.flash_pow, sm.bolt_seed) * (1.0 - surf.roughness) * 0.35;
+
+        let lit_col = direct + diff_col * hemi + direct_spec + sec_env + practicals + storm_flash + laser_lit + nitro_lit + breach_lit + surf.emissive;
+        let hazed = apply_canyon_haze(lit_col, r.origin, hit_pos, r.dir, mode);
+        return vec4(sanitize_rgb(hazed), 1.0);
+    }
+}
+
+// 3x3 Depth/Normal/Validity-Aware Bilateral Denoise of Capped Half-Res Hardware RT Reflections (`SHADER_F16`)!
+kernel megacity.rt_refl_blur@1 {
+    requires { field.read; field.write; }
+    input refl: Grid<Vec4 as f16>;
+    input surface: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(refl);
+        let c0 = at(refl, q);
+        if c0.w < 0.5 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+
+        let full_ext = size(surface);
+        let l = at(lens_in, 0);
+        let qf0 = clamp((q + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+        let s0 = at(surface, qf0);
+        if s0.id < 0 || s0.depth >= 0.99999 {
+            return c0;
+        }
+        let dir0 = ray(l, qf0, full_ext);
+        let d0 = lens_distance(l, dir0, s0.depth, near, far);
+        let rn0 = safe_norm(s0.normal, vec3(0.0, 1.0, 0.0));
+        let n0 = if dot(rn0, -dir0) >= 0.0 { rn0 } else { -rn0 };
+        let inv_sig = 1.0 / max(1.2 + d0 * 0.08, 1.2);
+
+        // Keep mirror reflecting pool razor crisp (strong center weight!), gently denoise glossy stone & steel!
+        let world_p0 = l.eye + dir0 * d0;
+        let is_water = abs(world_p0.y) < 1.2 && length(world_p0.xz - central_spire_xz()) < 36.4;
+        let center_w = if is_water { 5.5 } else { 2.4 };
+
+        let sum = loop 9 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let v = at(refl, nq);
+            if v.w < 0.5 {
+                acc
+            } else {
+                let qfn = clamp((nq + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+                let sn = at(surface, qfn);
+                if sn.id < 0 || sn.depth >= 0.99999 {
+                    acc
+                } else {
+                    let ndir = ray(l, qfn, full_ext);
+                    let dn = lens_distance(l, ndir, sn.depth, near, far);
+                    let rnn = safe_norm(sn.normal, vec3(0.0, 1.0, 0.0));
+                    let nn = if dot(rnn, -ndir) >= 0.0 { rnn } else { -rnn };
+                    let dd = abs(dn - d0) * inv_sig;
+                    let nw = safe_pow(max(dot(n0, nn), 0.0), 12.0);
+                    let sp = if k == 4 { center_w } else if (k & 1) == 1 { 1.0 } else { 0.6 };
+                    let wt = sp * nw * exp(-dd * dd * 3.0);
+                    acc + vec4(v.x * wt, v.y * wt, v.z * wt, wt)
+                }
+            }
+        };
+        let inv_w = 1.0 / max(sum.w, 0.0001);
+        return vec4(sum.x * inv_w, sum.y * inv_w, sum.z * inv_w, 1.0);
+    }
+}

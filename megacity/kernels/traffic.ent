@@ -1,0 +1,149 @@
+// Living Megacity Dynamic Fleet (`54,656` dynamic quads -> total scene stays EXACTLY `349,312` tris!):
+//   - 0 .. 2047      : ONE Undisputed Hero Flying *TESLA CYBER-BEAST v4* (`2,048` quads, live playable by default!)
+//   - 2048 .. 2303   : Colossal 68m Illuminated Armored Sky-Barge Airship (`256` quads!)
+//   - 2304 .. 2399   : 16 Animated Exterior Express-Elevator Glass Capsules (`96` quads!)
+//   - 2400 .. 2527   : Hero Supersonic Mach Shock-Diamond Nitro Neon Exhaust Plumes (`128` quads!)
+//   - 2528 .. 2911   : Sleek 16-Sided Precision Holographic Sky-Gates (`384` quads!)
+//   - 2912 .. 9055   : 1,024 REAL 3D TUMBLING QUANTUM BREACH VOXEL BUILDING SHARDS (`6,144` quads!)
+//   - 9056 .. 24287  : 119 Supporting Rounded-Capsule Commuters x 128 quads (`15,232` quads)
+//   - 24288 .. 54655 : 1,898 Supporting Streamlined High-Sky Airborne Darts x 16 quads (`30,368` quads)
+use "random.entpkg";
+use "geometry.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+use "cyber_beast.ent";
+use "sky_barge.ent";
+use "hero_flight.ent";
+use "quantum_breach.ent";
+
+fn make_craft_basis(pos: Vec3, raw_vel: Vec3, bank_rad: Float, scale: Float, livery: Float, seed: Int) -> CraftPose {
+    return make_hero_basis(pos, raw_vel, bank_rad, scale, livery, seed);
+}
+
+fn hero_flagship_pose(t: Float) -> CraftPose {
+    return hero_autopilot_pose(t);
+}
+
+fn aerocraft_pose(id: Int, t: Float) -> CraftPose {
+    if id == 0 {
+        return hero_autopilot_pose(t);
+    }
+
+    let seed = id * 97 + 5003;
+    let h1 = hash1(seed + 1, 521);
+    let h2 = hash1(seed + 2, 521);
+    let h3 = hash1(seed + 3, 521);
+    let h4 = hash1(seed + 4, 521);
+    let h5 = hash1(seed + 5, 521);
+
+    let is_mid = id < 120;
+    let scale = if is_mid { 0.86 + h4 * 0.30 } else { 0.62 + h4 * 0.36 };
+    let bucket = id % 20;
+
+    if bucket < 10 {
+        let dir_s = if (bucket & 1) == 0 { -1.0 } else { 1.0 };
+        let lane_x = mix(-105.0, 105.0, h1);
+        let safe_x = if abs(lane_x - 6.0) < 16.0 { lane_x + (if lane_x >= 6.0 { 18.0 } else { -18.0 }) } else { lane_x };
+        let alt_y = mix(54.0, 248.0, h2);
+        let speed = 22.0 + h3 * 34.0;
+        let span = 520.0;
+        let z = mod(h5 * span + t * speed * dir_s + 260.0, span) - 260.0;
+        let pos = vec3(safe_x, alt_y + sin(t * 1.6 + h2 * 6.28) * 0.4, z);
+        let vel = vec3(0.0, 0.0, speed * dir_s);
+        return make_craft_basis(pos, vel, (h4 - 0.5) * 0.35, scale, h4, seed);
+    }
+
+    if bucket < 15 {
+        let dir_s = if (bucket & 1) == 0 { 1.0 } else { -1.0 };
+        let lane_z = mix(-140.0, 40.0, h1);
+        let safe_z = if abs(lane_z + 28.0) < 16.0 { lane_z - 22.0 } else { lane_z };
+        let alt_y = mix(60.0, 235.0, h2);
+        let speed = 20.0 + h3 * 36.0;
+        let span = 540.0;
+        let x = mod(h5 * span + t * speed * dir_s + 270.0, span) - 270.0;
+        let pos = vec3(x, alt_y + sin(t * 2.0 + h2 * 6.28) * 0.35, safe_z);
+        let vel = vec3(speed * dir_s, (h4 - 0.5) * 4.0, 0.0);
+        return make_craft_basis(pos, vel, (h4 - 0.5) * 0.4, scale, h4, seed);
+    }
+
+    if bucket < 19 {
+        let use_spire = (id & 1) == 0;
+        let c = if use_spire { central_spire_xz() } else { hero_ziggurat_xz() };
+        let dir_s = if (bucket & 1) == 0 { 1.0 } else { -1.0 };
+        let ring_r = if use_spire { 28.0 + h1 * 62.0 } else { 72.0 + h1 * 56.0 };
+        let alt_y = mix(62.0, 265.0, h2);
+        let speed = 24.0 + h3 * 30.0;
+        let omega = (speed / ring_r) * dir_s;
+        let ang = h5 * 6.283185 + t * omega;
+        let pos = vec3(c.x + cos(ang) * ring_r, alt_y + sin(ang * 2.0 + h4 * 6.28) * 6.0, c.y + sin(ang) * ring_r);
+        let vel = vec3(-sin(ang) * ring_r * omega, cos(ang * 2.0 + h4 * 6.28) * 12.0 * omega, cos(ang) * ring_r * omega);
+        let bank = dir_s * clamp(speed * speed / (ring_r * 34.0), 0.16, 0.48);
+        return make_craft_basis(pos, vel, bank, scale, h4, seed);
+    }
+
+    let side_x = if (id & 1) == 0 { -86.0 } else { 86.0 };
+    let dir_y = if ((id / 2) & 1) == 0 { 1.0 } else { -1.0 };
+    let col_z = mix(-145.0, 120.0, h1);
+    let speed = 16.0 + h3 * 22.0;
+    let span_y = 240.0;
+    let y = mod(h5 * span_y + t * speed * dir_y, span_y) + 24.0;
+    let pos = vec3(side_x + (h2 - 0.5) * 4.0, y, col_z);
+    let vel = vec3(0.0, speed * dir_y, 0.0);
+    return make_craft_basis(pos, vel, 0.0, scale * 0.78, h4, seed);
+}
+
+// Domain = 54,656 quads:
+//   0 .. 2047      : Hero *Tesla Cyber-Beast v4* (`2,048` quads — live playable by default!)
+//   2048 .. 2303   : 68m Leviathan Armored Sky-Barge Airship (`256` quads!)
+//   2304 .. 2399   : 16 Animated Exterior Express-Elevator Pods (`96` quads!)
+//   2400 .. 2527   : Hero Supersonic Mach Shock-Diamond Nitro Neon Exhaust Plumes (`128` quads!)
+//   2528 .. 2911   : Sleek 16-Sided Holographic Sky-Gates (`384` quads!)
+//   2912 .. 9055   : 1,024 REAL 3D TUMBLING QUANTUM BREACH VOXEL CUBES (`6,144` quads!)
+//   9056 .. 24287  : 119 Mid-Distance Commuters x 128 quads (`15,232` quads)
+//   24288 .. 54655 : 1,898 Distant Streamlined Sky Darts x 16 quads (`30,368` quads)
+kernel megacity.traffic_quads@1 {
+    requires { field.read; field.write; time.read; }
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    param traffic_speed: Float = 1.0;
+    output result: Rows<Quad>;
+
+    compute {
+        let i = element();
+        let t = time() * traffic_speed;
+        let st = at(hero_in, 0);
+        if i < 2048 {
+            let pose = hero_pose_from_state(st);
+            return emit_hero_cyber_beast_quad(pose, i, t);
+        }
+        if i < 2304 {
+            return emit_sky_barge_quad(t, i - 2048);
+        }
+        if i < 2400 {
+            return emit_express_elevator_quad(t, i - 2304);
+        }
+        if i < 2528 {
+            let pose = hero_pose_from_state(st);
+            return emit_hero_nitro_plumes(pose, st.boost, t, i - 2400);
+        }
+        if i < 2912 {
+            return emit_sky_gate_quad(st.pilot_on, st.active_gate, t, i - 2528);
+        }
+        if i < 9056 {
+            return emit_quantum_voxel_quad(st, at(hero_rays, 6), at(hero_hits, 6), t, i - 2912);
+        }
+        if i < 24288 {
+            let hi = i - 9056;
+            let cid = 1 + hi / 128;
+            let q_idx = hi % 128;
+            let pose = aerocraft_pose(cid, t);
+            return emit_hero_aerocraft_quad(pose, q_idx);
+        }
+        let si = i - 24288;
+        let cid = 120 + si / 16;
+        let q_idx = si % 16;
+        let pose = aerocraft_pose(cid, t);
+        return emit_swarm_aerocraft_quad(pose, q_idx);
+    }
+}

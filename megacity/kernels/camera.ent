@@ -1,0 +1,265 @@
+// Blockbuster Megacity Director & Live-Pilot Camera Rig:
+//   - Keys 1..5: 5 Iconic IMAX Director Cameras (Hero Wingman, Grand Plaza, Intimate Hero Close-Up,
+//                Low-Angle Obsidian Mirror Basin, Abyssal Look-Up!)
+//   - Key 6 / C: Continuous Smooth Hollywood Director Flythrough
+//   - Key F    : Live Playable Cyber-Beast Flight Chase Cam (dynamic Afterburner FOV kick + tight chase lag!)
+//   - Free Orbit/Pan/Zoom/WASD/QE/Shift when not piloting!
+use "geometry.entpkg";
+use "controls.entpkg";
+use "orbit_camera.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+use "hero_flight.ent";
+use "traffic.ent";
+
+fn drone_preset(eye: Vec3, look_at: Vec3, focal: Float) -> CameraPreset {
+    let off = eye - look_at;
+    let dist = max(length(off), 1.0);
+    let yaw = atan2(off.x, off.z);
+    let pitch = asin(clamp(off.y / dist, -0.94, 0.94));
+    return CameraPreset {
+        target: look_at,
+        yaw: yaw,
+        pitch: pitch,
+        distance: dist,
+        focal: focal
+    };
+}
+
+fn preset_view_hero(k: Int, hero: CraftPose, boost: Float) -> CameraPreset {
+    // 0 (Key 1): SMOOTH HERO WINGMAN TRACKING SHOT (100% unobstructed port side `-hr`, frames 420m Citadel + Trails + RT Laser!)
+    if k == 0 {
+        let hf = safe_norm(vec3(hero.fwd.x, 0.0, hero.fwd.z), vec3(-0.90, 0.0, -0.43));
+        let hr = vec3(-hf.z, 0.0, hf.x);
+        let eye = hero.pos - hf * 10.2 - hr * 4.4 + vec3(0.0, -1.8, 0.0);
+        let look_at = hero.pos + hf * 6.5 + hr * 12.5 + vec3(0.0, 5.2, 0.0);
+        return drone_preset(eye, look_at, 0.68 - boost * 0.04);
+    }
+    // 1 (Key 2): Monumental Grand Ceremonial Plaza, Mirror Basin, 4 Swept Monolithic Buttresses, Sky-Barge & Colonnades!
+    if k == 1 {
+        return CameraPreset {
+            target: vec3(5.0, 27.0, -30.0),
+            yaw: -0.10,
+            pitch: -0.10,
+            distance: 96.0,
+            focal: 0.66
+        };
+    }
+    // 2 (Key 3): Hero *TESLA CYBER-BEAST v4* Intimate Automotive Commercial 3/4 Port Close-Up!
+    if k == 2 {
+        let hf = safe_norm(vec3(hero.fwd.x, 0.0, hero.fwd.z), vec3(-0.90, 0.0, -0.43));
+        let hr = vec3(-hf.z, 0.0, hf.x);
+        let eye = hero.pos - hf * 5.2 - hr * 4.4 + vec3(0.0, 1.05, 0.0);
+        let look_at = hero.pos + hf * 0.45 + hr * 0.4 + vec3(0.0, 0.12, 0.0);
+        return drone_preset(eye, look_at, 0.94 - boost * 0.06);
+    }
+    // 3 (Key 4): Low-Angle Obsidian Reflecting Basin Mirror Vista (6.2m above 6m-subdivided wet basalt!)
+    if k == 3 {
+        let eye = vec3(-10.0, 6.2, 29.0);
+        let look_at = vec3(6.0, 16.0, -32.0);
+        return drone_preset(eye, look_at, 0.64);
+    }
+    // 4 (Key 5): Colossal Spire, 3 Chains, Volumetric Clouds & Leviathan Sky-Barge Vertigo Look-Up!
+    return CameraPreset {
+        target: vec3(8.0, 92.0, -28.0),
+        yaw: 0.12,
+        pitch: -0.78,
+        distance: 92.0,
+        focal: 0.66
+    };
+}
+
+// Exhilarating Playable Pilot Chase Camera (`pilot_on == 1`, DEFAULT ON FRAME 1!):
+// Dynamically glides closer (`5.0..8.4m`) when slicing straight through a dissolving building wall so
+// the Cyber-Beast & swirling 3D voxel shards stay razor-sharp inside the Quantum Breach Tunnel!
+fn pilot_chase_view(st: HeroFlightState) -> CameraPreset {
+    let hero = hero_pose_from_state(st);
+    let base_pull = 8.4 + st.boost * 1.8 - st.breach * 1.6;
+    let pull = clamp(min(base_pull, max(st.cam_back_d - 0.5, 4.9)), 4.9, 10.4);
+    let eye = hero.pos - hero.fwd * pull + vec3(0.0, 2.35 - st.boost * 0.22 - st.breach * 0.42, 0.0) - hero.right * (st.bank * 1.45);
+    let look_at = hero.pos + hero.fwd * 18.0 + vec3(0.0, 0.5, 0.0);
+    return drone_preset(eye, look_at, 0.80 - st.boost * 0.20 - st.breach * 0.06);
+}
+
+fn drone_eye_pos(a: Float) -> Vec3 {
+    let x = 2.0 + sin(a) * 44.0;
+    let z = 54.0 + cos(a) * 38.0;
+    let y = 40.0 + sin(a * 2.0 - 0.5) * 14.0;
+    return vec3(x, y, z);
+}
+
+fn flythrough_pose(t: Float) -> CameraPreset {
+    let a = t * 0.11;
+    let eye = drone_eye_pos(a);
+    let sc = central_spire_xz();
+    let look_x = sc.x + sin(a * 0.5) * 8.0;
+    let look_y = mix(34.0, 62.0, sin(a) * 0.5 + 0.5);
+    let look_z = sc.y - 12.0;
+    return drone_preset(eye, vec3(look_x, look_y, look_z), 0.70);
+}
+
+kernel megacity.camera_start@1 {
+    requires { field.write; }
+    param start_preset: Int = 0;
+    param start_pilot: Int = 1;
+    param auto_walk: Int = 0;
+    output result: Rows<OrbitCamera>;
+
+    compute {
+        let p = if start_pilot != 0 {
+            pilot_chase_view(hero_spawn_state(1))
+        } else {
+            preset_view_hero(clamp(start_preset, 0, 4), hero_autopilot_pose(0.0), 0.0)
+        };
+        return OrbitCamera {
+            target: p.target,
+            yaw: p.yaw,
+            pitch: p.pitch,
+            distance: p.distance,
+            goal_target: p.target,
+            goal_yaw: p.yaw,
+            goal_pitch: p.pitch,
+            goal_distance: p.distance,
+            focal: p.focal,
+            prev_pointer: vec2(-1.0, -1.0),
+            preset: if start_pilot != 0 { 2 } else { clamp(start_preset, 0, 4) },
+            auto_drift: if start_pilot != 0 { 0 } else { auto_walk },
+            last_t: 0.0
+        };
+    }
+}
+
+kernel megacity.camera_step@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input previous: Rows<OrbitCamera>;
+    input controls: Rows<ActionControls>;
+    input pointer_in: Rows<PointerControls>;
+    input hero_in: Rows<HeroFlightState>;
+    param fly_speed: Float = 38.0;
+    param traffic_speed: Float = 1.0;
+    output result: Rows<OrbitCamera>;
+
+    compute {
+        let s = at(previous, 0);
+        let c = at(controls, 0);
+        let p = at(pointer_in, 0);
+        let st = at(hero_in, 0);
+        let now = time();
+        let dt = clamp(if now > s.last_t { now - s.last_t } else { 1.0 / 60.0 }, 0.001, 0.1);
+        let win = max(window(), vec2(1.0, 1.0));
+
+        // Live Playable Cyber-Beast Flight Mode (`Key F` active): dynamic lag-followed chase camera!
+        if st.pilot_on != 0 {
+            let pv = pilot_chase_view(st);
+            let blend = 1.0 - exp(-dt * 9.0);
+            let dyaw_raw = pv.yaw - s.yaw;
+            let dyaw = dyaw_raw - floor((dyaw_raw + 3.14159265) / 6.2831853) * 6.2831853;
+            return OrbitCamera {
+                target: mix(s.target, pv.target, blend),
+                yaw: s.yaw + dyaw * blend,
+                pitch: mix(s.pitch, pv.pitch, blend),
+                distance: mix(s.distance, pv.distance, blend),
+                goal_target: pv.target,
+                goal_yaw: pv.yaw,
+                goal_pitch: pv.pitch,
+                goal_distance: pv.distance,
+                focal: mix(s.focal, pv.focal, blend),
+                prev_pointer: p.at,
+                preset: 2,
+                auto_drift: 0,
+                last_t: now
+            };
+        }
+
+        let picked = loop 5 with found = -1 {
+            let k = index();
+            if found < 0 && key(49 + k) { k } else { found }
+        };
+        let key6 = key(54);
+        let key_r = key(82);
+
+        let dragging_orbit = pointer_held(p, 0) && !pointer_pressed(p, 0) && s.prev_pointer.x >= 0.0;
+        let dragging_pan = ((pointer_held(p, 1) && !pointer_pressed(p, 1))
+            || (pointer_held(p, 2) && !pointer_pressed(p, 2))) && s.prev_pointer.x >= 0.0;
+        let delta_px = if s.prev_pointer.x >= 0.0 { p.at - s.prev_pointer } else { vec2(0.0, 0.0) };
+        let manual_move = length(c.move) > 0.01 || dragging_orbit || dragging_pan;
+
+        let next_preset = if key_r {
+            0
+        } else if picked >= 0 {
+            picked
+        } else if manual_move && (s.preset == 2 || s.preset == 0) {
+            -1
+        } else {
+            s.preset
+        };
+
+        let next_auto = if action_pressed(c, 2) || key6 {
+            if key6 { 1 } else { 1 - s.auto_drift }
+        } else if picked >= 0 || key_r || manual_move {
+            0
+        } else {
+            s.auto_drift
+        };
+
+        let hero_pose = hero_pose_from_state(st);
+        let chasing_hero = (next_preset == 2 || next_preset == 0) && next_auto == 0 && !manual_move;
+        let pv = if next_auto != 0 {
+            flythrough_pose(now)
+        } else if chasing_hero {
+            preset_view_hero(next_preset, hero_pose, st.boost)
+        } else {
+            preset_view_hero(if key_r { 0 } else { max(picked, 0) }, hero_pose, st.boost)
+        };
+        let use_pose = picked >= 0 || key_r || next_auto != 0 || chasing_hero;
+
+        let base_target = if use_pose { pv.target } else { s.goal_target };
+        let base_yaw = if use_pose { pv.yaw } else { s.goal_yaw };
+        let base_pitch = if use_pose { pv.pitch } else { s.goal_pitch };
+        let base_dist = if use_pose { pv.distance } else { s.goal_distance };
+        let next_focal = if use_pose { pv.focal } else { s.focal };
+
+        let drag_yaw = if dragging_orbit { -delta_px.x / win.y * 2.8 } else { 0.0 };
+        let drag_pitch = if dragging_orbit { delta_px.y / win.y * 2.2 } else { 0.0 };
+        let pad_yaw = -c.look.x * 2.0 * dt;
+        let pad_pitch = -c.look.y * 1.5 * dt;
+
+        let forward_xz = vec3(-sin(s.yaw), 0.0, -cos(s.yaw));
+        let right_xz = vec3(cos(s.yaw), 0.0, -sin(s.yaw));
+        let cam_l = lens_orbiting(s.target, s.yaw, s.pitch, s.distance, s.focal);
+        let pan_delta = if dragging_pan {
+            (-cam_l.right * delta_px.x + cam_l.up * delta_px.y) * (s.distance / max(win.y * s.focal, 1.0))
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let speed_mul = if action_held(c, 0) { 3.5 } else { 1.0 };
+        let lift = (if key(69) { 1.0 } else { 0.0 }) - (if key(81) { 1.0 } else { 0.0 });
+        let move_3d = (right_xz * c.move.x + forward_xz * c.move.y + vec3(0.0, lift, 0.0)) * (fly_speed * speed_mul * dt);
+        let g_target = clamp(base_target + move_3d + pan_delta, vec3(-260.0, -130.0, -260.0), vec3(260.0, 320.0, 260.0));
+
+        let wheel_zoom = p.wheel.y * 0.12 + c.zoom * 1.6 * dt;
+        let zoomed_dist = clamp(base_dist * exp(-wheel_zoom), 2.5, 220.0);
+        let g_yaw = base_yaw + drag_yaw + pad_yaw;
+        let g_pitch = clamp(base_pitch + drag_pitch + pad_pitch, -1.28, 1.28);
+
+        let blend = 1.0 - exp(-dt * (if chasing_hero { 6.5 } else if next_auto != 0 { 4.2 } else { 10.0 }));
+        let dyaw_raw = g_yaw - s.yaw;
+        let dyaw = dyaw_raw - floor((dyaw_raw + 3.14159265) / 6.2831853) * 6.2831853;
+        return OrbitCamera {
+            target: mix(s.target, g_target, blend),
+            yaw: s.yaw + dyaw * blend,
+            pitch: mix(s.pitch, g_pitch, blend),
+            distance: mix(s.distance, zoomed_dist, blend),
+            goal_target: g_target,
+            goal_yaw: g_yaw,
+            goal_pitch: g_pitch,
+            goal_distance: zoomed_dist,
+            focal: mix(s.focal, next_focal, blend),
+            prev_pointer: p.at,
+            preset: next_preset,
+            auto_drift: next_auto,
+            last_t: now
+        };
+    }
+}

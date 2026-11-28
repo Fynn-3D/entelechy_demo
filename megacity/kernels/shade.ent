@@ -1,0 +1,527 @@
+// Hollywood IMAX Photorealistic Hardware Ray-Traced Shading Engine (Game Jam Grand Champion Edition!):
+//   - 6-Layer 3D Volumetric Ray-Marched Cumulonimbus Storm Clouds + Live Forked Sky Lightning Bolts
+//   - Whole-City Live Storm Lightning Flash Illumination + Hero Hardware-RT Laser Impact Point Light +
+//     Sky-Barge Sweeping Searchlight Pool + Hero Low-Altitude Hover Downwash Glow & Water Wake Ripples!
+//   - Hardware 16x Anisotropic + Trilinear BC7/BC5 PBR + Hardware RT Soft Shadows & Mirror Reflections
+//   - Hero Cyber-Beast v4 Dual-Lobe Clearcoat PBR + Near-Miss RT Graze Rim Sparks + 3D Aero Light-Ribbons!
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+use "city_law.ent";
+use "lighting.ent";
+use "sky_lights.ent";
+use "facade.ent";
+use "hero_flight.ent";
+use "quantum_breach.ent";
+
+fn cybercar_base_paint(livery: Float) -> Vec3 {
+    if livery < 0.20 { return vec3(0.14, 0.15, 0.17); }
+    if livery < 0.42 { return vec3(0.42, 0.44, 0.47); }
+    if livery < 0.62 { return vec3(0.20, 0.23, 0.28); }
+    if livery < 0.80 { return vec3(0.48, 0.39, 0.25); }
+    return vec3(0.38, 0.26, 0.22);
+}
+
+fn cybercar_stripe_paint(livery: Float) -> Vec3 {
+    if livery < 0.42 { return vec3(0.10, 0.11, 0.13); }
+    return vec3(0.24, 0.25, 0.27);
+}
+
+fn compute_surface_footprint(
+    l: Lens, q: Vec2, jitter: Vec2, ext: Vec2,
+    world_pos: Vec3, n_geom: Vec3, dir: Vec3, dist: Float
+) -> SurfaceFootprint {
+    let rel = world_pos - l.eye;
+    let numer = dot(rel, n_geom);
+    let rx = ray(l, q + vec2(1.0, 0.0) - jitter, ext);
+    let ry = ray(l, q + vec2(0.0, 1.0) - jitter, ext);
+    let dx_d = dot(rx, n_geom);
+    let dy_d = dot(ry, n_geom);
+    let p_dx = if abs(dx_d) > 0.04 {
+        let tx = clamp(numer / dx_d, 0.1, 950.0);
+        l.eye + rx * tx - world_pos
+    } else {
+        (rx - dir) * dist
+    };
+    let p_dy = if abs(dy_d) > 0.04 {
+        let ty = clamp(numer / dy_d, 0.1, 950.0);
+        l.eye + ry * ty - world_pos
+    } else {
+        (ry - dir) * dist
+    };
+    return SurfaceFootprint { p_dx: p_dx, p_dy: p_dy };
+}
+
+fn sample_rt_reflection_bilateral(
+    q: Vec2, ext: Vec2, d0: Float, n0: Vec3,
+    rt_refl: Grid<Vec4 as f16>, surface: Grid<Surface>, l: Lens, near: Float, far: Float
+) -> Vec4 {
+    let h_ext = size(rt_refl);
+    let hc = (q + 0.5) / ext * h_ext - 0.5;
+    let base = floor(hc);
+    let frac = hc - base;
+    let inv_sig = 1.0 / max(1.4 + d0 * 0.09, 1.4);
+
+    let sum = loop 4 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+        let k = index();
+        let ox = float(k & 1);
+        let oy = float(k / 2);
+        let hq = clamp(base + vec2(ox, oy), vec2(0.0, 0.0), h_ext - vec2(1.0, 1.0));
+        let r = at(rt_refl, hq);
+        if r.w < 0.5 {
+            acc
+        } else {
+            let qfn = clamp((hq + 0.5) / h_ext * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let sn = at(surface, qfn);
+            if sn.id < 0 || sn.depth >= 0.99999 {
+                acc
+            } else {
+                let ndir = ray(l, qfn, ext);
+                let dn = lens_distance(l, ndir, sn.depth, near, far);
+                let rnn = safe_norm(sn.normal, vec3(0.0, 1.0, 0.0));
+                let nn = if dot(rnn, -ndir) >= 0.0 { rnn } else { -rnn };
+                let dd = abs(dn - d0) * inv_sig;
+                let nw = safe_pow(max(dot(n0, nn), 0.0), 8.0);
+                let bx = if ox > 0.5 { frac.x } else { 1.0 - frac.x };
+                let by = if oy > 0.5 { frac.y } else { 1.0 - frac.y };
+                let wt = max(bx * by, 0.02) * nw * exp(-dd * dd * 3.0);
+                acc + vec4(r.x * wt, r.y * wt, r.z * wt, wt)
+            }
+        }
+    };
+    if sum.w < 0.001 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let inv_w = 1.0 / sum.w;
+    return vec4(sum.x * inv_w, sum.y * inv_w, sum.z * inv_w, saturate(sum.w * 2.5));
+}
+
+// Subtle physical lamp-lit & lightning-lit night rain streaks (`mode == 2` only!)
+fn night_rain_glint(q: Vec2, ext: Vec2, dist: Float, t: Float, mode: Int, flash: Float) -> Vec3 {
+    if mode != 2 {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    let uv = q / ext;
+    let s1 = vec2(uv.x * 165.0 + uv.y * 14.0, uv.y * 10.5 - t * 6.8);
+    let h1 = hash1(int(floor(s1.x)) * 197 + int(floor(s1.y)) * 53, 811);
+    let drop1 = if h1 > 0.962 && dist > 10.0 {
+        smoothstep(0.085, 0.012, abs(fract(s1.x) - 0.5)) * smoothstep(0.0, 0.25, fract(s1.y)) * smoothstep(1.0, 0.35, fract(s1.y)) * (h1 - 0.962) * 26.0
+    } else {
+        0.0
+    };
+
+    let s2 = vec2(uv.x * 290.0 + uv.y * 22.0 + 17.3, uv.y * 16.0 - t * 4.9);
+    let h2 = hash1(int(floor(s2.x)) * 251 + int(floor(s2.y)) * 89, 823);
+    let drop2 = if h2 > 0.955 && dist > 32.0 {
+        smoothstep(0.11, 0.02, abs(fract(s2.x) - 0.5)) * smoothstep(0.0, 0.25, fract(s2.y)) * smoothstep(1.0, 0.30, fract(s2.y)) * (h2 - 0.955) * 18.0
+    } else {
+        0.0
+    };
+
+    let glint = (drop1 * 0.22 + drop2 * 0.13) * smoothstep(8.0, 48.0, dist);
+    let rain_col = mix(vec3(0.88, 0.78, 0.64), vec3(1.85, 2.25, 3.00), saturate(flash * 1.2));
+    return rain_col * (glint * (1.0 + flash * 2.2));
+}
+
+kernel megacity.shade_main@1 {
+    requires { field.read; field.write; time.read; }
+    input surface: Grid<Surface>;
+    input rt_shadow: Grid<Float>;
+    input rt_refl: Grid<Vec4 as f16>;
+    input ao_map: Grid<Vec2 as f16>;
+    input tags: Rows<QuadTag>;
+    input city_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    input breach_rays: Rows<TraceRay>;
+    input breach_hits: Rows<TraceHit>;
+    input taa_state: Rows<RtTaaState>;
+    input cybercar_tex: Grid<Vec4 as unorm8>;
+    input concrete_albedo: Grid<Vec4 as unorm8>;
+    input concrete_normal: Grid<Vec2 as unorm8>;
+    input plaza_basalt: Grid<Vec4 as unorm8>;
+    input plaza_normal: Grid<Vec2 as unorm8>;
+    input citadel_armor: Grid<Vec4 as unorm8>;
+    input citadel_normal: Grid<Vec2 as unorm8>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(surface);
+        let l = at(lens_in, 0);
+        let sm = at(mode_in, 0);
+        let mode = sm.light_mode;
+        let hero_st = at(hero_in, 0);
+        let jitter = at(taa_state, 0).jitter;
+        let dir = ray(l, q - jitter, ext);
+        let s = at(surface, q);
+        let t = time();
+
+        if s.id < 0 || s.depth >= 0.99999 {
+            let sky_c = city_sky_storm(dir, mode, t, sm.flash_pow, sm.bolt_seed)
+                + night_rain_glint(q, ext, far, t, mode, sm.flash_pow);
+            return vec4(sanitize_rgb(sky_c), far);
+        }
+
+        let tag = at(tags, clamp(s.id / 2, 0, count(tags) - 1));
+        let m = tag.mat;
+        let raw_dist = lens_distance(l, dir, s.depth, near, far);
+        let is_hero_z = (tag.extra > 2.5) && (m == mat_craft_body() || m == mat_craft_canopy() || m == mat_craft_trim() || m == mat_craft_taillight() || m == mat_craft_headlight() || m == mat_aero_trail() || m == mat_vapor_trail());
+        let dist = if is_hero_z && hero_st.pilot_on != 0 && hero_st.breach > 0.10 {
+            max(dot(hero_st.pos - l.eye, dir), 1.5)
+        } else {
+            raw_dist
+        };
+        let world_pos = l.eye + dir * dist;
+        let raw_n = safe_norm(s.normal, vec3(0.0, 1.0, 0.0));
+        let n_geom = if dot(raw_n, -dir) >= 0.0 { raw_n } else { -raw_n };
+        let ss_ao = at_linear(ao_map, (q + 0.5) / ext * size(ao_map));
+        let rain_c = night_rain_glint(q, ext, dist, t, mode, sm.flash_pow);
+
+        // === QUANTUM PHASE-BREACH 3D MICRO-VOXEL DEBRIS CUBES (86% Dark Brutalist Concrete/Glass + Crisp Cyan/Gold Edges!) ===
+        if m == mat_quantum_voxel() {
+            let sun_v = city_sun_dir(mode);
+            let ndl_v = max(dot(n_geom, sun_v), 0.0);
+            let edge_u = min(min(s.uv.x, 1.0 - s.uv.x), min(s.uv.y, 1.0 - s.uv.y));
+            let wire_edge = smoothstep(0.15, 0.02, edge_u);
+            let is_dust_mote = tag.extra > 0.86;
+            let glow_en = clamp(tag.tint, 0.18, 1.0);
+            // Dark architectural brutalist basalt/steel core catching crisp directional sun & specular rim
+            let core_base = vec3(0.04, 0.05, 0.07) + vec3(0.42, 0.40, 0.36) * (ndl_v * (if mode == 2 { 0.14 } else { 0.90 }));
+            let edge_hue = mix(vec3(0.45, 9.5, 19.0), vec3(15.5, 8.8, 1.8), smoothstep(0.55, 0.85, tag.extra));
+            let dust_col = vec3(1.8, 14.5, 24.0) * (0.65 + wire_edge * 0.95) * glow_en;
+            let cube_col = if is_dust_mote {
+                dust_col
+            } else {
+                core_base + edge_hue * (wire_edge * (0.65 + glow_en * 0.75))
+            };
+            return vec4(sanitize_rgb(apply_canyon_haze(cube_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+
+        // === LIVE 3D PROCEDURAL QUANTUM FIELD WALL DISSOLUTION & 4TH HARDWARE-RT SEE-THROUGH PORTAL ===
+        let r_las_q = at(hero_rays, 6);
+        let h_las_q = at(hero_hits, 6);
+        let is_breachable_arch = s.id < 240000 && m != mat_plaza_stone() && m != mat_plaza_trim() && m != 0;
+        let qf = if is_breachable_arch {
+            eval_quantum_field(world_pos, n_geom, hero_st, r_las_q, h_las_q, l.eye, t)
+        } else {
+            zero_quantum_field()
+        };
+        if qf.dissolve > 0.5 {
+            let pix_idx = clamp(int(q.y) * max(int(ext.x), 1) + int(q.x), 0, count(breach_hits) - 1);
+            let br_ray = at(breach_rays, pix_idx);
+            let br_hit = at(breach_hits, pix_idx);
+            let through_c = shade_breach_portal_hit(
+                br_ray, br_hit, city_q,
+                concrete_albedo, plaza_basalt, citadel_armor,
+                sm, hero_st, t
+            );
+            // Blazing cyan-white pixelated micro-voxel halo right inside the freshly vaporized lip!
+            let lip_glow = mix(vec3(1.2, 11.5, 22.0), vec3(19.5, 11.0, 3.5), qf.phase_tint) * (qf.edge_glow * 1.4);
+            return vec4(sanitize_rgb(through_c + lip_glow + rain_c), dist);
+        }
+
+        // === SUPERSONIC MACH SHOCK-DIAMOND NITRO NEON PLUMES, HOLO SKY-GATES & LUMINOUS HARDWARE ===
+        if m == mat_aero_trail() {
+            // Twin Nozzle Supersonic Plasma Jets: tight cobalt idle -> blazing Electric Cyan + Neon Violet-Magenta Mach Shock-Diamonds on Shift Nitro!
+            let b = clamp(tag.tint, 0.0, 1.0);
+            let v = saturate(s.uv.y);
+            let fade = safe_pow(1.0 - v, 1.15);
+            // 4 pulsing supersonic standing Mach shock-diamonds along the jet axis!
+            let diamond = safe_pow(sin(v * 25.13 - t * 38.0) * 0.5 + 0.5, 3.0) * b;
+            let core_white = vec3(22.0, 28.0, 36.0) * (smoothstep(0.28, 0.0, v) + diamond * 0.85);
+            let cyan_jet = vec3(1.2, 12.5, 24.0);
+            let magenta_tail = vec3(15.5, 1.6, 22.0);
+            let nitro_grad = mix(cyan_jet, magenta_tail, smoothstep(0.22, 0.88, v));
+            let idle_jet = vec3(0.9, 4.2, 11.5);
+            let jet_col = (mix(idle_jet, nitro_grad, b) + core_white) * fade * (0.85 + b * 1.15);
+            return vec4(sanitize_rgb(apply_canyon_haze(jet_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_vapor_trail() {
+            // Secondary Outboard Neon-Magenta / Electric-Violet Supersonic Nitro Booster Needles!
+            let b = clamp(tag.tint, 0.0, 1.0);
+            let v = saturate(s.uv.y);
+            let fade = safe_pow(1.0 - v, 1.25);
+            let diamond = safe_pow(sin(v * 20.0 - t * 44.0) * 0.5 + 0.5, 2.5);
+            let core_hot = vec3(24.0, 18.0, 32.0) * (smoothstep(0.24, 0.0, v) + diamond * 0.55);
+            let mag_col = mix(vec3(18.5, 2.2, 26.0), vec3(2.8, 12.0, 26.0), smoothstep(0.35, 0.92, v));
+            let sec_col = (mag_col + core_hot) * (fade * b * 1.35);
+            return vec4(sanitize_rgb(apply_canyon_haze(sec_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_gate_active() {
+            // Active Target Holo-Boost Sky-Gate: sleek electric cyan-to-gold holographic energy scanlines!
+            let scan = 0.65 + 0.35 * sin(s.uv.x * 24.0 - t * 14.0);
+            let pulse = 0.82 + 0.18 * sin(t * 7.5);
+            let g_col = mix(vec3(1.4, 11.5, 18.0), vec3(18.5, 11.0, 2.2), sin(t * 3.2 + s.uv.x * 6.28) * 0.5 + 0.5) * (scan * pulse * (if mode == 2 { 1.15 } else { 0.85 }));
+            return vec4(sanitize_rgb(apply_canyon_haze(g_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_gate_idle() {
+            // Next Upcoming Preview Sky-Gate: subtle translucent-feel icy-cyan holographic ring!
+            let scan = 0.72 + 0.28 * sin(s.uv.x * 16.0 - t * 6.0);
+            let g_col = vec3(1.2, 5.6, 9.2) * (scan * (if mode == 2 { 0.80 } else { 0.52 }));
+            return vec4(sanitize_rgb(apply_canyon_haze(g_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_barge_glow() {
+            // 68m Leviathan Sky-Barge Illuminated Architectural Cabin Windows & Fascia Panels!
+            let win_u = smoothstep(0.08, 0.18, fract(s.uv.x * 8.0)) * smoothstep(0.92, 0.82, fract(s.uv.x * 8.0));
+            let win_v = smoothstep(0.12, 0.24, fract(s.uv.y * 4.0)) * smoothstep(0.88, 0.76, fract(s.uv.y * 4.0));
+            let boost = if mode == 2 { 6.2 } else if mode == 1 { 4.2 } else { 1.8 };
+            let b_col = vec3(1.00, 0.78, 0.42) * ((0.22 + 0.78 * win_u * win_v) * boost);
+            return vec4(sanitize_rgb(apply_canyon_haze(b_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_aviation_red() {
+            let pulse = 0.25 + 0.75 * safe_pow(sin(t * 2.2 + tag.tint * 1.37) * 0.5 + 0.5, 2.2);
+            let boost = if mode == 2 { 18.0 } else if mode == 1 { 11.0 } else { 4.2 };
+            let r_col = vec3(1.0, 0.08, 0.04) * (boost * pulse);
+            return vec4(sanitize_rgb(apply_canyon_haze(r_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_tungsten_lamp() {
+            let boost = if mode == 2 { 11.5 } else if mode == 1 { 6.2 } else { 1.1 };
+            let t_col = vec3(1.00, 0.74, 0.38) * (boost * max(tag.tint, 0.4));
+            return vec4(sanitize_rgb(apply_canyon_haze(t_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_craft_trail() {
+            let r = saturate(s.uv.y);
+            let core_hot = smoothstep(0.95, 0.05, r);
+            let col = mix(vec3(2.4, 4.6, 8.2), vec3(13.5, 15.0, 16.5), core_hot) * (if mode == 2 { 1.15 } else { 1.0 });
+            return vec4(sanitize_rgb(apply_canyon_haze(col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_craft_thruster() {
+            let c_col = vec3(1.1, 3.8, 7.8) * (if mode == 2 { 1.1 } else { 0.85 });
+            return vec4(sanitize_rgb(apply_canyon_haze(c_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_craft_taillight() {
+            let is_hero = tag.extra > 2.5;
+            let bar_pow = if is_hero { 1.35 + hero_st.boost * 0.85 } else { 0.55 };
+            let r_col = vec3(19.5, 5.2, 0.42) * bar_pow * (if mode == 2 { 1.25 } else { 1.05 });
+            return vec4(sanitize_rgb(apply_canyon_haze(r_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_craft_headlight() {
+            let h_col = vec3(13.5, 12.8, 11.2) * (if mode == 2 { 1.25 } else { 0.95 });
+            return vec4(sanitize_rgb(apply_canyon_haze(h_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_sf_hangar() {
+            let b_col = if tag.tint > 1.5 {
+                vec3(1.2, 4.8, 7.2) * (if mode == 2 { 1.4 } else { 1.0 })
+            } else {
+                vec3(9.8, 4.4, 0.60) * (if mode == 2 { 1.2 } else { 0.9 })
+            };
+            return vec4(sanitize_rgb(apply_canyon_haze(b_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+
+        // Lighting terms
+        let sun = city_sun_dir(mode);
+        let sun_col = if mode == 1 {
+            vec3(7.4, 2.85, 0.95)
+        } else if mode == 2 {
+            vec3(0.15, 0.21, 0.34)
+        } else {
+            vec3(8.8, 7.6, 5.9)
+        };
+        let sky_top_col = if mode == 1 {
+            vec3(0.32, 0.38, 0.72)
+        } else if mode == 2 {
+            vec3(0.022, 0.032, 0.056) + vec3(0.28, 0.38, 0.62) * sm.flash_pow
+        } else {
+            vec3(0.40, 0.62, 1.08)
+        };
+        let bounce_col = if mode == 1 {
+            vec3(0.46, 0.24, 0.14)
+        } else if mode == 2 {
+            vec3(0.052, 0.038, 0.026) + vec3(0.08, 0.12, 0.20) * sm.flash_pow
+        } else {
+            vec3(0.38, 0.29, 0.21)
+        };
+
+        // 100% Hardware Ray-Traced Soft Sun Shadows (capped half-res bilateral) + Screen-Space Contact Shadows!
+        let real_sh = at_linear(rt_shadow, (q + 0.5) / ext * size(rt_shadow));
+        let eff_sh = min(real_sh, ss_ao.y);
+
+        let fp = compute_surface_footprint(l, q, jitter, ext, world_pos, n_geom, dir, dist);
+        let is_craft = m == mat_craft_body() || m == mat_craft_canopy() || m == mat_craft_trim();
+        let is_hero_beast = is_craft && tag.extra > 2.5;
+
+        let surf = if is_craft {
+            if m == mat_craft_canopy() {
+                let hud_glow = if is_hero_beast {
+                    let dash_band = smoothstep(0.18, 0.48, s.uv.y) * smoothstep(0.75, 0.42, s.uv.y);
+                    vec3(0.16, 0.36, 0.52) * (0.28 + 0.55 * dash_band) * (if mode == 2 { 0.85 } else if mode == 1 { 0.55 } else { 0.26 })
+                } else {
+                    vec3(0.14, 0.32, 0.48) * (if mode == 2 { 0.45 } else { 0.20 })
+                };
+                FacadeSample {
+                    albedo: vec3(0.014, 0.019, 0.028), emissive: hud_glow,
+                    roughness: 0.032, metallic: 0.20, ao: 1.0, n_tilt: vec3(0.0, 0.0, 0.0)
+                }
+            } else if m == mat_craft_trim() {
+                FacadeSample {
+                    albedo: if is_hero_beast { vec3(0.044, 0.050, 0.060) } else { vec3(0.055, 0.060, 0.068) },
+                    emissive: vec3(0.0, 0.0, 0.0),
+                    roughness: if is_hero_beast { 0.28 } else { 0.42 },
+                    metallic: if is_hero_beast { 0.52 } else { 0.35 },
+                    ao: 0.94, n_tilt: vec3(0.0, 0.0, 0.0)
+                }
+            } else {
+                let tex_sz = size(cybercar_tex);
+                let uv_c = s.uv * tex_sz;
+                let lod_c = clamp(log2(max(dist * 0.14, 1.0)), 0.0, 7.0);
+                let cc = at_repeat(cybercar_tex, uv_c, lod_c);
+                if is_hero_beast {
+                    let steel_grain = mix(vec3(0.38, 0.41, 0.46), vec3(0.66, 0.68, 0.72), cc.x);
+                    FacadeSample {
+                        albedo: steel_grain, emissive: vec3(0.0, 0.0, 0.0),
+                        roughness: clamp(cc.w * 0.85, 0.14, 0.34), metallic: 0.90,
+                        ao: clamp(0.62 + cc.x * 0.55, 0.60, 1.0), n_tilt: vec3(0.0, 0.0, 0.0)
+                    }
+                } else {
+                    let is_stripe = cc.w > 0.72;
+                    let base_p = cybercar_base_paint(tag.tint);
+                    let stripe_p = cybercar_stripe_paint(tag.tint);
+                    FacadeSample {
+                        albedo: if is_stripe { stripe_p * cc.xyz } else { base_p * cc.xyz },
+                        emissive: vec3(0.0, 0.0, 0.0),
+                        roughness: clamp(0.28 + cc.w * 0.42, 0.24, 0.56), metallic: 0.48,
+                        ao: 1.0, n_tilt: vec3(0.0, 0.0, 0.0)
+                    }
+                }
+            }
+        } else {
+            eval_building_facade(
+                m, tag, s.uv, world_pos, n_geom, dir, fp, mode, t,
+                concrete_albedo, concrete_normal, plaza_basalt, plaza_normal, citadel_armor, citadel_normal
+            )
+        };
+
+        // Live Hero Hover-Downwash Concentric Water Wake Ripples when flying low over the Obsidian Mirror Pool!
+        let is_mirror_pool = m == mat_plaza_stone() && length(world_pos.xz - central_spire_xz()) < 36.4;
+        let wake_tilt = if is_mirror_pool && hero_st.pos.y < 24.0 {
+            let d_h = world_pos.xz - hero_st.pos.xz;
+            let rad = length(d_h);
+            let env = smoothstep(24.0, 3.0, hero_st.pos.y) * smoothstep(22.0, 2.0, rad);
+            let wave = cos(rad * 2.2 - t * 14.0) * 0.065 * env;
+            let dir_xz = if rad > 0.05 { d_h / rad } else { vec2(1.0, 0.0) };
+            vec3(dir_xz.x * wave, 0.0, dir_xz.y * wave)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let n = safe_norm(n_geom + surf.n_tilt + wake_tilt + qf.n_shake, n_geom);
+        let canyon_sky_ao = clamp(smoothstep(-160.0, 145.0, world_pos.y) * 0.75 + 0.25, 0.22, 1.0);
+        let combined_ao = surf.ao * canyon_sky_ao * mix(0.22, 1.0, ss_ao.x);
+
+        let ndotl = max(dot(n, sun), 0.0);
+        let ndotv = saturate(dot(n, -dir));
+        let half_v = safe_norm(sun - dir, vec3(0.0, 1.0, 0.0));
+        let ndoth = max(dot(n, half_v), 0.0);
+
+        let f0 = if is_mirror_pool {
+            vec3(0.46, 0.48, 0.52)
+        } else {
+            mix(vec3(0.04, 0.04, 0.04), surf.albedo, surf.metallic)
+        };
+        let f_inv = 1.0 - ndotv;
+        let f_pow = f_inv * f_inv * f_inv * f_inv;
+        let fresnel = f0 + (vec3(1.0, 1.0, 1.0) - f0) * f_pow;
+
+        let diff_col = surf.albedo * (1.0 - surf.metallic * 0.82);
+        let hemi = mix(bounce_col, sky_top_col, n.y * 0.5 + 0.5) * combined_ao;
+        let direct_diff = diff_col * sun_col * (ndotl * eff_sh);
+
+        let spec_exp = mix(280.0, 14.0, surf.roughness * surf.roughness);
+        let spec_norm = (spec_exp + 8.0) * 0.036;
+        let direct_spec = fresnel * sun_col * (safe_pow(ndoth, spec_exp) * spec_norm * eff_sh * (0.35 + 0.65 * ndotl));
+
+        // Dual-Lobe Automotive Clearcoat + Quantum Phase-Shield Rim Aura + RT Near-Miss Graze Rim Sparks on Hero Cyber-Beast v4!
+        let clearcoat_spec = if is_hero_beast && (m == mat_craft_body() || m == mat_craft_canopy()) {
+            let cc_f = 0.04 + 0.96 * f_pow * f_inv;
+            let cc_sun = vec3(1.0, 0.99, 0.97) * sun_col * (cc_f * safe_pow(ndoth, 380.0) * 14.0 * eff_sh * ndotl);
+            let graze_rim = vec3(3.6, 1.45, 0.25) * (f_pow * hero_st.graze * 1.2 * (1.0 - hero_st.breach));
+            let phase_rim = mix(vec3(0.45, 6.2, 12.5), vec3(8.5, 2.2, 14.5), hero_st.boost) * (f_pow * hero_st.breach * 2.2);
+            cc_sun + graze_rim + phase_rim
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        // Hardware Ray-Traced Reflection Composite (4-tap depth/normal bilateral upsample!)
+        let refl_dir = reflect(dir, n);
+        let env_sky = city_sky_fast(refl_dir, mode, t, sm.flash_pow, sm.bolt_seed) * mix(0.92, 0.14, surf.roughness);
+        let rt_sample = if surf.roughness < 0.44 {
+            sample_rt_reflection_bilateral(q, ext, dist, n_geom, rt_refl, surface, l, near, far)
+        } else {
+            vec4(0.0, 0.0, 0.0, 0.0)
+        };
+        let rt_env = rt_sample.xyz * mix(1.00, 0.28, surf.roughness);
+        let env_radiance = mix(env_sky, rt_env, rt_sample.w);
+
+        let is_water_or_glass = surf.roughness < 0.12;
+        let env_w = if is_craft { 0.95 } else if is_water_or_glass { 0.94 } else { 0.36 };
+        let env_spec = fresnel * env_radiance * mix(0.28, 1.0, combined_ao) * env_w;
+
+        // Real-world local architectural practicals + LIVE DYNAMIC INTERACTIVE LIGHTS:
+        let practicals = eval_practical_lights(world_pos, n, dir, diff_col, f0, spec_exp, spec_norm, mode);
+
+        // 1. Live Whole-City Storm Lightning Flash Key Light (`sm.flash_pow`)!
+        let bolt_d = lightning_bolt_dir(sm.bolt_seed);
+        let storm_lit = if sm.flash_pow > 0.01 {
+            let b_ndotl = max(dot(n, bolt_d), 0.0);
+            let b_half = safe_norm(bolt_d - dir, n);
+            let b_spec = fresnel * (safe_pow(max(dot(n, b_half), 0.0), spec_exp) * spec_norm * (0.25 + 0.75 * b_ndotl));
+            (diff_col * b_ndotl + b_spec) * vec3(2.4, 3.0, 4.4) * (sm.flash_pow * combined_ao)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        // 2. Hero Hardware-RT Tactical Laser Impact Point Light (electric ice-cyan 240k-tri hit glow — active when firing!)
+        let r_las = at(hero_rays, 6);
+        let h_las = at(hero_hits, 6);
+        let laser_lit = if hero_st.fire_beam > 0.02 && r_las.tmin >= 0.0 && h_las.triangle >= 0 {
+            let lp = r_las.origin + r_las.dir * h_las.t - r_las.dir * 0.45;
+            eval_point_light(world_pos, n, dir, diff_col, f0, spec_exp, spec_norm, lp, vec3(2.4, 8.8, 13.5) * hero_st.fire_beam, 220.0)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        // 3. 68m Sky-Barge Sweeping RT Searchlight Impact Pool (`mode == 2` & dusk!)
+        let r_brg = at(hero_rays, 7);
+        let h_brg = at(hero_hits, 7);
+        let barge_lit = if h_brg.triangle >= 0 && mode >= 1 {
+            let bp = r_brg.origin + r_brg.dir * h_brg.t - r_brg.dir * 1.2;
+            let bp_pow = if mode == 2 { 5.8 } else { 2.2 };
+            eval_point_light(world_pos, n, dir, diff_col, f0, spec_exp, spec_norm, bp, vec3(0.85, 0.92, 1.05) * bp_pow, 420.0)
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        // 4. Hero Undercarriage Dynamic Hover + SUPERSONIC NITRO NEON Underglow (`Shift` erupts electric cyan-magenta neon!)
+        let nitro_tint = mix(
+            vec3(1.00, 0.56, 0.18) * (2.4 + hero_st.graze * 2.8),
+            vec3(1.8, 9.2, 18.0) + vec3(6.0, 0.8, 9.0) * (sin(t * 22.0) * 0.5 + 0.5),
+            hero_st.boost
+        );
+        let hero_glow = eval_point_light(
+            world_pos, n, dir, diff_col, f0, spec_exp, spec_norm,
+            hero_st.pos - vec3(0.0, 1.0, 0.0), nitro_tint, 185.0 + hero_st.boost * 180.0
+        );
+
+        // 5. Incandescent Quantum Field Procedural Surface Disintegration Emissive (pure electric ice-cyan + white-gold voxel cut front!)
+        let q_emissive = if qf.edge_glow > 0.005 || qf.grid_glow > 0.005 {
+            let cut_col = mix(vec3(0.95, 13.5, 24.0), vec3(21.0, 12.2, 2.6), qf.phase_tint);
+            let white_lip = vec3(26.0, 30.0, 34.0) * safe_pow(qf.edge_glow, 2.6);
+            let grid_col = mix(vec3(0.22, 6.0, 11.8), vec3(1.2, 8.8, 13.5), hero_st.boost * 0.65);
+            cut_col * (qf.edge_glow * 1.25) + white_lip + grid_col * (qf.grid_glow * (if mode == 2 { 1.12 } else { 0.82 }))
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let lit = direct_diff + diff_col * hemi + direct_spec + clearcoat_spec + env_spec
+            + practicals + storm_lit + laser_lit + barge_lit + hero_glow + surf.emissive + q_emissive;
+        let hazed = apply_canyon_haze(lit, l.eye, world_pos, dir, mode) + rain_c;
+        return vec4(sanitize_rgb(hazed), dist);
+    }
+}

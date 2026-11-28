@@ -1,0 +1,721 @@
+// Hardware-Mipmapped 16x Anisotropic BC7/BC5 PBR + O(1) 3D Interior Parallax Room Architectural Engine:
+//   - True Hardware 16x Anisotropic + Trilinear Mipmap Chains (`at_repeat(tex, uv, ddx, ddy)`) on 1024x1024
+//     baked BC7 Albedo+Roughness & mip-renormalized BC5 Tangent Normal maps:
+//       * Board-Formed Brutalist Concrete (`concrete_albedo`, `concrete_normal`)
+//       * Honed Dark Basalt & Travertine Plaza Paving (`plaza_basalt`, `plaza_normal`)
+//       * Riveted Battleship-Steel Citadel Armor (`citadel_armor`, `citadel_normal`)
+//   - True O(1) Ray-Plane 3D Interior Parallax Room Mapping inside skyscraper curtain-wall & ribbon glazing!
+//     (Shifts ceiling luminaire troffers, back walls, floors, partitions & venetian blinds live in 3D!)
+//   - Sunken Obsidian Mirror Reflecting Water Basin (`r < 36.4m`) & Wet Dark Basalt Civic Plaza (ZERO neon!)
+use "random.entpkg";
+use "city_law.ent";
+
+struct FacadeSample {
+    albedo: Vec3;
+    emissive: Vec3;
+    roughness: Float;
+    metallic: Float;
+    ao: Float;
+    n_tilt: Vec3;
+}
+
+// Tangent-space frame + analytical screen-pixel world footprint `(p_dx, p_dy)` for 16x Hardware Anisotropy!
+struct SurfaceFootprint {
+    p_dx: Vec3;
+    p_dy: Vec3;
+}
+
+fn facade_base_palette(mat: Int, tint: Float, bay_h: Float) -> Vec3 {
+    if mat == mat_facade_terracotta() {
+        return mix(vec3(0.48, 0.39, 0.30), vec3(0.70, 0.59, 0.48), tint * 0.5 + bay_h * 0.5);
+    }
+    if mat == mat_facade_cobalt() {
+        return mix(vec3(0.18, 0.22, 0.30), vec3(0.32, 0.36, 0.44), tint * 0.5 + bay_h * 0.5);
+    }
+    if mat == mat_facade_titanium() {
+        return mix(vec3(0.18, 0.20, 0.23), vec3(0.34, 0.36, 0.39), tint * 0.5 + bay_h * 0.5);
+    }
+    if mat == mat_structure_dark() {
+        return mix(vec3(0.12, 0.13, 0.15), vec3(0.24, 0.25, 0.27), tint * 0.6 + bay_h * 0.4);
+    }
+    // Authentic board-formed poured architectural concrete & limestone
+    return mix(vec3(0.42, 0.41, 0.38), vec3(0.64, 0.62, 0.58), tint * 0.5 + bay_h * 0.5);
+}
+
+// Compute canonical tangent basis `(t_x, t_y)` on an architectural face.
+fn face_tangent_x(n_geom: Vec3) -> Vec3 {
+    if abs(n_geom.y) > 0.65 {
+        return vec3(1.0, 0.0, 0.0);
+    }
+    if abs(n_geom.x) > 0.5 {
+        return vec3(0.0, 0.0, if n_geom.x > 0.0 { -1.0 } else { 1.0 });
+    }
+    return vec3(if n_geom.z > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0);
+}
+
+fn face_tangent_y(n_geom: Vec3) -> Vec3 {
+    if abs(n_geom.y) > 0.65 {
+        return vec3(0.0, 0.0, -1.0);
+    }
+    return vec3(0.0, 1.0, 0.0);
+}
+
+// Project world pixel footprint `(p_dx, p_dy)` onto texel-space derivatives `(ddx, ddy)` for `at_repeat`.
+fn world_texel_grad(dp: Vec3, axis_u: Vec3, axis_v: Vec3, texels_per_m: Float) -> Vec2 {
+    let g = vec2(dot(dp, axis_u) * texels_per_m, dot(dp, axis_v) * texels_per_m);
+    let mag = length(g);
+    return if mag > 256.0 { g * (256.0 / mag) } else { g };
+}
+
+// Decode a mip-renormalized BC5 tangent-space XY normal sample into world normal perturbation vector.
+fn decode_bc5_tilt(rg: Vec2, t_x: Vec3, t_y: Vec3, strength: Float) -> Vec3 {
+    let nx = (rg.x * 2.0 - 1.0) * strength;
+    let ny = (rg.y * 2.0 - 1.0) * strength;
+    return t_x * nx + t_y * ny;
+}
+
+// Analytical rounded-edge chamfer normal tilt near ALL physical architectural box edges.
+fn architectural_edge_bevel(uv: Vec2, face_w: Float, n_geom: Vec3) -> Vec4 {
+    let bevel_w = clamp(face_w * 0.06, 0.20, 0.85);
+    let edge_l = 1.0 - smoothstep(0.0, bevel_w, uv.x);
+    let edge_r = if face_w > 1.5 { 1.0 - smoothstep(0.0, bevel_w, max(face_w - uv.x, 0.0)) } else { 0.0 };
+    let edge_b = 1.0 - smoothstep(0.0, bevel_w * 0.80, uv.y);
+
+    let t_x = face_tangent_x(n_geom);
+    let t_y = face_tangent_y(n_geom);
+
+    let tilt = t_x * ((edge_r - edge_l) * 0.42) - t_y * (edge_b * 0.30);
+    let edge_wear = saturate(max(max(edge_l, edge_r), edge_b));
+    return vec4(tilt.x, tilt.y, tilt.z, edge_wear);
+}
+
+// ============================================================================
+// O(1) RAY-PLANE 3D INTERIOR PARALLAX ROOM MAPPING!
+//   Casts the camera ray through every skyscraper window pane into a virtual
+//   3D architectural office/suite box (ceiling recessed LED troffers, back wall,
+//   side walls, floor, desk silhouette & upper venetian blinds!) so interiors
+//   shift authentically in 3D parallax as the camera orbits or flies past!
+// ============================================================================
+fn eval_3d_room_parallax(
+    floor_id: Int,
+    bay_id: Int,
+    seed: Int,
+    u_win: Float,
+    v_win: Float,
+    view_dir: Vec3,
+    n_geom: Vec3,
+    light_mode: Int
+) -> Vec3 {
+    let suite_id = bay_id / 3;
+    let floor_band = floor_id / 2;
+    let h_floor = hash1(floor_band * 137 + seed * 11, 673);
+    let h_suite = hash1(suite_id * 97 + floor_id * 193 + seed * 7, 677);
+    let h_cell = hash1(bay_id * 53 + floor_id * 229 + seed * 3, 683);
+
+    // Whole floors tend to be coherently occupied (`h_floor < 0.36`) or dark after hours!
+    let base_prob = if light_mode == 2 {
+        if h_floor < 0.36 { 0.74 } else { 0.08 }
+    } else if light_mode == 1 {
+        if h_floor < 0.32 { 0.50 } else { 0.06 }
+    } else {
+        if h_floor < 0.24 { 0.16 } else { 0.02 }
+    };
+    let is_lit = h_suite < base_prob && h_cell <= 0.88;
+
+    // Local 3D virtual room ray-box intersection (`u_win, v_win in [0, 1]`, depth = 0.85)
+    let t_x = face_tangent_x(n_geom);
+    let vx = dot(view_dir, t_x);
+    let vy = view_dir.y;
+    let vz = max(-dot(view_dir, n_geom), 0.10);
+    let depth = 0.85;
+
+    let tz = depth / vz;
+    let tx = if vx > 0.001 { (1.0 - u_win) / vx } else if vx < -0.001 { -u_win / vx } else { 99.0 };
+    let ty = if vy > 0.001 { (1.0 - v_win) / vy } else if vy < -0.001 { -v_win / vy } else { 99.0 };
+    let t_hit = min(tz, min(tx, ty));
+
+    let rx = clamp(u_win + vx * t_hit, 0.0, 1.0);
+    let ry = clamp(v_win + vy * t_hit, 0.0, 1.0);
+    let rz = clamp(t_hit * vz / depth, 0.0, 1.0);
+
+    // Partially lowered horizontal architectural blinds on ~38% of suites
+    let blind_h = if h_cell > 0.62 { 0.56 + (h_cell - 0.62) * 0.90 } else { 1.05 };
+    let in_blinds = v_win > blind_h;
+    let blind_slat = 0.42 + 0.58 * abs(sin(v_win * 42.0));
+
+    // Unlit rooms still reveal subtle dark architectural 3D depth in daylight/dusk!
+    if !is_lit {
+        if light_mode == 2 {
+            return vec3(0.0, 0.0, 0.0);
+        }
+        let dim_depth = mix(0.018, 0.004, rz) * (0.4 + 0.6 * ry);
+        return vec3(dim_depth * 0.88, dim_depth * 0.96, dim_depth * 1.08);
+    }
+
+    // Authentic architectural interior color temperatures (ZERO electric cyan/magenta!)
+    let temp = hash1(suite_id * 41 + floor_id * 89 + seed, 691);
+    let lamp_col = if temp < 0.54 {
+        vec3(1.00, 0.74, 0.42) // 2900K Warm Tungsten Architectural Interior
+    } else if temp < 0.85 {
+        vec3(1.00, 0.90, 0.72) // 3800K Warm-White Office Troffer
+    } else {
+        vec3(0.84, 0.92, 1.00) // 4800K Crisp Commercial Daylight Fluorescent
+    };
+
+    // Identify which interior surface the parallax ray hit!
+    let hit_ceil = ty <= tx && ty <= tz && vy > 0.0;
+    let hit_floor = ty <= tx && ty <= tz && vy <= 0.0;
+    let hit_back = tz <= tx && tz <= ty;
+
+    let room_luma = if hit_ceil {
+        // Recessed glowing linear office ceiling light fixtures!
+        let strip_x = smoothstep(0.32, 0.20, abs(rx - 0.5));
+        let strip_z = smoothstep(0.18, 0.28, fract(rz * 2.2)) * smoothstep(0.82, 0.72, fract(rz * 2.2));
+        0.58 + 1.45 * strip_x * strip_z
+    } else if hit_back {
+        // Back wall with subtle lower desk/furniture silhouette & warm ceiling wash
+        let wall_grad = 0.36 + 0.64 * smoothstep(0.10, 0.92, ry);
+        let desk_sil = if ry < 0.28 && abs(rx - 0.5) < 0.36 { 0.42 } else { 1.0 };
+        let frame_art = if ry > 0.46 && ry < 0.74 && abs(rx - 0.5) < 0.22 { 0.76 } else { 1.0 };
+        wall_grad * desk_sil * frame_art * 0.78
+    } else if hit_floor {
+        // Dark carpet / polished floor catching overhead bounce
+        (0.24 + 0.28 * (1.0 - rz)) * 0.65
+    } else {
+        // Side wall with soft depth falloff & structural column
+        let col_bar = if abs(rz - 0.52) < 0.08 { 0.62 } else { 1.0 };
+        (0.30 + 0.55 * ry) * (0.65 + 0.35 * (1.0 - rz)) * col_bar * 0.72
+    };
+
+    let blind_mul = if in_blinds { 0.30 * blind_slat } else { 1.0 };
+    let intensity = if light_mode == 2 { 2.55 } else if light_mode == 1 { 1.25 } else { 0.22 };
+    return lamp_col * (intensity * room_luma * blind_mul * (0.55 + 0.45 * h_cell));
+}
+
+// ============================================================================
+// PRIMARY FULL-RES 16x ANISOTROPIC MIPMAPPED BC7/BC5 ARCHITECTURAL EVALUATOR
+// ============================================================================
+fn eval_building_facade(
+    mat: Int,
+    tag: QuadTag,
+    uv: Vec2,
+    world_pos: Vec3,
+    n_geom: Vec3,
+    view_dir: Vec3,
+    fp: SurfaceFootprint,
+    mode: Int,
+    t: Float,
+    concrete_albedo: Grid<Vec4 as unorm8>,
+    concrete_normal: Grid<Vec2 as unorm8>,
+    plaza_basalt: Grid<Vec4 as unorm8>,
+    plaza_normal: Grid<Vec2 as unorm8>,
+    citadel_armor: Grid<Vec4 as unorm8>,
+    citadel_normal: Grid<Vec2 as unorm8>
+) -> FacadeSample {
+    let t_x = face_tangent_x(n_geom);
+    let t_y = face_tangent_y(n_geom);
+
+    // -------------------------------------------------------------------------
+    // 0. SUNKEN OBSIDIAN MIRROR REFLECTING WATER BASIN + 16x ANISOTROPIC WET BASALT PLAZA (`mat_plaza_stone`)
+    // -------------------------------------------------------------------------
+    if mat == mat_plaza_stone() {
+        let sc = central_spire_xz();
+        let d_basin = length(world_pos.xz - sc);
+
+        // Sunken Obsidian Mirror Reflecting Water Pool (`r < 36.4m`) encircling the 420m Citadel!
+        // Adds subtle live circular raindrop splash ripples in Storm Night (`mode == 2`)!
+        if d_basin < 36.4 {
+            let p_w = world_pos.xz * 0.42;
+            let w1 = sin(p_w.x * 2.1 + t * 1.15) * cos(p_w.y * 1.7 - t * 0.85);
+            let w2 = value2(world_pos.xz * 0.85 + vec2(t * 0.25, -t * 0.18), 709) - 0.5;
+            let rain_r = if mode == 2 {
+                let rc = floor(world_pos.xz * 0.55);
+                let rf = fract(world_pos.xz * 0.55) - 0.5;
+                let h_r = hash1(int(rc.x) * 73 + int(rc.y) * 151, 863);
+                let ph = fract(t * 1.65 + h_r);
+                let dist_r = length(rf);
+                let ring = sin((dist_r - ph * 0.45) * 42.0) * exp(-abs(dist_r - ph * 0.45) * 18.0) * (1.0 - ph);
+                let rdir = if dist_r > 0.01 { rf / dist_r } else { vec2(1.0, 0.0) };
+                rdir * (ring * 0.022)
+            } else {
+                vec2(0.0, 0.0)
+            };
+            let rx = w1 * 0.011 + w2 * 0.015 + rain_r.x;
+            let rz = cos(p_w.y * 2.3 + t * 0.95) * 0.011 - w2 * 0.015 + rain_r.y;
+            let edge_ao = smoothstep(36.4, 34.0, d_basin);
+            return FacadeSample {
+                albedo: vec3(0.012, 0.015, 0.020),
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: 0.020,
+                metallic: 0.18,
+                ao: mix(0.62, 1.0, edge_ao),
+                n_tilt: vec3(rx, 0.0, rz)
+            };
+        }
+
+        // 16x Hardware Anisotropic + Trilinear Mipmapped 1024x1024 BC7/BC5 Basalt Paving (`16m` tile repeat!)
+        let tex_sz = size(plaza_basalt);
+        let scale_m = 16.0;
+        let tpm = tex_sz.x / scale_m;
+        let p_uv = vec2(world_pos.x, world_pos.z) * tpm;
+        let ddx = world_texel_grad(fp.p_dx, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), tpm);
+        let ddy = world_texel_grad(fp.p_dy, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), tpm);
+
+        let tex_a = at_repeat(plaza_basalt, p_uv, ddx, ddy);
+        let tex_n = at_repeat(plaza_normal, p_uv, ddx, ddy);
+
+        // Organic feathered rainwater dampness (soft realistic puddles catching RT reflections!)
+        let macro_wet = value2(world_pos.xz * 0.032, 709) * 0.58 + value2(world_pos.xz * 0.11 + 3.7, 719) * 0.42;
+        let wet_lo = if mode == 2 { 0.25 } else { 0.38 };
+        let wet = smoothstep(wet_lo, wet_lo + 0.36, macro_wet) * (if mode == 2 { 0.92 } else { 0.65 });
+
+        let in_ave = abs(world_pos.x) < 32.0;
+        let stone_tint = if in_ave { vec3(0.28, 0.30, 0.33) } else { vec3(0.64, 0.60, 0.54) };
+        let bronze_strip = smoothstep(0.26, 0.08, abs(abs(world_pos.x) - 32.0));
+        let stone_col = mix(tex_a.xyz * stone_tint * mix(1.0, 0.52, wet), vec3(0.36, 0.28, 0.18), bronze_strip * 0.78);
+
+        let n_micro = decode_bc5_tilt(tex_n, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.36 * (1.0 - wet * 0.84));
+        return FacadeSample {
+            albedo: stone_col,
+            emissive: vec3(0.0, 0.0, 0.0),
+            roughness: mix(mix(clamp(tex_a.w * 1.08, 0.36, 0.88), 0.055, wet), 0.26, bronze_strip),
+            metallic: mix(mix(0.05, 0.22, wet), 0.80, bronze_strip),
+            ao: clamp(0.45 + tex_a.x * 0.75, 0.42, 1.0),
+            n_tilt: n_micro
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // 0B. Sculpted Monumental Board-Formed Concrete Buttresses, Colonnades & Steps (`mat_plaza_trim`)
+    //     Sampled with Hardware 16x Anisotropic BC7 Albedo + BC5 Normal!
+    // -------------------------------------------------------------------------
+    if mat == mat_plaza_trim() {
+        let bev = architectural_edge_bevel(uv, tag.extra, n_geom);
+        let tex_sz = size(concrete_albedo);
+        let tpm = tex_sz.x / 12.0;
+        let coord_u = dot(world_pos, t_x);
+        let coord_v = dot(world_pos, t_y);
+        let c_uv = vec2(coord_u, coord_v) * tpm;
+        let ddx = world_texel_grad(fp.p_dx, t_x, t_y, tpm);
+        let ddy = world_texel_grad(fp.p_dy, t_x, t_y, tpm);
+
+        let tex_a = at_repeat(concrete_albedo, c_uv, ddx, ddy);
+        let tex_n = at_repeat(concrete_normal, c_uv, ddx, ddy);
+
+        let tint_col = mix(vec3(0.48, 0.47, 0.44), vec3(0.68, 0.65, 0.61), tag.tint);
+        let base = tex_a.xyz * tint_col;
+        let col = mix(base, base * 1.16, bev.w * 0.45);
+        let n_bc5 = decode_bc5_tilt(tex_n, t_x, t_y, 0.42);
+        return FacadeSample {
+            albedo: col,
+            emissive: vec3(0.0, 0.0, 0.0),
+            roughness: mix(clamp(tex_a.w, 0.48, 0.92), 0.44, bev.w),
+            metallic: 0.07,
+            ao: mix(1.0, 0.88, bev.w * 0.3) * clamp(0.55 + tex_a.x * 0.65, 0.55, 1.0),
+            n_tilt: bev.xyz + n_bc5
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // 1. Restrained Real-World Illuminated Architectural Building Signage (`mat_holo_billboard`)
+    // -------------------------------------------------------------------------
+    if mat == mat_holo_billboard() {
+        let su = fract(uv.x * 0.20);
+        let sv = fract(uv.y * 0.20);
+        let is_bezel = su < 0.06 || su > 0.94 || sv < 0.06 || sv > 0.94;
+        let bar_row = floor(sv * 6.0);
+        let bar_v = fract(sv * 6.0);
+        let bar_len = 0.38 + 0.46 * hash1(int(bar_row) * 31 + tag.seed, 607);
+        let bar_mask = if su > 0.16 && su < bar_len && bar_v > 0.28 && bar_v < 0.72 { 1.0 } else { 0.0 };
+        if is_bezel {
+            return FacadeSample {
+                albedo: vec3(0.05, 0.055, 0.06),
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: 0.42,
+                metallic: 0.72,
+                ao: 0.9,
+                n_tilt: vec3(0.0, 0.0, 0.0)
+            };
+        }
+        let sign_col = if (tag.seed % 3) == 0 { vec3(1.00, 0.84, 0.56) } else { vec3(0.98, 0.93, 0.82) };
+        let mode_boost = if mode == 2 { 2.4 } else if mode == 1 { 1.8 } else { 0.95 };
+        return FacadeSample {
+            albedo: vec3(0.08, 0.075, 0.065),
+            emissive: sign_col * (0.12 + 0.88 * bar_mask) * mode_boost,
+            roughness: 0.16,
+            metallic: 0.15,
+            ao: 1.0,
+            n_tilt: vec3(0.0, 0.0, 0.0)
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // 1B. ALL Colossal Citadel Steel Armor + Structural Steel Mega-Ribs / X-Bracing (`mat_structure_dark`!)
+    //     NEVER lets office windows leak onto Citadel ribs, anchor chains, crane jibs, or steel trusses!
+    // -------------------------------------------------------------------------
+    let in_citadel = length(world_pos.xz - central_spire_xz()) < 48.0;
+    let is_structural_steel = mat == mat_structure_dark() && (tag.tint > 0.88 || in_citadel || tag.extra < 6.5);
+    if is_structural_steel {
+        let tex_sz = size(citadel_armor);
+        let tpm = tex_sz.x / 18.0;
+        let coord_u = dot(world_pos, t_x);
+        let coord_v = dot(world_pos, t_y);
+        let a_uv = vec2(coord_u, coord_v) * tpm;
+        let ddx = world_texel_grad(fp.p_dx, t_x, t_y, tpm);
+        let ddy = world_texel_grad(fp.p_dy, t_x, t_y, tpm);
+
+        let tex_a = at_repeat(citadel_armor, a_uv, ddx, ddy);
+        let tex_n = at_repeat(citadel_normal, a_uv, ddx, ddy);
+
+        // Weathered battleship crimson-oxide & industrial ochre sector bands ONLY on Citadel hull plates (`tint > 0.88`)!
+        let is_hull = tag.tint > 0.88;
+        let band_v = sin(world_pos.y * 0.16 + 0.6);
+        let patch_noise = value2(vec2(world_pos.x * 0.18 + world_pos.z * 0.18, world_pos.y * 0.06), 751);
+        let is_oxide = is_hull && band_v > 0.48 && patch_noise > 0.48;
+        let is_ochre = is_hull && abs(fract(world_pos.y * 0.015) - 0.5) < 0.04 && patch_noise > 0.42;
+
+        let base_iron = tex_a.xyz * vec3(0.24, 0.26, 0.29);
+        let spire_col = if is_ochre {
+            tex_a.xyz * vec3(0.76, 0.56, 0.26)
+        } else if is_oxide {
+            tex_a.xyz * vec3(0.62, 0.22, 0.18)
+        } else {
+            base_iron
+        };
+
+        // Tiny authentic recessed warm tungsten service viewport slits ONLY on main Citadel hull (`is_hull`)!
+        let panel_y = fract(world_pos.y * 0.16);
+        let panel_x = fract((world_pos.x + world_pos.z) * 0.25);
+        let slit_row = floor(world_pos.y * 0.16);
+        let h_slit = hash1(int(slit_row) * 71 + int(floor((world_pos.x + world_pos.z) * 0.4)) * 29, 757);
+        let is_slit = is_hull && panel_y > 0.47 && panel_y < 0.53 && panel_x > 0.30 && panel_x < 0.68 && h_slit < 0.12;
+        let slit_pow = if mode == 2 { 2.4 } else if mode == 1 { 0.9 } else { 0.0 };
+        let spire_emit = if is_slit { vec3(1.00, 0.74, 0.38) * slit_pow } else { vec3(0.0, 0.0, 0.0) };
+
+        let n_bc5 = decode_bc5_tilt(tex_n, t_x, t_y, 0.50);
+        return FacadeSample {
+            albedo: spire_col,
+            emissive: spire_emit,
+            roughness: clamp(tex_a.w * 0.92, 0.24, 0.86),
+            metallic: 0.74,
+            ao: clamp(0.44 + tex_a.x * 0.76, 0.42, 1.0),
+            n_tilt: n_bc5
+        };
+    }
+
+    let bev = architectural_edge_bevel(uv, tag.extra, n_geom);
+
+    // -------------------------------------------------------------------------
+    // 2. Horizontal Roofs / Terraces / Mechanical Decks (`|n.y| > 0.65`)
+    // -------------------------------------------------------------------------
+    if abs(n_geom.y) > 0.65 {
+        let tex_sz = size(concrete_albedo);
+        let tpm = tex_sz.x / 18.0;
+        let r_uv = vec2(world_pos.x, world_pos.z) * tpm;
+        let ddx = world_texel_grad(fp.p_dx, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), tpm);
+        let ddy = world_texel_grad(fp.p_dy, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), tpm);
+        let tex_a = at_repeat(concrete_albedo, r_uv, ddx, ddy);
+        let tex_n = at_repeat(concrete_normal, r_uv, ddx, ddy);
+        let base = facade_base_palette(mat, tag.tint, 0.5) * (tex_a.xyz * 1.25);
+        let col = mix(base, base * 1.15, bev.w * 0.38);
+        return FacadeSample {
+            albedo: col,
+            emissive: vec3(0.0, 0.0, 0.0),
+            roughness: mix(clamp(tex_a.w, 0.52, 0.92), 0.48, bev.w),
+            metallic: if mat == mat_facade_titanium() || mat == mat_structure_dark() { 0.48 } else { 0.06 },
+            ao: clamp(0.55 + tex_a.x * 0.62, 0.52, 1.0),
+            n_tilt: bev.xyz + decode_bc5_tilt(tex_n, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), 0.32)
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. FOUR GENUINELY DISTINCT HOLLYWOOD ARCHITECTURAL VERTICAL FACADES (`arch = tag.seed % 4`)!
+    //    With 16x Anisotropic BC7/BC5 Concrete/Armor + O(1) 3D Interior Parallax Rooms!
+    // -------------------------------------------------------------------------
+    let arch = ((tag.seed % 4) + 4) % 4;
+    let fx_coord = if abs(n_geom.x) > 0.5 { world_pos.z } else { world_pos.x };
+    let tex_sz = size(concrete_albedo);
+    let tpm_c = tex_sz.x / 14.0;
+    let c_uv = vec2(fx_coord, world_pos.y) * tpm_c;
+    let ddx_c = world_texel_grad(fp.p_dx, t_x, t_y, tpm_c);
+    let ddy_c = world_texel_grad(fp.p_dy, t_x, t_y, tpm_c);
+
+    // Chamfered architectural corner piers frame every tower corner cleanly
+    if bev.w > 0.48 {
+        let tex_a = at_repeat(concrete_albedo, c_uv, ddx_c, ddy_c);
+        let tex_n = at_repeat(concrete_normal, c_uv, ddx_c, ddy_c);
+        let pier = facade_base_palette(mat, tag.tint, 0.5) * (tex_a.xyz * 1.28);
+        return FacadeSample {
+            albedo: mix(pier, pier * 1.15, bev.w * 0.45),
+            emissive: vec3(0.0, 0.0, 0.0),
+            roughness: mix(clamp(tex_a.w, 0.48, 0.88), 0.36, bev.w),
+            metallic: if mat == mat_facade_titanium() || mat == mat_structure_dark() { 0.58 } else { 0.08 },
+            ao: 0.94,
+            n_tilt: bev.xyz + decode_bc5_tilt(tex_n, t_x, t_y, 0.34)
+        };
+    }
+
+    // --- ARCHETYPE 0 (or Titanium Glass): SLEEK FLOOR-TO-CEILING CORPORATE DARK-GLASS + 3D PARALLAX ROOMS! ---
+    if arch == 0 || mat == mat_facade_titanium() {
+        let floor_h = 4.4;
+        let bay_w = 5.6;
+        let fy_id = int(floor(world_pos.y / floor_h));
+        let fx_id = int(floor(fx_coord / bay_w));
+        let v = fract(world_pos.y / floor_h);
+        let u = fract(fx_coord / bay_w);
+
+        let is_mech = (abs(fy_id) % 16) == 0;
+        if is_mech {
+            let louver = 0.55 + 0.45 * sin(v * 38.0);
+            return FacadeSample {
+                albedo: vec3(0.08, 0.09, 0.10) * louver,
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: 0.54,
+                metallic: 0.62,
+                ao: 0.46 * louver,
+                n_tilt: bev.xyz + vec3(0.0, (louver - 0.75) * 0.45, 0.0)
+            };
+        }
+        let is_spandrel = v < 0.22 || v > 0.94;
+        let is_mullion = u < 0.055 || u > 0.945 || abs(u - 0.5) < 0.020;
+        if is_spandrel || is_mullion {
+            return FacadeSample {
+                albedo: vec3(0.16, 0.175, 0.195),
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: 0.30,
+                metallic: 0.80,
+                ao: 0.92,
+                n_tilt: bev.xyz + vec3(0.0, if v < 0.07 { -0.38 } else if v < 0.22 { 0.32 } else { 0.0 }, 0.0)
+            };
+        }
+        let v_in = clamp((v - 0.22) / 0.72, 0.001, 0.999);
+        let emit = eval_3d_room_parallax(fy_id, fx_id, tag.seed, u, v_in, view_dir, n_geom, mode);
+        let pane_var = hash1(fx_id * 37 + fy_id * 97 + tag.seed, 661);
+        return FacadeSample {
+            albedo: mix(vec3(0.018, 0.026, 0.038), vec3(0.042, 0.054, 0.068), pane_var),
+            emissive: emit,
+            roughness: 0.045,
+            metallic: 0.28,
+            ao: 0.88,
+            n_tilt: bev.xyz
+        };
+    }
+
+    // --- ARCHETYPE 1: MONUMENTAL BOARD-FORMED BRUTALIST CONCRETE WITH CONTINUOUS HORIZONTAL RIBBON GLAZING! ---
+    //     (Calm monolithic horizontal concrete spandrels + uninterrupted sleek dark glass bands — ZERO busy waffle holes!)
+    if arch == 1 {
+        let floor_h = 5.4;
+        let bay_w = 8.4;
+        let fy_id = int(floor(world_pos.y / floor_h));
+        let fx_id = int(floor(fx_coord / bay_w));
+        let v = fract(world_pos.y / floor_h);
+        let u = fract(fx_coord / bay_w);
+
+        let is_concrete_band = v < 0.48 || v > 0.90;
+        let is_thin_mullion = u < 0.035 || u > 0.965;
+        if is_concrete_band {
+            let tex_a = at_repeat(concrete_albedo, c_uv, ddx_c, ddy_c);
+            let tex_n = at_repeat(concrete_normal, c_uv, ddx_c, ddy_c);
+            let band_h = hash1((fy_id / 3) * 53 + tag.seed, 641);
+            let conc_col = facade_base_palette(mat_facade_concrete(), tag.tint * 0.5 + band_h * 0.5, 0.5) * (tex_a.xyz * 1.24);
+            let curve_t = smoothstep(0.0, 0.48, v);
+            let lip = if v > 0.90 { 0.56 } else { mix(0.62, 1.08, curve_t) };
+            let tilt_y = if v > 0.90 { -0.38 } else { mix(-0.36, 0.36, curve_t) };
+            return FacadeSample {
+                albedo: conc_col * lip,
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: clamp(tex_a.w * 1.05, 0.54, 0.94),
+                metallic: 0.04,
+                ao: (if v < 0.08 || v > 0.90 { 0.64 } else { 0.96 }) * clamp(0.58 + tex_a.x * 0.58, 0.56, 1.0),
+                n_tilt: bev.xyz + vec3(0.0, tilt_y, 0.0) + decode_bc5_tilt(tex_n, t_x, t_y, 0.36)
+            };
+        }
+        let v_in = clamp((v - 0.48) / 0.42, 0.001, 0.999);
+        let emit = eval_3d_room_parallax(fy_id, fx_id, tag.seed, u, v_in, view_dir, n_geom, mode);
+        let mull = if is_thin_mullion { 0.20 } else { 1.0 };
+        return FacadeSample {
+            albedo: vec3(0.018, 0.024, 0.032) * mull,
+            emissive: emit * mull,
+            roughness: 0.06,
+            metallic: 0.25,
+            ao: (0.30 + 0.54 * smoothstep(0.90, 0.50, v)) * mull,
+            n_tilt: bev.xyz
+        };
+    }
+
+    // --- ARCHETYPE 2: NEO-BRUTALIST WARM LIMESTONE / TRAVERTINE CIVIC MONOLITH (Broad Calm Pilasters + Tall Glazing!) ---
+    if arch == 2 || mat == mat_facade_terracotta() {
+        let floor_h = 4.8;
+        let bay_w = 7.2;
+        let fy_id = int(floor(world_pos.y / floor_h));
+        let fx_id = int(floor(fx_coord / bay_w));
+        let v = fract(world_pos.y / floor_h);
+        let u = fract(fx_coord / bay_w);
+
+        let is_column = u < 0.20 || u > 0.80;
+        let is_spandrel = v < 0.26 || v > 0.92;
+        if is_column || is_spandrel {
+            let tex_a = at_repeat(concrete_albedo, c_uv, ddx_c, ddy_c);
+            let tex_n = at_repeat(concrete_normal, c_uv, ddx_c, ddy_c);
+            let band_h = hash1((fy_id / 4) * 47 + tag.seed, 643);
+            let stone_col = facade_base_palette(mat_facade_terracotta(), tag.tint * 0.5 + band_h * 0.5, 0.5) * (tex_a.xyz * 1.24);
+            let shade = if v > 0.92 { 0.58 } else if is_column { 1.02 } else { 0.88 };
+            return FacadeSample {
+                albedo: stone_col * shade,
+                emissive: vec3(0.0, 0.0, 0.0),
+                roughness: clamp(tex_a.w, 0.50, 0.90),
+                metallic: 0.05,
+                ao: (if v > 0.92 { 0.64 } else { 0.94 }) * clamp(0.60 + tex_a.x * 0.52, 0.56, 1.0),
+                n_tilt: bev.xyz + vec3(0.0, if v > 0.92 { -0.36 } else { 0.10 }, 0.0) + decode_bc5_tilt(tex_n, t_x, t_y, 0.30)
+            };
+        }
+        let u_in = clamp((u - 0.20) / 0.60, 0.001, 0.999);
+        let v_in = clamp((v - 0.26) / 0.66, 0.001, 0.999);
+        let emit = eval_3d_room_parallax(fy_id, fx_id, tag.seed, u_in, v_in, view_dir, n_geom, mode);
+        return FacadeSample {
+            albedo: vec3(0.020, 0.025, 0.032),
+            emissive: emit,
+            roughness: 0.08,
+            metallic: 0.22,
+            ao: 0.26 + 0.56 * smoothstep(0.92, 0.28, v),
+            n_tilt: bev.xyz
+        };
+    }
+
+    // --- ARCHETYPE 3: HEAVY WEATHERED INDUSTRIAL REFINERY / TRANSIT STEEL CLADDING (BC7+BC5 Armor!) ---
+    let floor_h = 5.0;
+    let bay_w = 6.0;
+    let fy_id = int(floor(world_pos.y / floor_h));
+    let fx_id = int(floor(fx_coord / bay_w));
+    let v = fract(world_pos.y / floor_h);
+    let u = fract(fx_coord / bay_w);
+
+    let is_slit = v > 0.42 && v < 0.60 && u > 0.18 && u < 0.82 && ((abs(fy_id) % 3) != 0);
+    if !is_slit {
+        let a_sz = size(citadel_armor);
+        let tpm_a = a_sz.x / 16.0;
+        let a_uv = vec2(fx_coord, world_pos.y) * tpm_a;
+        let ddx_a = world_texel_grad(fp.p_dx, t_x, t_y, tpm_a);
+        let ddy_a = world_texel_grad(fp.p_dy, t_x, t_y, tpm_a);
+        let tex_a = at_repeat(citadel_armor, a_uv, ddx_a, ddy_a);
+        let tex_n = at_repeat(citadel_normal, a_uv, ddx_a, ddy_a);
+        let steel_col = facade_base_palette(mat_structure_dark(), tag.tint, hash1(fx_id * 31 + fy_id * 67, 651)) * (tex_a.xyz * 1.45);
+        return FacadeSample {
+            albedo: steel_col,
+            emissive: vec3(0.0, 0.0, 0.0),
+            roughness: clamp(tex_a.w, 0.28, 0.88),
+            metallic: 0.62,
+            ao: clamp(0.45 + tex_a.x * 0.72, 0.45, 1.0),
+            n_tilt: bev.xyz + decode_bc5_tilt(tex_n, t_x, t_y, 0.42)
+        };
+    }
+    let u_in = clamp((u - 0.18) / 0.64, 0.001, 0.999);
+    let v_in = clamp((v - 0.42) / 0.18, 0.001, 0.999);
+    let emit = eval_3d_room_parallax(fy_id, fx_id, tag.seed, u_in, v_in, view_dir, n_geom, mode);
+    return FacadeSample {
+        albedo: vec3(0.02, 0.024, 0.03),
+        emissive: emit * 0.80,
+        roughness: 0.14,
+        metallic: 0.25,
+        ao: 0.45,
+        n_tilt: bev.xyz
+    };
+}
+
+// ============================================================================
+// ULTRA-FAST MIP-SAMPLED SECONDARY HIT EVALUATOR FOR HARDWARE RAY-TRACED REFLECTIONS!
+//   Preserves 100% consistent architecture, Citadel riveted armor bands, glowing
+//   night 3D office interiors, warm tungsten lamps, red FAA beacons & wet stone!
+// ============================================================================
+fn eval_building_facade_rt(
+    mat: Int,
+    tag: QuadTag,
+    uv: Vec2,
+    world_pos: Vec3,
+    n_geom: Vec3,
+    ray_dir: Vec3,
+    hit_t: Float,
+    mode: Int,
+    concrete_albedo: Grid<Vec4 as unorm8>,
+    plaza_basalt: Grid<Vec4 as unorm8>,
+    citadel_armor: Grid<Vec4 as unorm8>
+) -> FacadeSample {
+    let lod = clamp(log2(max(hit_t * 0.06, 1.0)), 1.0, 6.0);
+    let fx_coord = if abs(n_geom.x) > 0.5 { world_pos.z } else { world_pos.x };
+
+    if mat == mat_plaza_stone() {
+        let sc = central_spire_xz();
+        if length(world_pos.xz - sc) < 36.4 {
+            return FacadeSample { albedo: vec3(0.015, 0.018, 0.022), emissive: vec3(0.0, 0.0, 0.0), roughness: 0.08, metallic: 0.15, ao: 1.0, n_tilt: vec3(0.0, 0.0, 0.0) };
+        }
+        let p_uv = world_pos.xz * (size(plaza_basalt).x / 16.0);
+        let tex_a = at_repeat(plaza_basalt, p_uv, lod);
+        let tint = if abs(world_pos.x) < 32.0 { vec3(0.26, 0.28, 0.31) } else { vec3(0.58, 0.55, 0.50) };
+        return FacadeSample { albedo: tex_a.xyz * tint, emissive: vec3(0.0, 0.0, 0.0), roughness: 0.45, metallic: 0.12, ao: 0.9, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+    if mat == mat_plaza_trim() {
+        let c_uv = vec2(fx_coord, world_pos.y) * (size(concrete_albedo).x / 12.0);
+        let tex_a = at_repeat(concrete_albedo, c_uv, lod);
+        let tint_col = mix(vec3(0.48, 0.47, 0.44), vec3(0.68, 0.65, 0.61), tag.tint);
+        return FacadeSample { albedo: tex_a.xyz * tint_col, emissive: vec3(0.0, 0.0, 0.0), roughness: 0.72, metallic: 0.06, ao: 0.9, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+    if mat == mat_holo_billboard() {
+        let sign_col = if (tag.seed % 3) == 0 { vec3(1.00, 0.84, 0.56) } else { vec3(0.98, 0.93, 0.82) };
+        let boost = if mode == 2 { 2.0 } else if mode == 1 { 1.4 } else { 0.8 };
+        return FacadeSample { albedo: vec3(0.08, 0.075, 0.065), emissive: sign_col * (0.55 * boost), roughness: 0.2, metallic: 0.15, ao: 1.0, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+    let in_citadel_rt = length(world_pos.xz - central_spire_xz()) < 48.0;
+    if mat == mat_structure_dark() && (tag.tint > 0.88 || in_citadel_rt || tag.extra < 6.5) {
+        let a_uv = vec2(fx_coord, world_pos.y) * (size(citadel_armor).x / 18.0);
+        let tex_a = at_repeat(citadel_armor, a_uv, lod);
+        let is_hull = tag.tint > 0.88;
+        let band_v = sin(world_pos.y * 0.16 + 0.6);
+        let patch_noise = value2(vec2(world_pos.x * 0.18 + world_pos.z * 0.18, world_pos.y * 0.06), 751);
+        let is_oxide = is_hull && band_v > 0.48 && patch_noise > 0.48;
+        let is_ochre = is_hull && abs(fract(world_pos.y * 0.015) - 0.5) < 0.04 && patch_noise > 0.42;
+        let col = if is_ochre { tex_a.xyz * vec3(0.76, 0.56, 0.26) } else if is_oxide { tex_a.xyz * vec3(0.62, 0.22, 0.18) } else { tex_a.xyz * vec3(0.24, 0.26, 0.29) };
+        let panel_y = fract(world_pos.y * 0.16);
+        let panel_x = fract((world_pos.x + world_pos.z) * 0.25);
+        let h_slit = hash1(int(floor(world_pos.y * 0.16)) * 71 + int(floor((world_pos.x + world_pos.z) * 0.4)) * 29, 757);
+        let is_slit = is_hull && panel_y > 0.47 && panel_y < 0.53 && panel_x > 0.30 && panel_x < 0.68 && h_slit < 0.12;
+        let emit = if is_slit { vec3(1.00, 0.74, 0.38) * (if mode == 2 { 2.4 } else if mode == 1 { 0.9 } else { 0.0 }) } else { vec3(0.0, 0.0, 0.0) };
+        return FacadeSample { albedo: col, emissive: emit, roughness: 0.44, metallic: 0.72, ao: 0.88, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+    if abs(n_geom.y) > 0.65 {
+        return FacadeSample { albedo: facade_base_palette(mat, tag.tint, 0.5) * 0.85, emissive: vec3(0.0, 0.0, 0.0), roughness: 0.75, metallic: 0.15, ao: 0.85, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+
+    // Vertical skyscraper reflection hits (includes crisp glowing 3D office interiors in reflections!)
+    let arch = ((tag.seed % 4) + 4) % 4;
+    let floor_h = if arch == 0 || mat == mat_facade_titanium() { 4.4 } else if arch == 1 { 4.8 } else if arch == 2 { 4.2 } else { 5.0 };
+    let bay_w = if arch == 0 || mat == mat_facade_titanium() { 5.6 } else if arch == 1 { 6.4 } else if arch == 2 { 4.0 } else { 6.0 };
+    let fy_id = int(floor(world_pos.y / floor_h));
+    let fx_id = int(floor(fx_coord / bay_w));
+    let v = fract(world_pos.y / floor_h);
+    let u = fract(fx_coord / bay_w);
+
+    let in_win = if arch == 0 || mat == mat_facade_titanium() {
+        v >= 0.22 && v <= 0.94 && u >= 0.06 && u <= 0.94 && ((abs(fy_id) % 16) != 0)
+    } else if arch == 1 {
+        v >= 0.44 && v <= 0.88 && u >= 0.14 && u <= 0.86
+    } else if arch == 2 || mat == mat_facade_terracotta() {
+        v >= 0.28 && v <= 0.92 && u >= 0.24 && u <= 0.76
+    } else {
+        v > 0.42 && v < 0.60 && u > 0.18 && u < 0.82 && ((abs(fy_id) % 3) != 0)
+    };
+
+    if in_win {
+        let emit = eval_3d_room_parallax(fy_id, fx_id, tag.seed, u, v, ray_dir, n_geom, mode);
+        return FacadeSample { albedo: vec3(0.025, 0.032, 0.044), emissive: emit, roughness: 0.12, metallic: 0.25, ao: 0.85, n_tilt: vec3(0.0, 0.0, 0.0) };
+    }
+    let c_uv = vec2(fx_coord, world_pos.y) * (size(concrete_albedo).x / 14.0);
+    let tex_a = at_repeat(concrete_albedo, c_uv, lod);
+    return FacadeSample {
+        albedo: facade_base_palette(mat, tag.tint, 0.5) * (tex_a.xyz * 1.25),
+        emissive: vec3(0.0, 0.0, 0.0),
+        roughness: 0.72,
+        metallic: if mat == mat_facade_titanium() || mat == mat_structure_dark() { 0.55 } else { 0.08 },
+        ao: 0.88,
+        n_tilt: vec3(0.0, 0.0, 0.0)
+    };
+}

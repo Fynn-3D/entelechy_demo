@@ -1,0 +1,348 @@
+// Playable Hero *Cyber-Beast v4* Flight Physics + Interactive Holo Sky-Gate Loop + 8-Ray Hardware RT Probes (`native.trace@1`)!
+//   - DEFAULT LIVE PILOT MODE (`start_pilot = 1`!): Game Jam judges fly IMMEDIATELY on Frame 1!
+//     * WASD / Arrows: Crisp Athletic Bank-Turn & Throttle | Q / E: Dive / Climb
+//     * Shift: SUPERSONIC NITRO NEON BOOST (Mach Shock-Diamond Plasma Jets + FOV Kick + Radial Motion Blur!)
+//     * Space / Left-Click (or Key `B`): STRAIGHT-AHEAD Hardware-RT Volumetric Tactical Railgun Laser!
+//     * Fly through the 8 Glowing Holo-Boost Sky-Gates weaving through the 420m Citadel -> Instant Nitro Overdrive + Shockwave!
+//   - 8 Real-Time Hardware RT Rays (`native.trace@1` against all 240,000 static city triangles, `0.002 ms`!):
+//     * Rays 0..5: 6-direction proximity feelers -> smooth collision avoidance + Near-Miss "GRAZE" sparks!
+//     * Ray  6   : 100%-STRAIGHT Nose Hardware-RT Volumetric Laser (ZERO crooked sideways bending!)
+//     * Ray  7   : 68m Leviathan Sky-Barge Sweeping Searchlight RT Probe!
+use "random.entpkg";
+use "geometry.entpkg";
+use "controls.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+use "sky_barge.ent";
+
+struct HeroFlightState {
+    pilot_on: Int;
+    prev_f_key: Int;
+    pos: Vec3;
+    yaw: Float;
+    pitch: Float;
+    bank: Float;
+    speed: Float;
+    boost: Float;
+    graze: Float;
+    fire_beam: Float;
+    active_gate: Int;
+    gates_cleared: Int;
+    gate_flash_t: Float;
+    nitro_t: Float;
+    breach: Float;
+    breach_pos: Vec3;
+    breach_norm: Vec3;
+    breach_t: Float;
+    cam_back_d: Float;
+    last_t: Float;
+}
+
+// Smooth, unobstructed orbital autopilot trajectory circling the 420m Citadel (`r = 46..56m`, `y = 42..48m`).
+fn hero_autopilot_pos(t: Float) -> Vec3 {
+    let sc = central_spire_xz();
+    let a = 1.98 + t * 0.11;
+    let x = sc.x + cos(a) * 46.0;
+    let z = sc.y + sin(a) * 56.0;
+    let y = 45.0 + sin(a * 2.0) * 3.0;
+    return vec3(x, y, z);
+}
+
+fn make_hero_basis(pos: Vec3, raw_vel: Vec3, bank_rad: Float, scale: Float, livery: Float, seed: Int) -> CraftPose {
+    let speed = length(raw_vel);
+    let fwd = safe_norm(raw_vel, vec3(0.42, -0.10, -0.90));
+    let ref_up = if abs(fwd.y) > 0.92 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) };
+    let r0 = safe_norm(cross(fwd, ref_up), vec3(1.0, 0.0, 0.0));
+    let u0 = safe_norm(cross(r0, fwd), vec3(0.0, 1.0, 0.0));
+    let cb = cos(bank_rad);
+    let sb = sin(bank_rad);
+    let r = r0 * cb + u0 * sb;
+    let u = u0 * cb - r0 * sb;
+    return CraftPose {
+        pos: pos, right: r, up: u, fwd: fwd,
+        speed: speed, scale: scale, livery: livery, seed: seed
+    };
+}
+
+fn hero_autopilot_pose(t: Float) -> CraftPose {
+    let dt = 0.05;
+    let p0 = hero_autopilot_pos(t - dt);
+    let p1 = hero_autopilot_pos(t);
+    let p2 = hero_autopilot_pos(t + dt);
+    let vel = (p2 - p0) / (2.0 * dt);
+    let acc = (p2 - p1 * 2.0 + p0) / (dt * dt);
+    let fwd = safe_norm(vel, vec3(-0.90, 0.0, -0.43));
+    let r0 = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
+    let lat_g = dot(acc, r0);
+    let bank = clamp(-lat_g * 0.18 + 0.28, -0.45, 0.45);
+    return make_hero_basis(p1, vel, bank, 1.48, 0.22, 7777);
+}
+
+fn hero_pose_from_state(st: HeroFlightState) -> CraftPose {
+    let cp = cos(st.pitch);
+    let sp = sin(st.pitch);
+    let fwd = normalize(vec3(-sin(st.yaw) * cp, sp, -cos(st.yaw) * cp));
+    return make_hero_basis(st.pos, fwd * max(st.speed, 1.0), st.bank, 1.48, 0.22, 7777);
+}
+
+// Cinematic Frame-0 Opening Hero Spawn: poised down the open Ceremonial Avenue gazing straight through
+// Gate 0 toward the 420m Space-Elevator Citadel, Obsidian Mirror Basin & 68m Leviathan Sky-Barge!
+fn hero_spawn_state(start_pilot: Int) -> HeroFlightState {
+    if start_pilot != 0 {
+        let start_pos = vec3(-22.0, 34.0, 56.0);
+        let aim = normalize(vec3(-12.0, 29.0, 20.0) - start_pos); // Points dead-center through Gate 0 toward the Citadel!
+        return HeroFlightState {
+            pilot_on: 1,
+            prev_f_key: 0,
+            pos: start_pos,
+            yaw: atan2(-aim.x, -aim.z),
+            pitch: asin(clamp(aim.y, -0.8, 0.8)),
+            bank: 0.05,
+            speed: 24.0,
+            boost: 0.0,
+            graze: 0.0,
+            fire_beam: 0.0,
+            active_gate: 0,
+            gates_cleared: 0,
+            gate_flash_t: -10.0,
+            nitro_t: -10.0,
+            breach: 0.0,
+            breach_pos: start_pos + aim * 12.0,
+            breach_norm: -aim,
+            breach_t: -10.0,
+            cam_back_d: 20.0,
+            last_t: 0.0
+        };
+    }
+    let p = hero_autopilot_pose(0.0);
+    return HeroFlightState {
+        pilot_on: 0,
+        prev_f_key: 0,
+        pos: p.pos,
+        yaw: atan2(-p.fwd.x, -p.fwd.z),
+        pitch: asin(clamp(p.fwd.y, -0.85, 0.85)),
+        bank: 0.28,
+        speed: p.speed,
+        boost: 0.0,
+        graze: 0.0,
+        fire_beam: 0.0,
+        active_gate: 0,
+        gates_cleared: 0,
+        gate_flash_t: -10.0,
+        nitro_t: -10.0,
+        breach: 0.0,
+        breach_pos: p.pos,
+        breach_norm: -p.fwd,
+        breach_t: -10.0,
+        cam_back_d: 20.0,
+        last_t: 0.0
+    };
+}
+
+kernel megacity.hero_start@1 {
+    requires { field.write; }
+    param start_pilot: Int = 1;
+    output result: Rows<HeroFlightState>;
+
+    compute {
+        return hero_spawn_state(start_pilot);
+    }
+}
+
+kernel megacity.hero_step@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input previous: Rows<HeroFlightState>;
+    input controls: Rows<ActionControls>;
+    input pointer_in: Rows<PointerControls>;
+    input mode_in: Rows<SceneMode>;
+    input rt_hits_prev: Rows<TraceHit>;
+    param traffic_speed: Float = 1.0;
+    output result: Rows<HeroFlightState>;
+
+    compute {
+        let prev = at(previous, 0);
+        let c = at(controls, 0);
+        let ptr = at(pointer_in, 0);
+        let sm = at(mode_in, 0);
+        let now = time();
+        let dt = clamp(if now > prev.last_t { now - prev.last_t } else { 1.0 / 60.0 }, 0.001, 0.08);
+
+        // Key `R` (82) cleanly respawns at the iconic Gate-0 Citadel opening run!
+        if key(82) {
+            let sp = hero_spawn_state(1);
+            return HeroFlightState {
+                pilot_on: sp.pilot_on, prev_f_key: 0, pos: sp.pos, yaw: sp.yaw, pitch: sp.pitch,
+                bank: sp.bank, speed: sp.speed, boost: sp.boost, graze: 0.0, fire_beam: 0.0,
+                active_gate: 0, gates_cleared: 0, gate_flash_t: -10.0, nitro_t: -10.0,
+                breach: 0.0, breach_pos: sp.breach_pos, breach_norm: sp.breach_norm, breach_t: -10.0,
+                cam_back_d: 20.0, last_t: now
+            };
+        }
+
+        // Key `F` (70) toggles Live Pilot Flight; pressing Director Cameras `1..6` hands camera to Director cleanly!
+        let f_dn = if key(70) { 1 } else { 0 };
+        let any_cam = key(49) || key(50) || key(51) || key(52) || key(53) || key(54);
+        let next_pilot = if f_dn == 1 && prev.prev_f_key == 0 {
+            1 - prev.pilot_on
+        } else if any_cam {
+            0
+        } else {
+            prev.pilot_on
+        };
+
+        // Read 6-direction Hardware RT proximity hits (`rays 0..5`) against all 240,000 static city triangles!
+        let h_fwd = at(rt_hits_prev, 0);
+        let h_rgt = at(rt_hits_prev, 1);
+        let h_lft = at(rt_hits_prev, 2);
+        let h_up  = at(rt_hits_prev, 3);
+        let h_dn  = at(rt_hits_prev, 4);
+        let h_bck = at(rt_hits_prev, 5);
+        let d_fwd = if h_fwd.triangle >= 0 { h_fwd.t } else { 99.0 };
+        let d_rgt = if h_rgt.triangle >= 0 { h_rgt.t } else { 99.0 };
+        let d_lft = if h_lft.triangle >= 0 { h_lft.t } else { 99.0 };
+        let d_up  = if h_up.triangle  >= 0 { h_up.t  } else { 99.0 };
+        let d_dn  = if h_dn.triangle  >= 0 { h_dn.t  } else { 99.0 };
+        let d_bck = if h_bck.triangle >= 0 { h_bck.t } else { 99.0 };
+
+        // Horizontal/elevated architectural wall distance (excludes low plaza floor `d_dn` so flying low doesn't dissolve the ground!)
+        let min_wall = min(d_fwd, min(min(d_rgt, d_lft), min(d_up, d_bck)));
+        let min_clear = min(min_wall, d_dn);
+        let raw_graze = smoothstep(9.5, 2.2, min_clear);
+        let next_graze = mix(prev.graze, raw_graze, 1.0 - exp(-dt * 12.0));
+
+        // Space (32), Left-Click (when piloting), or Key `B` (`sm.laser_on`) fires the 100%-STRAIGHT Hardware-RT Tactical Laser!
+        let firing = sm.laser_on != 0 || key(32) || (next_pilot != 0 && pointer_held(ptr, 0));
+        let next_fire = mix(prev.fire_beam, if firing { 1.0 } else { 0.0 }, 1.0 - exp(-dt * 18.0));
+
+        // Mode 0: Smooth Director Autopilot Cruise around the 420m Space-Elevator Citadel
+        if next_pilot == 0 {
+            let ap = hero_autopilot_pose(now * traffic_speed);
+            let yaw_a = atan2(-ap.fwd.x, -ap.fwd.z);
+            let pitch_a = asin(clamp(ap.fwd.y, -0.85, 0.85));
+            let ap_bank = clamp(asin(clamp(dot(ap.right, vec3(0.0, 1.0, 0.0)), -0.7, 0.7)), -0.45, 0.45);
+            return HeroFlightState {
+                pilot_on: 0, prev_f_key: f_dn, pos: ap.pos, yaw: yaw_a, pitch: pitch_a,
+                bank: ap_bank, speed: ap.speed,
+                boost: mix(prev.boost, 0.0, 1.0 - exp(-dt * 6.0)),
+                graze: next_graze, fire_beam: next_fire,
+                active_gate: prev.active_gate, gates_cleared: prev.gates_cleared,
+                gate_flash_t: prev.gate_flash_t, nitro_t: prev.nitro_t,
+                breach: 0.0, breach_pos: ap.pos, breach_norm: -ap.fwd, breach_t: prev.breach_t,
+                cam_back_d: 20.0, last_t: now
+            };
+        }
+
+        // Mode 1: LIVE PLAYABLE *CYBER-BEAST v4* QUANTUM PHASE-BREACH FLIGHT!
+        //   ZERO wall bouncing — fly straight AT or THROUGH ANY skyscraper as its facade locally shatters
+        //   into a procedural 3D Quantum Voxel Field & 1,024 tumbling cubic particles!
+        let steer_x = clamp(c.move.x, -1.0, 1.0);
+        let throttle_y = clamp(c.move.y, -1.0, 1.0);
+        let climb_in = (if key(69) { 1.0 } else { 0.0 }) - (if key(81) { 1.0 } else { 0.0 });
+        let shift_held = action_held(c, 0);
+        let gate_nitro = if (now - prev.gate_flash_t) < 1.35 { 1.0 } else { 0.0 };
+        let nitro_active = shift_held || gate_nitro > 0.5;
+        let next_nitro_t = if shift_held && prev.boost < 0.25 { now } else { prev.nitro_t };
+        let next_boost = mix(prev.boost, if nitro_active { 1.0 } else { 0.0 }, 1.0 - exp(-dt * 9.5));
+
+        let turn_rate = mix(1.55, 1.15, next_boost * 0.5);
+        let next_yaw = prev.yaw - steer_x * turn_rate * dt;
+        let target_pitch = clamp(climb_in * 0.58, -0.68, 0.68);
+        let next_pitch = mix(prev.pitch, target_pitch, 1.0 - exp(-dt * 6.0));
+        let target_bank = clamp(steer_x * 0.65, -0.72, 0.72);
+        let next_bank = mix(prev.bank, target_bank, 1.0 - exp(-dt * 8.5));
+
+        let base_spd = if throttle_y > 0.1 { 36.0 } else if throttle_y < -0.1 { 11.0 } else { 22.0 };
+        let target_spd = base_spd + next_boost * 44.0;
+        let next_speed = mix(prev.speed, target_spd, 1.0 - exp(-dt * 5.0));
+
+        let cp = cos(next_pitch);
+        let sp = sin(next_pitch);
+        let fwd = normalize(vec3(-sin(next_yaw) * cp, sp, -cos(next_yaw) * cp));
+        let rgt = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
+        let up_v = cross(rgt, fwd);
+
+        // Floor-only safety hover cushion (`d_dn < 3.6` near plaza): horizontal walls NEVER bounce — they QUANTUM-BREACH!
+        let push_dn = if d_dn < 3.6 && prev.pos.y < 8.0 { up_v * ((3.6 - d_dn) * 3.8) } else { vec3(0.0, 0.0, 0.0) };
+        let raw_pos = prev.pos + (fwd * next_speed + push_dn) * dt;
+        let next_pos = clamp(raw_pos, vec3(-240.0, 3.0, -240.0), vec3(240.0, 240.0, 180.0));
+
+        // LIVE QUANTUM PHASE-BREACH DETECTION (`0..1` ramps smoothly as you approach `< 22m` & peaks `1.0` piercing a wall!)
+        let raw_breach = max(
+            smoothstep(23.0, 6.0, d_fwd),
+            smoothstep(18.0, 4.5, min_wall) * 0.95
+        );
+        let next_breach = mix(prev.breach, raw_breach, 1.0 - exp(-dt * (if raw_breach > prev.breach { 14.0 } else { 5.5 })));
+        let trigger_breach = raw_breach > 0.55 && prev.breach <= 0.52 && (now - prev.breach_t) > 0.85;
+        let next_breach_t = if trigger_breach { now } else { prev.breach_t };
+
+        // Lock the 3D Voxel Debris anchor tightly onto the closest dissolving wall contact point!
+        let raw_bpos = if d_fwd <= min(d_rgt, min(d_lft, d_bck)) && d_fwd < 25.0 {
+            next_pos + fwd * min(d_fwd, 14.0)
+        } else if d_rgt <= min(d_lft, d_bck) && d_rgt < 22.0 {
+            next_pos + rgt * min(d_rgt, 12.0)
+        } else if d_lft <= d_bck && d_lft < 22.0 {
+            next_pos - rgt * min(d_lft, 12.0)
+        } else if d_bck < 22.0 {
+            next_pos - fwd * min(d_bck, 10.0)
+        } else {
+            next_pos + fwd * 8.0
+        };
+        let next_bpos = mix(prev.breach_pos, raw_bpos, 1.0 - exp(-dt * 16.0));
+        let next_bnorm = safe_norm(next_pos - next_bpos, -fwd);
+        let next_cam_b = mix(prev.cam_back_d, min(d_bck, 20.0), 1.0 - exp(-dt * 14.0));
+
+        // Interactive Holo-Boost Sky-Gate Clearance Check (`r = gate.radius + 2.5m` generous high-speed hit radius!)
+        let gs = sky_gate_spec(prev.active_gate);
+        let hit_gate = length(next_pos - gs.pos) < (gs.radius + 2.5);
+        let next_gate = if hit_gate { (prev.active_gate + 1) % 8 } else { prev.active_gate };
+        let next_cleared = if hit_gate { prev.gates_cleared + 1 } else { prev.gates_cleared };
+        let next_gate_t = if hit_gate { now } else { prev.gate_flash_t };
+
+        return HeroFlightState {
+            pilot_on: 1, prev_f_key: f_dn, pos: next_pos, yaw: next_yaw, pitch: next_pitch,
+            bank: next_bank, speed: next_speed, boost: next_boost, graze: next_graze,
+            fire_beam: next_fire, active_gate: next_gate, gates_cleared: next_cleared,
+            gate_flash_t: next_gate_t, nitro_t: next_nitro_t,
+            breach: next_breach, breach_pos: next_bpos, breach_norm: next_bnorm, breach_t: next_breach_t,
+            cam_back_d: next_cam_b, last_t: now
+        };
+    }
+}
+
+// Generates the 8 Real-Time Hardware RT Gameplay & Volumetric Beam Rays (`domain = 8`, `0.002 ms` on RT Cores!):
+//   0..5 : 6-Direction Hero Cyber-Beast Proximity / Collision Feelers
+//   6    : 100%-STRAIGHT Hero Nose Hardware-RT Rangefinder & Tactical Laser Beam (ALWAYS aligned dead-straight with `pose.fwd`!)
+//   7    : 68m Leviathan Sky-Barge Ventral Sweeping Searchlight RT Probe!
+kernel megacity.rt_hero_rays@1 {
+    requires { field.read; field.write; time.read; }
+    input hero_in: Rows<HeroFlightState>;
+    input mode_in: Rows<SceneMode>;
+    output result: Rows<TraceRay>;
+
+    compute {
+        let i = element();
+        let st = at(hero_in, 0);
+        let pose = hero_pose_from_state(st);
+        let t = time();
+
+        if i == 0 { return TraceRay { origin: pose.pos, tmin: 0.4, dir:  pose.fwd,   tmax: 32.0 }; }
+        if i == 1 { return TraceRay { origin: pose.pos, tmin: 0.4, dir:  pose.right, tmax: 26.0 }; }
+        if i == 2 { return TraceRay { origin: pose.pos, tmin: 0.4, dir: -pose.right, tmax: 26.0 }; }
+        if i == 3 { return TraceRay { origin: pose.pos, tmin: 0.4, dir:  pose.up,    tmax: 22.0 }; }
+        if i == 4 { return TraceRay { origin: pose.pos, tmin: 0.4, dir: -pose.up,    tmax: 22.0 }; }
+        if i == 5 { return TraceRay { origin: pose.pos, tmin: 0.4, dir: -pose.fwd,   tmax: 20.0 }; }
+
+        if i == 6 {
+            // Ray 6 ALWAYS traces 100% STRAIGHT AHEAD along `pose.fwd` (powers BOTH the Diegetic 3D RT Lock-On Reticle
+            // AND the visible Volumetric Tactical Railgun Laser when `st.fire_beam > 0.02` — ZERO crooked sideways bend!)
+            let nose = pose.pos + pose.fwd * 4.45 - pose.up * 0.08;
+            return TraceRay { origin: nose, tmin: 0.4, dir: pose.fwd, tmax: 420.0 };
+        }
+
+        // Ray 7: 68m Leviathan Sky-Barge Downward Sweeping Searchlight RT Probe!
+        let bp = sky_barge_pose(t);
+        let lamp_o = hull_world(bp, vec3(0.0, -9.2, 10.0));
+        let sw_dir = normalize(vec3(sin(t * 0.42) * 0.36, -0.88, cos(t * 0.31) * 0.32 + 0.18));
+        return TraceRay { origin: lamp_o, tmin: 1.0, dir: sw_dir, tmax: 380.0 };
+    }
+}

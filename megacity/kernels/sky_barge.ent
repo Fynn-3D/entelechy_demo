@@ -1,0 +1,299 @@
+// Living Megacity Dynamic Landmarks, Supersonic Mach Shock-Diamond Nitro Plumes & Interactive Holo Sky-Gates!
+//   1. Colossal 68m Illuminated Armored Sky-Barge Airship (`Leviathan Dirigible`, `256` quads!)
+//   2. 16 Animated Exterior Express-Elevator Glass Capsules (`96` quads!)
+//   3. Hero *Cyber-Beast v4* TWIN SUPERSONIC MACH SHOCK-DIAMOND NITRO AFTERBURNER PLUMES (`128` quads!)
+//      — Zero floppy ribbons hanging from taillights! Sits strictly inside the twin rear exhaust nozzles:
+//      crisp tight cobalt flame in cruise -> erupts into blazing 5.5m electric cyan-violet-magenta Mach
+//      shock-diamond plasma jets + shock rings when holding `Shift` Nitro Boost!
+//   4. 8 Monumental Floating Octagonal HOLO-BOOST SKY-GATES (`384` quads!) weaving through the Grand Plaza,
+//      right between the 420m Citadel's flying buttresses, skimming the Obsidian Reflecting Pool & ascending skyline!
+use "random.entpkg";
+use "geometry.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+
+struct SkyGateSpec {
+    pos: Vec3;
+    fwd: Vec3;
+    radius: Float;
+}
+
+// 8-Gate High-Speed Aerial Canyon Circuit weaving dramatically through 100% open air around the 420m Citadel!
+//   Every gate is cleared >34m from the Citadel core & flying buttresses, and ZERO gate blocks spawn (`(-22, 34, 56)`).
+fn sky_gate_spec(gid_in: Int) -> SkyGateSpec {
+    let g = ((gid_in % 8) + 8) % 8;
+    if g == 0 { return SkyGateSpec { pos: vec3(-12.0, 29.0,  20.0), fwd: normalize(vec3( 0.28, -0.14, -0.95)), radius: 9.0 }; }
+    if g == 1 { return SkyGateSpec { pos: vec3(-28.0, 22.0, -26.0), fwd: normalize(vec3(-0.08, -0.05, -0.99)), radius: 9.0 }; }
+    if g == 2 { return SkyGateSpec { pos: vec3(-12.0, 26.0, -78.0), fwd: normalize(vec3( 0.65,  0.08, -0.75)), radius: 9.5 }; }
+    if g == 3 { return SkyGateSpec { pos: vec3( 38.0, 32.0, -76.0), fwd: normalize(vec3( 0.25, -0.10,  0.96)), radius: 9.5 }; }
+    if g == 4 { return SkyGateSpec { pos: vec3( 44.0, 22.0, -24.0), fwd: normalize(vec3(-0.22, -0.12,  0.96)), radius: 9.0 }; }
+    if g == 5 { return SkyGateSpec { pos: vec3( 28.0, 16.0,  24.0), fwd: normalize(vec3(-0.68,  0.20,  0.70)), radius: 9.0 }; }
+    if g == 6 { return SkyGateSpec { pos: vec3( -2.0, 44.0,  54.0), fwd: normalize(vec3(-0.85,  0.14, -0.50)), radius: 9.5 }; }
+    return SkyGateSpec { pos: vec3(-38.0, 50.0,  16.0), fwd: normalize(vec3( 0.45, -0.25, -0.85)), radius: 9.5 };
+}
+
+// World position & orientation of the colossal 68m Leviathan Sky-Barge Airship cruising across the upper sky!
+fn sky_barge_pose(t: Float) -> CraftPose {
+    let w = t * 0.038;
+    let x = -48.0 + sin(w) * 95.0;
+    let z = -142.0 + cos(w * 0.7) * 28.0;
+    let y = 148.0 + sin(t * 0.25) * 4.5;
+    let vx = cos(w) * 95.0 * 0.038;
+    let vz = -sin(w * 0.7) * 28.0 * 0.038 * 0.7;
+    let fwd = safe_norm(vec3(vx, 0.0, vz), vec3(1.0, 0.0, 0.0));
+    let right = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(0.0, 0.0, 1.0));
+    let up = cross(right, fwd);
+    return CraftPose {
+        pos: vec3(x, y, z), right: right, up: up, fwd: fwd,
+        speed: length(vec3(vx, 0.0, vz)), scale: 1.0, livery: 0.15, seed: 9901
+    };
+}
+
+// Emits quad `bi` (`0..255`) of the Colossal 68-Meter Leviathan Armored Sky-Barge Dirigible at any pose!
+fn emit_sky_barge_quad_at(pose: CraftPose, bi: Int) -> Quad {
+    let hull_dark = QuadTag { mat: mat_structure_dark(), seed: 9901, tint: 0.92, extra: 4.0 };
+    let hull_steel = QuadTag { mat: mat_craft_body(), seed: 9902, tint: 0.12, extra: 3.0 };
+    let glow_warm = QuadTag { mat: mat_barge_glow(), seed: 9903, tint: 1.0, extra: 1.0 };
+    let beacon_red = QuadTag { mat: mat_aviation_red(), seed: 9904, tint: 2.5, extra: 1.0 };
+    let thr_core = QuadTag { mat: mat_craft_thruster(), seed: 9905, tint: 1.0, extra: 1.0 };
+
+    if bi < 168 {
+        let st = bi / 14;
+        let k = bi % 14;
+        let u0 = float(st) / 12.0;
+        let u1 = float(st + 1) / 12.0;
+        let z0 = mix(34.0, -34.0, u0);
+        let z1 = mix(34.0, -34.0, u1);
+        let env0 = safe_pow(sin(clamp(u0 * 0.92 + 0.04, 0.03, 0.97) * 3.14159), 0.72);
+        let env1 = safe_pow(sin(clamp(u1 * 0.92 + 0.04, 0.03, 0.97) * 3.14159), 0.72);
+        let rx0 = env0 * 7.8;
+        let ry0 = env0 * 5.8;
+        let rx1 = env1 * 7.8;
+        let ry1 = env1 * 5.8;
+
+        let a0 = float(k) / 14.0 * 6.283185;
+        let a1 = float(k + 1) / 14.0 * 6.283185;
+        let p00 = vec3(sin(a0) * rx0, cos(a0) * ry0, z0);
+        let p10 = vec3(sin(a1) * rx0, cos(a1) * ry0, z0);
+        let p11 = vec3(sin(a1) * rx1, cos(a1) * ry1, z1);
+        let p01 = vec3(sin(a0) * rx1, cos(a0) * ry1, z1);
+        let n0 = hull_norm(pose, vec3(sin(a0), cos(a0), 0.0));
+        let n1 = hull_norm(pose, vec3(sin(a1), cos(a1), 0.0));
+
+        let is_band = (st >= 3 && st <= 8) && (k == 3 || k == 10);
+        let is_keel = (k == 6 || k == 7);
+        let tag = if is_band { glow_warm } else if is_keel { hull_steel } else { hull_dark };
+        return make_smooth_quad(
+            hull_world(pose, p00), hull_world(pose, p10), hull_world(pose, p11), hull_world(pose, p01),
+            n0, n1, n1, n0, vec2(float(k) / 14.0, u0), vec2(float(k + 1) / 14.0, u0),
+            vec2(float(k + 1) / 14.0, u1), vec2(float(k) / 14.0, u1), tag
+        );
+    }
+    if bi < 192 {
+        let sub = (bi - 168) / 6;
+        let f = (bi - 168) % 6;
+        if sub == 0 {
+            return oriented_box_face(hull_world(pose, vec3(0.0, -7.0, 4.0)), pose.right, pose.up, pose.fwd, vec3(2.8, 1.8, 12.5), f, hull_dark);
+        }
+        if sub == 1 {
+            return oriented_box_face(hull_world(pose, vec3(0.0, -7.2, 6.0)), pose.right, pose.up, pose.fwd, vec3(3.05, 0.55, 8.5), f, glow_warm);
+        }
+        let sx = if sub == 2 { -2.2 } else { 2.2 };
+        return oriented_box_face(hull_world(pose, vec3(sx, -8.8, 10.0)), pose.right, pose.up, pose.fwd, vec3(0.65, 0.55, 0.95), f, glow_warm);
+    }
+    if bi < 216 {
+        let sub = (bi - 192) / 6;
+        let f = (bi - 192) % 6;
+        if sub == 0 { return oriented_box_face(hull_world(pose, vec3(0.0, 6.2, -24.5)), pose.right, pose.up, pose.fwd, vec3(0.35, 3.8, 7.2), f, hull_dark); }
+        if sub == 1 { return oriented_box_face(hull_world(pose, vec3(0.0, -6.2, -24.5)), pose.right, pose.up, pose.fwd, vec3(0.35, 3.2, 6.8), f, hull_dark); }
+        let sx = if sub == 2 { -7.6 } else { 7.6 };
+        return oriented_box_face(hull_world(pose, vec3(sx, 0.0, -24.5)), pose.right, pose.up, pose.fwd, vec3(4.2, 0.35, 6.8), f, hull_dark);
+    }
+    let ri = bi - 216;
+    if ri < 24 {
+        let side = if ri < 12 { -8.8 } else { 8.8 };
+        let is_core = (ri % 12) >= 6;
+        let f = ri % 6;
+        if !is_core {
+            return oriented_box_face(hull_world(pose, vec3(side, -1.5, -14.0)), pose.right, pose.up, pose.fwd, vec3(1.5, 1.5, 5.2), f, hull_steel);
+        }
+        return oriented_box_face(hull_world(pose, vec3(side, -1.5, -19.4)), pose.right, pose.up, pose.fwd, vec3(1.05, 1.05, 0.4), f, thr_core);
+    }
+    let li = ri - 24;
+    if li < 12 {
+        let pos_b = if li < 6 { vec3(0.0, 6.4, 24.0) } else { vec3(0.0, 10.2, -28.0) };
+        return oriented_box_face(hull_world(pose, pos_b), pose.right, pose.up, pose.fwd, vec3(0.55, 0.55, 0.55), li % 6, beacon_red);
+    }
+    return empty_quad();
+}
+
+fn emit_sky_barge_quad(t: Float, bi: Int) -> Quad {
+    return emit_sky_barge_quad_at(sky_barge_pose(t), bi);
+}
+
+// Emits quad `ei` (`0..95`) of 16 Animated Exterior Express-Elevator Glass Capsules!
+fn emit_express_elevator_quad(t: Float, ei: Int) -> Quad {
+    let pod_id = ei / 6;
+    let face = ei % 6;
+    let sc = central_spire_xz();
+    let e_tag = QuadTag { mat: mat_tungsten_lamp(), seed: 9800 + pod_id, tint: 0.92, extra: 1.0 };
+
+    if pod_id < 4 {
+        let ang = float(pod_id) * 1.570796 + 0.3927;
+        let ph = fract(t * (0.042 + float(pod_id) * 0.008) + float(pod_id) * 0.27);
+        let tri = if ph < 0.5 { ph * 2.0 } else { (1.0 - ph) * 2.0 };
+        let ease = tri * tri * (3.0 - 2.0 * tri);
+        let y = mix(22.0, 355.0, ease);
+        let r = mix(11.8, 3.8, clamp(y / 420.0, 0.0, 1.0));
+        let pos = vec3(sc.x + cos(ang) * r, y, sc.y + sin(ang) * r);
+        return box_face_quad(pos, vec3(0.95, 2.6, 0.95), face, e_tag);
+    }
+    let k = pod_id - 4;
+    let side = if (k & 1) == 0 { -1.0 } else { 1.0 };
+    let row = k / 2;
+    let pz = mix(-145.0, 65.0, float(row) / 5.0);
+    let px = side * 95.5;
+    let ph = fract(t * (0.055 + float(row) * 0.009) + float(k) * 0.19);
+    let tri = if ph < 0.5 { ph * 2.0 } else { (1.0 - ph) * 2.0 };
+    let ease = tri * tri * (3.0 - 2.0 * tri);
+    let y = mix(28.0, 185.0, ease);
+    return box_face_quad(vec3(px, y, pz), vec3(0.75, 2.2, 1.15), face, e_tag);
+}
+
+// ============================================================================
+// HERO *CYBER-BEAST v4* TWIN-STAGE SUPERSONIC MACH SHOCK-DIAMOND NITRO NEON JETS (`128` quads!)
+//   Zero floppy tail ribbons & zero clunky polygonal rings! Strictly mounted inside the rear exhaust diffuser:
+//     - 0 .. 79  : Twin Main Center 10-sided x 4-seg Supersonic Mach Shock-Diamond Plasma Cones (`x = ±0.66`)
+//                  Tight `0.72m` electric cobalt-ion cruise flame -> erupts to `4.8m` electric cyan-violet-magenta Nitro jet!
+//     - 80 .. 127: Twin Outboard Secondary 8-sided x 3-seg Neon-Magenta Nitro Booster Needles (`x = ±1.18`, Shift Nitro only!)
+// ============================================================================
+fn emit_hero_nitro_plumes(pose: CraftPose, boost: Float, t: Float, pi: Int) -> Quad {
+    let b = clamp(boost, 0.0, 1.0);
+    // 0 .. 79: Twin Main Center 10-sided x 4-seg Supersonic Plasma Cones (`2 x 40 = 80` quads!)
+    if pi < 80 {
+        let nozzle = pi / 40;
+        let rem = pi % 40;
+        let seg = rem / 10;
+        let k = rem % 10;
+        let sx = if nozzle == 0 { -0.66 } else { 0.66 };
+        let cy = -0.06;
+
+        let u0 = float(seg) / 4.0;
+        let u1 = float(seg + 1) / 4.0;
+        let flicker = 0.95 + 0.05 * sin(t * 72.0 + float(nozzle) * 2.1 + u0 * 12.0);
+        let jet_len = mix(0.72, 4.80, b) * flicker;
+        let z0 = -2.74 - u0 * jet_len;
+        let z1 = -2.74 - u1 * jet_len;
+
+        let mach0 = 1.0 + sin(u0 * 25.13 - t * 42.0) * (0.11 * b);
+        let mach1 = 1.0 + sin(u1 * 25.13 - t * 42.0) * (0.11 * b);
+        let rx_base = mix(0.125, 0.215, b);
+        let ry_base = mix(0.044, 0.115, b);
+        let tap0 = safe_pow(max(1.0 - u0, 0.015), 0.82) * mach0;
+        let tap1 = safe_pow(max(1.0 - u1, 0.015), 0.82) * mach1;
+
+        let a0 = float(k) / 10.0 * 6.283185;
+        let a1 = float(k + 1) / 10.0 * 6.283185;
+        let p00 = hull_world(pose, vec3(sx + cos(a0) * rx_base * tap0, cy + sin(a0) * ry_base * tap0, z0));
+        let p10 = hull_world(pose, vec3(sx + cos(a1) * rx_base * tap0, cy + sin(a1) * ry_base * tap0, z0));
+        let p11 = hull_world(pose, vec3(sx + cos(a1) * rx_base * tap1, cy + sin(a1) * ry_base * tap1, z1));
+        let p01 = hull_world(pose, vec3(sx + cos(a0) * rx_base * tap1, cy + sin(a0) * ry_base * tap1, z1));
+
+        let tag = QuadTag { mat: mat_aero_trail(), seed: 7777 + nozzle, tint: b, extra: 3.0 };
+        return make_quad(p00, p10, p11, p01, vec2(float(k) / 10.0, u0), vec2(float(k + 1) / 10.0, u0), vec2(float(k + 1) / 10.0, u1), vec2(float(k) / 10.0, u1), tag);
+    }
+
+    // 80 .. 127: Twin Outboard Secondary Neon-Magenta Nitro Booster Needles (`2 x 3 x 8 = 48` quads, active when `b > 0.08`!)
+    if b < 0.08 {
+        return empty_quad();
+    }
+    let si = pi - 80;
+    let nozzle = si / 24;
+    let rem = si % 24;
+    let seg = rem / 8;
+    let k = rem % 8;
+    let sx = if nozzle == 0 { -1.16 } else { 1.16 };
+    let cy = -0.14;
+
+    let u0 = float(seg) / 3.0;
+    let u1 = float(seg + 1) / 3.0;
+    let flicker = 0.94 + 0.06 * sin(t * 84.0 + float(nozzle) * 3.1 + u0 * 16.0);
+    let jet_len = (3.25 * b) * flicker;
+    let z0 = -2.62 - u0 * jet_len;
+    let z1 = -2.62 - u1 * jet_len;
+
+    let rx_base = 0.095 * b;
+    let ry_base = 0.052 * b;
+    let tap0 = safe_pow(max(1.0 - u0, 0.015), 0.85);
+    let tap1 = safe_pow(max(1.0 - u1, 0.015), 0.85);
+
+    let a0 = float(k) / 8.0 * 6.283185;
+    let a1 = float(k + 1) / 8.0 * 6.283185;
+    let p00 = hull_world(pose, vec3(sx + cos(a0) * rx_base * tap0, cy + sin(a0) * ry_base * tap0, z0));
+    let p10 = hull_world(pose, vec3(sx + cos(a1) * rx_base * tap0, cy + sin(a1) * ry_base * tap0, z0));
+    let p11 = hull_world(pose, vec3(sx + cos(a1) * rx_base * tap1, cy + sin(a1) * ry_base * tap1, z1));
+    let p01 = hull_world(pose, vec3(sx + cos(a0) * rx_base * tap1, cy + sin(a0) * ry_base * tap1, z1));
+
+    let tag = QuadTag { mat: mat_vapor_trail(), seed: 7780 + nozzle, tint: b, extra: 3.0 };
+    return make_quad(p00, p10, p11, p01, vec2(float(k) / 8.0, u0), vec2(float(k + 1) / 8.0, u0), vec2(float(k + 1) / 8.0, u1), vec2(float(k) / 8.0, u1), tag);
+}
+
+// ============================================================================
+// SLEEK 16-SIDED PRECISION HOLOGRAPHIC SKY-GATES (`384` quad slot; Live Pilot Mode ONLY!)
+//   - Hidden in Director IMAX Cameras (`pilot_on == 0`) so cinema shots stay 100% pure photoreal architecture!
+//   - In Live Pilot Mode (`pilot_on != 0`), renders ONLY the Active Target Gate (smooth 16-sided glowing cyan-gold
+//     precision ring + 4 dark armored corner locator brackets) + Next 1 Upcoming Preview Gate (thin icy-cyan ring) -> ZERO skyline clutter!
+// ============================================================================
+fn emit_sky_gate_quad(pilot_on: Int, active_gate: Int, t: Float, gi: Int) -> Quad {
+    if pilot_on == 0 || gi >= 216 {
+        return empty_quad();
+    }
+    let ag = ((active_gate % 8) + 8) % 8;
+
+    // 192 .. 215: 4 Sleek Dark Armored Corner Locator Pylons framing the Active Target Gate (`4 x 6 = 24` quads!)
+    if gi >= 192 {
+        let p_id = (gi - 192) / 6;
+        let face = (gi - 192) % 6;
+        let gs = sky_gate_spec(ag);
+        let fwd = safe_norm(gs.fwd, vec3(0.0, 0.0, -1.0));
+        let rgt = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
+        let up_v = cross(rgt, fwd);
+        let bob = sin(t * 1.4 + float(ag) * 1.1) * 0.55;
+        let ctr = gs.pos + vec3(0.0, bob, 0.0);
+        let ang = float(p_id) * 1.570796 + 0.785398;
+        let rad_dir = rgt * cos(ang) + up_v * sin(ang);
+        let tan_dir = -rgt * sin(ang) + up_v * cos(ang);
+        let pos_p = ctr + rad_dir * (gs.radius + 0.55);
+        let tag = QuadTag { mat: mat_structure_dark(), seed: 8600 + p_id, tint: 0.90, extra: 1.0 };
+        return oriented_box_face(pos_p, tan_dir, rad_dir, fwd, vec3(0.55, 0.78, 0.48), face, tag);
+    }
+
+    // 0 .. 95: Active Target Gate (smooth 16-sided thin glowing cyan-gold precision ring!)
+    // 96 .. 191: Next 1 Preview Gate (smooth 16-sided subtle icy-cyan ring!)
+    let is_active = gi < 96;
+    let g_id = if is_active { ag } else { (ag + 1) % 8 };
+    let rem = if is_active { gi } else { gi - 96 };
+    let seg = rem / 6; // 0..15
+    let face = rem % 6;
+
+    let gs = sky_gate_spec(g_id);
+    let fwd = safe_norm(gs.fwd, vec3(0.0, 0.0, -1.0));
+    let rgt = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
+    let up_v = cross(rgt, fwd);
+
+    let bob = sin(t * 1.4 + float(g_id) * 1.1) * 0.55;
+    let ctr = gs.pos + vec3(0.0, bob, 0.0);
+    let ang = (float(seg) + 0.5) / 16.0 * 6.283185 + (if is_active { t * 0.22 } else { 0.0 });
+    let rad_dir = rgt * cos(ang) + up_v * sin(ang);
+    let tan_dir = -rgt * sin(ang) + up_v * cos(ang);
+
+    let r_ring = gs.radius * (if is_active { 1.0 + sin(t * 6.0) * 0.018 } else { 1.0 });
+    let seg_len = r_ring * 0.195;
+    let thick = if is_active { 0.14 } else { 0.095 };
+    let depth = if is_active { 0.22 } else { 0.14 };
+    let seg_pos = ctr + rad_dir * r_ring;
+
+    let mat = if is_active { mat_gate_active() } else { mat_gate_idle() };
+    let tag = QuadTag { mat: mat, seed: 8500 + g_id * 17 + seg, tint: if is_active { 1.0 } else { 0.45 }, extra: 1.0 };
+    return oriented_box_face(seg_pos, tan_dir, rad_dir, fwd, vec3(seg_len, thick, depth), face, tag);
+}

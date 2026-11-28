@@ -1,0 +1,104 @@
+// Merges Static Monumental Megacity (`60,000` quads) + 2,520 Parallel Aerocraft
+// (`53,760` quads) = `113,760` quads (`227,520` tris, `455,040` vertices) with
+// Halton subpixel jitter projection and thin-ribbon stabilization.
+use "geometry.entpkg";
+use "raster.entpkg";
+use "rt_cinema.entpkg";
+use "city_law.ent";
+use "hero_flight.ent";
+
+fn fetch_city_quad(q_id: Int, city_q: Rows<Quad>, traffic_q: Rows<Quad>) -> Quad {
+    let n0 = count(city_q);
+    if q_id < n0 {
+        return at(city_q, q_id);
+    }
+    return at(traffic_q, q_id - n0);
+}
+
+fn quad_corner(q: Quad, c_idx: Int) -> MeshPoint {
+    return if c_idx == 0 {
+        q.p0
+    } else if c_idx == 1 {
+        q.p1
+    } else if c_idx == 2 {
+        q.p2
+    } else {
+        q.p3
+    };
+}
+
+fn skipped_corner() -> Corner {
+    return Corner { clip: vec4(0.0, 0.0, 0.0, -1.0), normal: vec3(0.0, 1.0, 0.0), uv: vec2(0.0, 0.0) };
+}
+
+kernel megacity.quad_tags@1 {
+    requires { field.read; field.write; }
+    input city_q: Rows<Quad>;
+    input traffic_q: Rows<Quad>;
+    output result: Rows<QuadTag>;
+
+    compute {
+        return fetch_city_quad(element(), city_q, traffic_q).tag;
+    }
+}
+
+kernel megacity.quad_faces@1 {
+    requires { field.write; }
+    output result: Rows<Face>;
+
+    compute {
+        let t_id = element();
+        let q_id = t_id / 2;
+        let base = q_id * 4;
+        return if (t_id & 1) == 0 {
+            Face { a: base, b: base + 1, c: base + 2 }
+        } else {
+            Face { a: base, b: base + 2, c: base + 3 }
+        };
+    }
+}
+
+kernel megacity.project_main@1 {
+    requires { field.read; field.write; input.read; }
+    input city_q: Rows<Quad>;
+    input traffic_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    input hero_in: Rows<HeroFlightState>;
+    input taa_state: Rows<RtTaaState>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Rows<Corner>;
+
+    compute {
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let q = fetch_city_quad(q_id, city_q, traffic_q);
+        if q.tag.mat == 0 {
+            return skipped_corner();
+        }
+        let l = at(lens_in, 0);
+        let mp = quad_corner(q, c_idx);
+        let win = rt_logical_extent(window(), scale());
+        let raw_clip = lens_clip(l, win, mp.pos, near, far);
+        let j = at(taa_state, 0).jitter;
+
+        // Monotonic Quantum Phase-Breach Z-Priority for the Hero *Cyber-Beast v4* + its Nitro Plumes:
+        // Preserves 100% exact self-occlusion across all 2,048 hero quads while ensuring a thin dissolving wall
+        // plane between camera and car NEVER hides the Cyber-Beast for even 1 frame during a wall breach!
+        let n0 = count(city_q);
+        let dyn_i = q_id - n0;
+        let is_hero_obj = dyn_i >= 0 && (dyn_i < 2048 || (dyn_i >= 2400 && dyn_i < 2528));
+        let h_st = at(hero_in, 0);
+        let z_out = if is_hero_obj && h_st.pilot_on != 0 && h_st.breach > 0.10 && raw_clip.w > 0.01 {
+            let z_ndc = raw_clip.z / raw_clip.w;
+            let z_pri = (0.14 + z_ndc * 0.36) * raw_clip.w;
+            mix(raw_clip.z, z_pri, smoothstep(0.10, 0.32, h_st.breach))
+        } else {
+            raw_clip.z
+        };
+
+        let clip = rt_apply_clip_jitter(vec4(raw_clip.x, raw_clip.y, z_out, raw_clip.w), j, win);
+        return Corner { clip: clip, normal: mp.normal, uv: mp.uv };
+    }
+}

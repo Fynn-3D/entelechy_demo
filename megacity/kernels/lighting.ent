@@ -1,0 +1,134 @@
+// Real-Time 1024x1024 Texel-Snapped Sun Shadow Map (`±128m` canyon cascade)
+// and 9-tap rotated Vogel-disk PCF. Screen-space GTAO + contact shadows are
+// provided by `rt_cinema.entpkg/graphs/gtao.esn`.
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "city_law.ent";
+use "assemble.ent";
+
+struct ShadowFrame {
+    center: Vec3;
+    right: Vec3;
+    up: Vec3;
+    fwd: Vec3;
+    half_ext: Float;
+    z_half: Float;
+}
+
+fn shadow_frame_for(l: Lens, light_mode: Int) -> ShadowFrame {
+    let sun = city_sun_dir(light_mode);
+    let fwd = -sun;
+    let right = safe_norm(cross(vec3(0.0, 1.0, 0.0), fwd), vec3(1.0, 0.0, 0.0));
+    let up = cross(fwd, right);
+
+    let half_ext = 128.0;
+    let z_half = 320.0;
+    let shadow_res = 1024.0;
+    let texel = (2.0 * half_ext) / shadow_res;
+
+    let raw_center = l.eye + l.ahead * 55.0;
+    let cx = floor(dot(raw_center, right) / texel) * texel;
+    let cy = floor(dot(raw_center, up) / texel) * texel;
+    let cz = dot(raw_center, fwd);
+    let snapped = right * cx + up * cy + fwd * cz;
+
+    return ShadowFrame {
+        center: snapped,
+        right: right,
+        up: up,
+        fwd: fwd,
+        half_ext: half_ext,
+        z_half: z_half
+    };
+}
+
+fn shadow_project_point(sf: ShadowFrame, p: Vec3) -> Vec3 {
+    let d = p - sf.center;
+    let lx = dot(d, sf.right) / sf.half_ext;
+    let ly = dot(d, sf.up) / sf.half_ext;
+    let lz = (dot(d, sf.fwd) + sf.z_half) / (2.0 * sf.z_half);
+    return vec3(lx, ly, lz);
+}
+
+kernel megacity.project_shadow@1 {
+    requires { field.read; field.write; }
+    input city_q: Rows<Quad>;
+    input traffic_q: Rows<Quad>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    output result: Rows<Corner>;
+
+    compute {
+        let v_id = element();
+        let q_id = v_id / 4;
+        let c_idx = v_id % 4;
+        let q = fetch_city_quad(q_id, city_q, traffic_q);
+        let m = q.tag.mat;
+        // Skip empty quads, Nitro plumes & holographic gates from casting opaque black shadows!
+        if m == 0 || m == mat_craft_trail() || m == mat_aero_trail() || m == mat_vapor_trail() || m == mat_gate_active() || m == mat_gate_idle() {
+            return skipped_corner();
+        }
+        let l = at(lens_in, 0);
+        let lm = at(mode_in, 0).light_mode;
+        let sf = shadow_frame_for(l, lm);
+
+        let q_center = (q.p0.pos + q.p1.pos + q.p2.pos + q.p3.pos) * 0.25;
+        let dc = q_center - sf.center;
+        let lim = sf.half_ext + 45.0;
+        if abs(dot(dc, sf.right)) > lim || abs(dot(dc, sf.up)) > lim {
+            return skipped_corner();
+        }
+
+        let mp = quad_corner(q, c_idx);
+        let ndc = shadow_project_point(sf, mp.pos);
+        return Corner { clip: vec4(ndc.x, ndc.y, ndc.z, 1.0), normal: mp.normal, uv: mp.uv };
+    }
+}
+
+fn sample_sun_shadow(
+    world_pos: Vec3,
+    n_geom: Vec3,
+    ndotl: Float,
+    q_px: Vec2,
+    l: Lens,
+    light_mode: Int,
+    shadow_surf: Grid<Surface>
+) -> Float {
+    let sf = shadow_frame_for(l, light_mode);
+    let sun = city_sun_dir(light_mode);
+    let biased_pos = world_pos + n_geom * 0.28 + sun * 0.16;
+    let ndc = shadow_project_point(sf, biased_pos);
+
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    let fallback_canyon = smoothstep(-85.0, 95.0, world_pos.y) * 0.65 + 0.20;
+    if edge >= 0.99 || ndc.z <= 0.001 || ndc.z >= 0.998 {
+        return fallback_canyon;
+    }
+
+    let sh_ext = size(shadow_surf);
+    let base_px = vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y);
+    let depth_bias = 0.00065 + 0.0014 * (1.0 - saturate(ndotl));
+    let ang0 = interleaved_noise(q_px) * 6.283185;
+    let radius_px = 1.95;
+
+    let lit_sum = loop 9 with acc = 0.0 {
+        let k = index();
+        let r = sqrt((float(k) + 0.5) / 9.0) * radius_px;
+        let a = ang0 + float(k) * 2.3999632;
+        let sp = clamp(base_px + vec2(cos(a), sin(a)) * r, vec2(0.0, 0.0), sh_ext - vec2(1.0, 1.0));
+        let ss = at(shadow_surf, sp);
+        let lit = if ss.id < 0 || ss.depth >= 0.99999 {
+            1.0
+        } else if ndc.z - depth_bias <= ss.depth {
+            1.0
+        } else {
+            0.0
+        };
+        acc + lit
+    };
+    let pcf = lit_sum / 9.0;
+    let fade = 1.0 - smoothstep(0.84, 0.99, edge);
+    return mix(fallback_canyon, pcf, fade);
+}

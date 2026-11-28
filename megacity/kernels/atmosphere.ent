@@ -1,0 +1,289 @@
+// Half-Resolution 18-Step Volumetric Atmosphere + Hardware-RT Occluded Tactical Laser Beam +
+// 68m Leviathan Sky-Barge Sweeping Searchlights + Night 2900K Citadel Uplight Cones!
+use "random.entpkg";
+use "geometry.entpkg";
+use "raster.entpkg";
+use "image.entpkg";
+use "city_law.ent";
+use "lighting.ent";
+use "sky_barge.ent";
+use "hero_flight.ent";
+
+fn hg_phase(cos_theta: Float, g: Float) -> Float {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.08);
+    return (1.0 - g2) / (4.0 * 3.14159 * denom * sqrt(denom));
+}
+
+fn sample_vol_shadow(p: Vec3, sf: ShadowFrame, shadow_surf: Grid<Surface>) -> Float {
+    let ndc = shadow_project_point(sf, p);
+    let edge = max(abs(ndc.x), abs(ndc.y));
+    let fallback = smoothstep(-60.0, 120.0, p.y) * 0.72 + 0.18;
+    if edge >= 0.98 || ndc.z <= 0.002 || ndc.z >= 0.996 {
+        return fallback;
+    }
+    let sh_ext = size(shadow_surf);
+    let sp = clamp(
+        vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y),
+        vec2(0.0, 0.0),
+        sh_ext - vec2(1.0, 1.0)
+    );
+    let ss = at(shadow_surf, sp);
+    let lit = if ss.id < 0 || ss.depth >= 0.99999 {
+        1.0
+    } else if ndc.z - 0.0018 <= ss.depth {
+        1.0
+    } else {
+        0.0
+    };
+    return mix(fallback, lit, 1.0 - smoothstep(0.82, 0.98, edge));
+}
+
+fn vol_spot_cone(p: Vec3, apex: Vec3, axis: Vec3, cos_outer: Float, cos_inner: Float, max_len: Float) -> Float {
+    let v = p - apex;
+    let dist_along = dot(v, axis);
+    if dist_along <= 0.5 || dist_along >= max_len {
+        return 0.0;
+    }
+    let d_sq = dot(v, v);
+    let inv_d = 1.0 / sqrt(max(d_sq, 0.01));
+    let cos_a = dist_along * inv_d;
+    let angular = smoothstep(cos_outer, cos_inner, cos_a);
+    let axial = (1.0 - smoothstep(max_len * 0.45, max_len, dist_along)) / (1.0 + d_sq * 0.00028);
+    return angular * axial;
+}
+
+// Analytical O(1) closest-distance integral of camera ray `(eye, dir, scene_dist)` to a 3D RT-occluded laser segment `[a, b]`!
+// Terminates cleanly at the exact `native.trace@1` hit point AND properly depth-occludes behind foreground geometry!
+fn eval_rt_laser_beam(eye: Vec3, dir: Vec3, scene_dist: Float, a: Vec3, b: Vec3, has_hit: Bool, mode: Int) -> Vec3 {
+    let ba = b - a;
+    let len_b = length(ba);
+    if len_b < 0.25 {
+        return vec3(0.0, 0.0, 0.0);
+    }
+    let u_b = ba / len_b;
+    let w0 = eye - a;
+    let a_dot = dot(dir, u_b);
+    let denom = max(1.0 - a_dot * a_dot, 0.0004);
+    let b_dot = dot(dir, w0);
+    let c_dot = dot(u_b, w0);
+
+    // Closest approach parameters `t_cam` along camera ray and `s_beam` along laser segment `[0, len_b]`
+    let s_raw = (c_dot - a_dot * b_dot) / denom;
+    let s_clamped = clamp(s_raw, 0.0, len_b);
+    let t_cam = dot(a + u_b * s_clamped - eye, dir);
+    if t_cam <= 0.3 || t_cam >= scene_dist + 0.35 {
+        return vec3(0.0, 0.0, 0.0);
+    }
+
+    let p_cam = eye + dir * t_cam;
+    let p_beam = a + u_b * s_clamped;
+    let d_perp = length(p_cam - p_beam);
+
+    // Precision Electric Ice-Cyan Hardware-RT Tactical Scanner Filament (crisp Hollywood teal-vs-amber contrast!)
+    let core = exp(-d_perp * d_perp / 0.016);
+    let halo = exp(-d_perp * d_perp / 0.68) * 0.26;
+    let power = if mode == 2 { 1.35 } else if mode == 1 { 1.05 } else { 0.78 };
+    let beam_rgb = (vec3(9.0, 17.5, 24.0) * core + vec3(0.42, 2.35, 4.6) * halo) * power;
+
+    // Blazing hot electric-cyan optical impact starburst right at the exact millimeter where `native.trace@1` struck!
+    let flare = if has_hit {
+        let t_hit = dot(b - eye, dir);
+        if t_hit > 0.3 && t_hit < scene_dist + 0.55 {
+            let d_hit = length(eye + dir * t_hit - b);
+            let sp_core = exp(-d_hit * d_hit / 0.14);
+            let sp_halo = exp(-d_hit * d_hit / 4.2) * 0.42;
+            (vec3(14.0, 22.0, 28.0) * sp_core + vec3(0.65, 3.2, 5.8) * sp_halo) * power
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        }
+    } else {
+        vec3(0.0, 0.0, 0.0)
+    };
+    return beam_rgb + flare;
+}
+
+// Evaluates Night (`mode == 2`) architectural volumetric lighting + 68m Sky-Barge Sweeping Searchlights!
+fn eval_night_volumetric(p: Vec3, t: Float, barge_o: Vec3, barge_d: Vec3, barge_len: Float) -> Vec3 {
+    let sc = central_spire_xz();
+    let warm_tungsten = vec3(1.00, 0.68, 0.34);
+    let search_white = vec3(0.82, 0.90, 1.00);
+
+    // 4 Monumental 2900K Tungsten Uplight Cones raking inward-upward along the 420m Citadel's 4 flying buttresses!
+    let c0 = vol_spot_cone(p, vec3(sc.x + 26.0, 1.5, sc.y + 26.0), normalize(vec3(-0.18, 0.96, -0.18)), 0.935, 0.985, 225.0);
+    let c1 = vol_spot_cone(p, vec3(sc.x - 26.0, 1.5, sc.y + 26.0), normalize(vec3( 0.18, 0.96, -0.18)), 0.935, 0.985, 225.0);
+    let c2 = vol_spot_cone(p, vec3(sc.x + 26.0, 1.5, sc.y - 26.0), normalize(vec3(-0.18, 0.96,  0.18)), 0.935, 0.985, 225.0);
+    let c3 = vol_spot_cone(p, vec3(sc.x - 26.0, 1.5, sc.y - 26.0), normalize(vec3( 0.18, 0.96,  0.18)), 0.935, 0.985, 225.0);
+    let citadel_beams = warm_tungsten * ((c0 + c1 + c2 + c3) * 0.0115);
+
+    // 68m Leviathan Sky-Barge Hardware-RT-Occluded Downward Sweeping Searchlight Cone!
+    let barge_beam = vol_spot_cone(p, barge_o, barge_d, 0.972, 0.996, barge_len);
+    // 2 Slow-Sweeping Distant Atmospheric Sky Searchlight Beams rising behind the North Ziggurat!
+    let sw1 = sin(t * 0.24) * 0.22;
+    let sw2 = cos(t * 0.19 + 1.2) * 0.24;
+    let s1 = vol_spot_cone(p, vec3(-75.0, 35.0, -215.0), normalize(vec3(0.18 + sw1, 0.95, 0.14)), 0.978, 0.996, 360.0);
+    let s2 = vol_spot_cone(p, vec3( 82.0, 35.0, -225.0), normalize(vec3(-0.20 + sw2, 0.95, 0.12)), 0.978, 0.996, 360.0);
+    let search_beams = search_white * ((s1 + s2) * 0.0085 + barge_beam * 0.022);
+
+    let dx_lamp = abs(abs(p.x) - 54.35);
+    let lamp_mist = exp(-dx_lamp * dx_lamp * 0.008) * (1.0 - smoothstep(2.0, 16.0, p.y)) * smoothstep(-160.0, -140.0, p.z) * smoothstep(125.0, 100.0, p.z);
+    let street_haze = vec3(1.00, 0.62, 0.26) * (lamp_mist * 0.00055);
+
+    return citadel_beams + search_beams + street_haze;
+}
+
+struct VolAcc {
+    scatter: Vec3;
+    trans: Float;
+    prev_d: Float;
+}
+
+kernel megacity.volumetric@1 {
+    requires { field.read; field.write; time.read; }
+    input surface: Grid<Surface>;
+    input shadow_surf: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    param god_rays: Float = 1.0;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let vol_ext = max(domain(), vec2(1.0, 1.0));
+        let full_ext = size(surface);
+        let q_full = clamp((q + 0.5) / vol_ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+
+        let l = at(lens_in, 0);
+        let sm = at(mode_in, 0);
+        let h_st = at(hero_in, 0);
+        let mode = sm.light_mode;
+        let dir = ray(l, q_full, full_ext);
+        let s = at(surface, q_full);
+        let scene_dist = if s.id < 0 || s.depth >= 0.99999 {
+            far
+        } else {
+            lens_distance(l, dir, s.depth, near, far)
+        };
+
+        let t = time();
+        let sun = city_sun_dir(mode);
+        let sf = shadow_frame_for(l, mode);
+        let cos_sun = dot(dir, sun);
+        let phase_sun = hg_phase(cos_sun, 0.66) * 1.65 + hg_phase(cos_sun, 0.20) * 0.42;
+        let t_max = min(scene_dist, if mode == 2 { 360.0 } else { 290.0 });
+
+        // Ray 6: 100%-STRAIGHT Hero Nose Hardware-RT Volumetric Tactical Railgun Beam (active ONLY when firing / Key B!)
+        let r_las = at(hero_rays, 6);
+        let h_las = at(hero_hits, 6);
+        let las_end = if h_las.triangle >= 0 { r_las.origin + r_las.dir * h_las.t } else { r_las.origin + r_las.dir * 260.0 };
+        let laser_scatter = if h_st.fire_beam > 0.02 && r_las.tmin >= 0.0 {
+            eval_rt_laser_beam(l.eye, dir, scene_dist, r_las.origin, las_end, h_las.triangle >= 0, mode) * h_st.fire_beam
+        } else {
+            vec3(0.0, 0.0, 0.0)
+        };
+
+        let r_brg = at(hero_rays, 7);
+        let h_brg = at(hero_hits, 7);
+        let barge_len = if h_brg.triangle >= 0 { h_brg.t } else { 280.0 };
+
+        if t_max <= 2.0 || god_rays <= 0.001 {
+            return vec4(max(laser_scatter, vec3(0.0, 0.0, 0.0)), 1.0);
+        }
+
+        let jitter = fract(interleaved_noise(q) + fract(t * 1.618034) * 0.75);
+        let sun_tint = if mode == 1 {
+            vec3(2.85, 1.38, 0.54)
+        } else if mode == 2 {
+            vec3(0.06, 0.09, 0.16)
+        } else {
+            vec3(2.20, 2.04, 1.78)
+        };
+        let amb_tint = if mode == 1 {
+            vec3(0.65, 0.42, 0.48)
+        } else if mode == 2 {
+            vec3(0.015, 0.014, 0.018)
+        } else {
+            vec3(0.82, 0.92, 1.08)
+        };
+
+        let res = loop 18 with acc = VolAcc { scatter: vec3(0.0, 0.0, 0.0), trans: 1.0, prev_d: 1.5 } {
+            let k = index();
+            let u = (float(k) + jitter) / 18.0;
+            let d = mix(1.5, t_max, u * u);
+            let step_dt = max(d - acc.prev_d, 0.1);
+            let p = l.eye + dir * d;
+
+            let wisp = 0.74 + 0.26 * sin(p.x * 0.032 + p.z * 0.025 - t * 0.22) * cos(p.y * 0.028 + t * 0.14);
+            let abyss_rho = (1.0 - smoothstep(-140.0, -8.0, p.y)) * 0.0014;
+            let canyon_rho = (1.0 - smoothstep(120.0, 275.0, p.y)) * 0.00024;
+            let rho = (abyss_rho + canyon_rho) * wisp * god_rays;
+
+            let emit = if mode == 2 {
+                (eval_night_volumetric(p, t, r_brg.origin, r_brg.dir, barge_len) * wisp * god_rays) * step_dt
+            } else {
+                let sh = sample_vol_shadow(p, sf, shadow_surf);
+                (sun_tint * (sh * phase_sun * 1.55) + amb_tint * (0.014 + 0.06 * abyss_rho * 350.0)) * (rho * step_dt)
+            };
+            let next_trans = acc.trans * exp(-rho * step_dt * (if mode == 2 { 0.16 } else { 0.30 }));
+            VolAcc {
+                scatter: acc.scatter + emit * acc.trans,
+                trans: next_trans,
+                prev_d: d
+            }
+        };
+
+        return vec4(max(res.scatter + laser_scatter, vec3(0.0, 0.0, 0.0)), clamp(res.trans, 0.90, 1.0));
+    }
+}
+
+kernel megacity.volumetric_blur@1 {
+    requires { field.read; field.write; }
+    input vol: Grid<Vec4 as f16>;
+    input surface: Grid<Surface>;
+    input lens_in: Rows<Lens>;
+    param near: Float = 0.25;
+    param far: Float = 950.0;
+    output result: Grid<Vec4 as f16>;
+
+    compute {
+        let q = coord();
+        let ext = size(vol);
+        let full_ext = size(surface);
+        let l = at(lens_in, 0);
+
+        let qf0 = clamp((q + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+        let s0 = at(surface, qf0);
+        let d0 = if s0.id < 0 || s0.depth >= 0.99999 {
+            far
+        } else {
+            lens_distance(l, ray(l, qf0, full_ext), s0.depth, near, far)
+        };
+        let inv_sig = 1.0 / max(3.5 + d0 * 0.15, 3.5);
+
+        let sum_rgb = loop 9 with acc = vec4(0.0, 0.0, 0.0, 0.0) {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let nq = clamp(q + vec2(ox, oy), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let qfn = clamp((nq + 0.5) / ext * full_ext - 0.5, vec2(0.0, 0.0), full_ext - vec2(1.0, 1.0));
+            let sn = at(surface, qfn);
+            let dn = if sn.id < 0 || sn.depth >= 0.99999 {
+                far
+            } else {
+                lens_distance(l, ray(l, qfn, full_ext), sn.depth, near, far)
+            };
+            let dd = abs(dn - d0) * inv_sig;
+            let sp = if k == 4 { 2.4 } else if (k & 1) == 1 { 1.1 } else { 0.7 };
+            let w = sp * exp(-dd * dd * 2.0);
+            let v = at(vol, nq);
+            acc + vec4(v.x * w, v.y * w, v.z * w, w)
+        };
+        let inv_w = 1.0 / max(sum_rgb.w, 0.0001);
+        return vec4(sum_rgb.x * inv_w, sum_rgb.y * inv_w, sum_rgb.z * inv_w, at(vol, q).w);
+    }
+}

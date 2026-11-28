@@ -1,0 +1,220 @@
+// Hero Tesla *Cyber-Beast v3* High-Detail Extension (`q_idx = 1024..2047` -> `d_idx = 0..1023`):
+//   - Recessed 3D Cockpit Interior visible through framed greenhouse:
+//       * Sculpted twin carbon-shell racing bucket seats with side bolsters & headrests
+//       * Wrap-around ergonomic cockpit dashboard cowling + glowing holographic HUD display strip
+//       * Center console spine + fighter-jet cyber-yoke steering column
+//   - Sculpted Beveled A / B / C Structural Stainless Cabin Pillars framing the panoramic glass
+//   - 4 x 8 Spinning Brushed-Titanium Lift Turbine Blades recessed inside all 4 hover wheel-arch pods!
+//   - Precision Aero Side-Camera Mirror Pods, Flush Door Cutline Channels, Hood Extractor Louvers,
+//     Side Fender Aero Vents, Rear Active Dual-Plane Wing & Heavy Underbelly Diffuser Channels!
+// Uses compact `CraftBox` -> single `oriented_box_face` tail expansion so GPU shader IR stays ultra-slim!
+use "geometry.entpkg";
+use "city_law.ent";
+use "aerocraft.ent";
+
+struct CraftBox {
+    center: Vec3;
+    half: Vec3;
+    mat: Int;
+    tint: Float;
+    extra: Float;
+}
+
+fn empty_cbox() -> CraftBox {
+    return CraftBox { center: vec3(0.0, 0.0, 0.0), half: vec3(0.0, 0.0, 0.0), mat: 0, tint: 0.0, extra: 0.0 };
+}
+
+fn make_cbox(center: Vec3, half: Vec3, mat: Int, tint: Float) -> CraftBox {
+    return CraftBox { center: center, half: half, mat: mat, tint: tint, extra: 3.0 };
+}
+
+fn hero_v3_box_spec(part: Int) -> CraftBox {
+    let steel = mat_craft_body();
+    let armor = mat_craft_trim();
+    let hud = mat_sf_hangar(); // tint = 2.0 -> ice-cyan holographic cockpit HUD!
+
+    // -------------------------------------------------------------------------
+    // 0 .. 31: RECESSED 3D COCKPIT INTERIOR (Seats, Bolsters, Headrests, Dashboard, HUD, Console, Yoke!)
+    // -------------------------------------------------------------------------
+    if part < 32 {
+        // 0..11: Dual sculpted carbon racing bucket seats (Left `x = -0.36`, Right `x = +0.36`)
+        if part < 12 {
+            let side = if part < 6 { -0.36 } else { 0.36 };
+            let sub = part % 6;
+            if sub == 0 { return make_cbox(vec3(side, 0.24, 0.08), vec3(0.24, 0.055, 0.28), armor, 0.12); } // Seat pan
+            if sub == 1 { return make_cbox(vec3(side, 0.56, -0.14), vec3(0.22, 0.26, 0.065), armor, 0.12); } // Backrest shell
+            if sub == 2 { return make_cbox(vec3(side, 0.84, -0.16), vec3(0.14, 0.095, 0.055), armor, 0.18); } // Sculpted headrest
+            if sub == 3 { return make_cbox(vec3(side - 0.21, 0.52, -0.06), vec3(0.045, 0.20, 0.11), armor, 0.10); } // Left bolster
+            if sub == 4 { return make_cbox(vec3(side + 0.21, 0.52, -0.06), vec3(0.045, 0.20, 0.11), armor, 0.10); } // Right bolster
+            return make_cbox(vec3(side, 0.72, -0.11), vec3(0.16, 0.024, 0.025), steel, 0.30); // Metallic harness pass-through accent
+        }
+        // 12..19: Wrap-Around Cockpit Dashboard Cowling, Center Console Spine & Cyber-Yoke!
+        if part == 12 { return make_cbox(vec3(0.0, 0.44, 0.68), vec3(0.84, 0.095, 0.26), armor, 0.08); } // Main dash cowl
+        if part == 13 { return make_cbox(vec3(0.0, 0.54, 0.60), vec3(0.76, 0.028, 0.18), armor, 0.10); } // Upper anti-glare hood
+        if part == 14 { return make_cbox(vec3(0.0, 0.51, 0.54), vec3(0.68, 0.042, 0.022), hud, 2.0); } // Wide glowing Holographic HUD instrument strip!
+        if part == 15 { return make_cbox(vec3(-0.36, 0.57, 0.52), vec3(0.18, 0.036, 0.015), hud, 2.0); } // Driver raised HUD projection screen!
+        if part == 16 { return make_cbox(vec3(0.0, 0.24, 0.12), vec3(0.11, 0.14, 0.62), armor, 0.08); } // Central tunnel spine
+        if part == 17 { return make_cbox(vec3(0.0, 0.39, 0.22), vec3(0.09, 0.015, 0.28), hud, 2.0); } // Center tactical console touch panel!
+        if part == 18 { return make_cbox(vec3(-0.36, 0.46, 0.36), vec3(0.16, 0.024, 0.032), steel, 0.25); } // Tesla Cyber-Yoke crossbar
+        if part == 19 { return make_cbox(vec3(0.0, 0.52, -0.36), vec3(0.86, 0.34, 0.08), armor, 0.06); } // Rear armored cockpit bulkhead wall
+        // 20..25: Interior floor pan, left/right armored door sill cards & headliner structural cross-beam
+        if part == 20 { return make_cbox(vec3(0.0, 0.12, 0.15), vec3(0.92, 0.04, 0.72), armor, 0.06); }
+        if part == 21 { return make_cbox(vec3(-0.92, 0.38, 0.15), vec3(0.06, 0.22, 0.66), armor, 0.08); }
+        if part == 22 { return make_cbox(vec3( 0.92, 0.38, 0.15), vec3(0.06, 0.22, 0.66), armor, 0.08); }
+        if part == 23 { return make_cbox(vec3(0.0, 0.96, 0.04), vec3(0.76, 0.036, 0.10), armor, 0.10); }
+        return empty_cbox();
+    }
+
+    // -------------------------------------------------------------------------
+    // 32 .. 63: BEVELED STRUCTURAL CABIN PILLARS (A/B/C), AERO CAMERA MIRRORS, HOOD VENTS & DOOR CHANNELS!
+    // -------------------------------------------------------------------------
+    if part < 64 {
+        let p = part - 32;
+        // 0..5: Crisp B-Pillar & C-Pillar vertical window dividers framing the open recessed cockpit viewport!
+        if p < 6 {
+            let side = if (p & 1) == 0 { -1.0 } else { 1.0 };
+            let col = p / 2;
+            if col == 0 {
+                // Sleek vertical B-pillar behind driver shoulder
+                return make_cbox(vec3(side * 0.96, 0.68, -0.18), vec3(0.042, 0.28, 0.075), armor, 0.12);
+            }
+            if col == 1 {
+                // Heavy angled C-pillar transition into stainless sail buttress
+                return make_cbox(vec3(side * 0.94, 0.62, -0.78), vec3(0.055, 0.24, 0.16), steel, 0.25);
+            }
+            // Upper window header cant-rail trim above cabin doors
+            return make_cbox(vec3(side * 0.83, 0.96, 0.12), vec3(0.048, 0.042, 0.62), steel, 0.24);
+        }
+        // 6..11: Digital Aero Side-Camera Mirror Pods on sleek cantilevered stalks!
+        if p < 12 {
+            let side = if (p & 1) == 0 { -1.0 } else { 1.0 };
+            let sub = (p - 6) / 2;
+            if sub == 0 { return make_cbox(vec3(side * 1.24, 0.44, 0.98), vec3(0.14, 0.024, 0.065), armor, 0.10); } // Stalk
+            if sub == 1 { return make_cbox(vec3(side * 1.38, 0.46, 0.95), vec3(0.085, 0.048, 0.11), steel, 0.24); } // Brushed metal camera cowl
+            return make_cbox(vec3(side * 1.38, 0.46, 0.84), vec3(0.055, 0.028, 0.018), hud, 2.0); // Tiny crisp optical sensor lens
+        }
+        // 12..19: Precision Hood Heat-Extractor Louver Slats (`4` sculpted vents across front frunk deck!)
+        if p < 20 {
+            let vi = p - 12;
+            let row = vi / 2;
+            let side = if (vi & 1) == 0 { -0.44 } else { 0.44 };
+            let u = float(row) / 3.0;
+            let vz = mix(2.26, 1.72, u);
+            let vy = mix(0.47, 0.59, u);
+            return make_cbox(vec3(side, vy, vz), vec3(0.24, 0.018, 0.045), armor, 0.08);
+        }
+        // 20..25: Flush Door Beltline Shadow Channels & Side Fender Aero Gill Strakes!
+        if p < 26 {
+            let side = if (p & 1) == 0 { -1.0 } else { 1.0 };
+            let sub = (p - 20) / 2;
+            if sub == 0 { return make_cbox(vec3(side * 1.28, 0.36, 0.16), vec3(0.028, 0.016, 0.96), armor, 0.06); } // Razor door belt crease
+            if sub == 1 { return make_cbox(vec3(side * 1.27, -0.02, 0.88), vec3(0.032, 0.24, 0.024), armor, 0.06); } // Vertical front door seam
+            return make_cbox(vec3(side * 1.30, -0.02, -0.58), vec3(0.032, 0.24, 0.024), armor, 0.06); // Vertical rear door seam
+        }
+        // 26..31: Active Twin-Plane Rear Aero Wing Pylons & Upper High-Downforce Carbon Blade!
+        if p == 26 { return make_cbox(vec3(0.0, 0.70, -2.66), vec3(0.88, 0.022, 0.14), armor, 0.08); } // Upper active carbon wing element
+        if p == 27 { return make_cbox(vec3(-0.62, 0.62, -2.62), vec3(0.032, 0.095, 0.13), steel, 0.22); } // Left swan-neck wing pylon
+        if p == 28 { return make_cbox(vec3( 0.62, 0.62, -2.62), vec3(0.032, 0.095, 0.13), steel, 0.22); } // Right swan-neck wing pylon
+        if p == 29 { return make_cbox(vec3(-0.90, 0.69, -2.66), vec3(0.022, 0.075, 0.17), steel, 0.24); } // Left wingtip endplate
+        if p == 30 { return make_cbox(vec3( 0.90, 0.69, -2.66), vec3(0.022, 0.075, 0.17), steel, 0.24); } // Right wingtip endplate
+        return make_cbox(vec3(0.0, 0.72, -2.79), vec3(0.86, 0.012, 0.016), mat_craft_taillight(), 1.0); // Razor high-mount 3rd brake blade!
+    }
+
+    // -------------------------------------------------------------------------
+    // 64 .. 87: ARMORED FRONT BUMPER SENSORS, WHEEL-ARCH BRAKE DUCT VANES & UNDERBELLY DIFFUSER FINS!
+    // -------------------------------------------------------------------------
+    let k = part - 64;
+    if k < 8 {
+        // 4 front & rear trapezoidal wheel-arch aerodynamic louver slats (left & right)
+        let side = if (k & 1) == 0 { -1.0 } else { 1.0 };
+        let is_rear = k >= 4;
+        let slat = (k / 2) % 2;
+        let cz = if is_rear { -1.96 - float(slat) * 0.10 } else { 2.02 + float(slat) * 0.10 };
+        let cx = side * (if is_rear { 1.28 } else { 1.22 });
+        return make_cbox(vec3(cx, -0.18 + float(slat) * 0.10, cz), vec3(0.11, 0.020, 0.045), steel, 0.26);
+    }
+    if k < 14 {
+        // 6 lower rear underbody Venturi tunnel splitter fins flanking the twin exhaust nozzles!
+        let fi = k - 8;
+        let fx = (float(fi) - 2.5) * 0.34;
+        return make_cbox(vec3(fx, -0.34, -2.18), vec3(0.022, 0.065, 0.44), armor, 0.08);
+    }
+    if k < 20 {
+        // 6 forward nose tactical radar / aero-dam intake vanes under the front laser visor
+        let ni = k - 14;
+        let nx = (float(ni) - 2.5) * 0.28;
+        return make_cbox(vec3(nx, -0.10, 2.86), vec3(0.022, 0.085, 0.075), armor, 0.08);
+    }
+    return empty_cbox();
+}
+
+// Emits quad `d_idx` (`0..1023`) of Hero Cyber-Beast v3 cockpit, pillars, aero & spinning lift turbines!
+fn emit_hero_cyber_beast_detail(pose: CraftPose, d_idx: Int, t: Float) -> Quad {
+    // 0 .. 527: 88 Compact Hard-Surface Cockpit / Pillar / Aero Boxes (`88 x 6 = 528` quads!)
+    if d_idx < 528 {
+        let part = d_idx / 6;
+        let face = d_idx % 6;
+        let b = hero_v3_box_spec(part);
+        if b.mat == 0 {
+            return empty_quad();
+        }
+        return oriented_box_face(
+            hull_world(pose, b.center),
+            pose.right, pose.up, pose.fwd,
+            b.half * pose.scale, face,
+            QuadTag { mat: b.mat, seed: pose.seed, tint: b.tint, extra: b.extra }
+        );
+    }
+
+    // 528 .. 719: 4 x 8 SPINNING BRUSHED-TITANIUM LIFT TURBINE FAN BLADES INSIDE ALL 4 HOVER PODS (`32 x 6 = 192` quads!)
+    if d_idx < 720 {
+        let ti = d_idx - 528;
+        let pod = ti / 48; // 0..3 (FL, FR, RL, RR)
+        let rem = ti % 48;
+        let blade = rem / 6; // 0..7 spinning blades per hover turbine!
+        let face = rem % 6;
+
+        let sx = if (pod & 1) == 0 { -1.0 } else { 1.0 };
+        let is_rear = pod >= 2;
+        let cz = if is_rear { -1.42 } else { 1.50 };
+        let x_in = if is_rear { 1.12 } else { 1.06 };
+        let cx_t = sx * (x_in - 0.12);
+        let y_t = if is_rear { -0.45 } else { -0.47 };
+
+        let spin = t * 14.0 * sx + float(blade) * 0.785398;
+        let cs = cos(spin);
+        let sn = sin(spin);
+        // Rotated blade basis in vehicle local horizontal plane (pitched 20-deg like a real jet compressor blade!)
+        let b_rad = normalize(pose.right * cs + pose.fwd * sn);
+        let b_tan = normalize(-pose.right * sn + pose.fwd * cs);
+        let b_up = normalize(pose.up * 0.94 + b_tan * 0.34);
+        let b_chord = cross(b_up, b_rad);
+
+        let local_c = vec3(cx_t + cs * 0.12, y_t, cz + sn * 0.12);
+        let blade_tag = QuadTag { mat: mat_craft_body(), seed: pose.seed, tint: 0.26, extra: 3.0 };
+        return oriented_box_face(
+            hull_world(pose, local_c),
+            b_rad, b_up, b_chord,
+            vec3(0.11, 0.012, 0.032) * pose.scale, face, blade_tag
+        );
+    }
+
+    // 720 .. 815: ANGLED FORWARD A-PILLARS (`2` struts x 6) + SCULPTED ROOF CROWN SIDE RIBS (`2` x 6) +
+    //             REAR ENGINE BAY GLASS-LOUVER SHROUD FRAME (`12` x 6)
+    let ai = d_idx - 720;
+    if ai < 12 {
+        // Left & right steep angled brushed-stainless A-pillars framing the panoramic Cybertruck windshield!
+        let side = if ai < 6 { -1.0 } else { 1.0 };
+        let face = ai % 6;
+        let p_bot = hull_world(pose, vec3(side * 1.12, 0.40, 1.44));
+        let p_top = hull_world(pose, vec3(side * 0.80, 1.02, 0.16));
+        let axis = p_top - p_bot;
+        let half_l = length(axis) * 0.5;
+        let b_f = safe_norm(axis, pose.fwd);
+        let b_r = safe_norm(cross(b_f, pose.up), pose.right);
+        let b_u = cross(b_r, b_f);
+        let a_tag = QuadTag { mat: mat_craft_body(), seed: pose.seed, tint: 0.24, extra: 3.0 };
+        return oriented_box_face((p_bot + p_top) * 0.5, b_r, b_u, b_f, vec3(0.048 * pose.scale, 0.055 * pose.scale, half_l), face, a_tag);
+    }
+    return empty_quad();
+}

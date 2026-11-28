@@ -1,0 +1,38 @@
+# Smoke, lighting-mode & camera-preset verification for Megacity
+scene ../scene.esn
+window 320 180
+frame 0.0
+expect count faces.result = 349312
+expect hero.result[0].pilot_on = 1
+expect cam.result[0].distance > 5.0
+
+# Jump to Preset 2 (Monumental Stepped Ziggurat Up-Shot) via key '2' (ASCII 50)
+key 50 down
+frame 0.05
+key 50 up
+frame 0.10 to 0.30 every 0.10
+expect cam.result[0].preset = 1
+
+# Cycle Live Lighting Mode via key 'L' (ASCII 76): Daylight (0) -> Golden Sunset (1)
+key 76 down
+frame 0.35
+key 76 up
+frame 0.40
+expect mode.result[0].light_mode = 1
+
+# Toggle Continuous Showcase Flythrough via key '6' (ASCII 54)
+key 54 down
+frame 0.45
+key 54 up
+frame 0.50
+expect cam.result[0].auto_drift = 1
+
+# Toggle Live Playable Cyber-Beast Flight via key 'F' (ASCII 70) + Trigger Live Lightning Strike via key 'X' (ASCII 88)
+key 70 down
+key 88 down
+frame 0.55
+key 70 up
+key 88 up
+frame 0.60
+expect hero.result[0].pilot_on = 1
+expect mode.result[0].flash_pow > 0.2

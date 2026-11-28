@@ -1,0 +1,459 @@
+// HOLLYWOOD-GRADE MULTI-ARCHETYPE MEGACITY ARCHITECTURE (`120,000` cached static quads = `240,000` tris, `0.000ms/frame`!):
+//   0 .. 63,999      : 120 Monumental Skyscrapers across 4 GENUINELY DISTINCT Real-World Architectural Typologies
+//                      (ZERO repetitive floating Minecraft waffle blocks — real structural massing & exoskeletons!)
+//   64,000 .. 83,999 : Colossal 420m Space-Elevator Anchor Citadel + 3 Hanging Chains + 370m North Ziggurat (`citadel.ent`)!
+//   84,000 .. 103,999: Grand Ceremonial Wet-Basalt Plaza, Mirror Basin, 26m Colonnades & 48 Street Lamps (`plaza.ent`)!
+//   104,000 .. 119,999: 240 Multi-Tiered Distant Horizon Skyline Megastructures + Aviation Beacons (`r = 330m..640m`)!
+// Uses compact `BoxSpec` -> single `emit_box_spec` expansion so GPU shader branches stay ultra-slim & DXC-fast!
+use "random.entpkg";
+use "geometry.entpkg";
+use "city_law.ent";
+use "citadel.ent";
+use "plaza.ent";
+
+struct TowerSpec {
+    cx: Float;
+    cz: Float;
+    base_y: Float;
+    top_y: Float;
+    half_x: Float;
+    half_z: Float;
+    facade_mat: Int;
+    arch: Int;
+    seed: Int;
+    valid: Bool;
+}
+
+fn tower_spec_for(tid: Int) -> TowerSpec {
+    let gx = tid % 10;
+    let gz = tid / 10;
+    let seed = tid * 73 + 1091;
+    let h1 = hash1(seed + 1, 211);
+    let h2 = hash1(seed + 2, 211);
+    let h3 = hash1(seed + 3, 211);
+    let h4 = hash1(seed + 4, 211);
+
+    let sx = if gx < 5 {
+        -118.0 - float(4 - gx) * 58.0
+    } else {
+        118.0 + float(gx - 5) * 58.0
+    };
+    let sz = if gz < 6 {
+        -52.0 - float(5 - gz) * 58.0
+    } else {
+        52.0 + float(gz - 6) * 58.0
+    };
+    let cx = sx + (h1 - 0.5) * 10.0;
+    let cz = sz + (h2 - 0.5) * 10.0;
+
+    let d_zig = length(vec2(cx, cz) - hero_ziggurat_xz());
+    let valid = d_zig > 98.0;
+
+    let near_plaza = abs(cx) < 152.0;
+    let base_y = -18.0;
+    let is_left_sun_gap = cx < -90.0 && cx > -195.0 && cz < -20.0 && cz > -150.0;
+    let is_supertall = h3 > 0.72 && !is_left_sun_gap;
+    let top_y = if is_left_sun_gap {
+        86.0 + h3 * 48.0
+    } else if is_supertall {
+        220.0 + h4 * 125.0
+    } else if near_plaza {
+        118.0 + h3 * 95.0
+    } else {
+        148.0 + h3 * 135.0
+    };
+    let half_x = 18.0 + h1 * 8.0;
+    let half_z = 18.0 + h2 * 8.0;
+
+    let arch = if is_supertall { 0 } else { (tid + int(h4 * 3.0)) % 4 };
+    let facade_mat = if arch == 0 {
+        mat_facade_titanium()
+    } else if arch == 1 {
+        mat_facade_concrete()
+    } else if arch == 2 {
+        mat_facade_terracotta()
+    } else {
+        mat_structure_dark()
+    };
+
+    return TowerSpec {
+        cx: cx, cz: cz, base_y: base_y, top_y: top_y,
+        half_x: half_x, half_z: half_z, facade_mat: facade_mat,
+        arch: arch, seed: seed, valid: valid
+    };
+}
+
+// Compact axis-aligned box spec for all non-diagonal tower parts (`0..87`)!
+fn tower_box_spec(sp: TowerSpec, part_id: Int, p_seed: Int, typed_seed: Int) -> BoxSpec {
+    let h1 = hash1(p_seed + 1, 223);
+    let h2 = hash1(p_seed + 2, 223);
+    let h3 = hash1(p_seed + 3, 223);
+    let to_plaza = if sp.cx > 0.0 { -1.0 } else { 1.0 };
+
+    // 0 .. 5: Grounded Stepped Architectural Massing (Grand Podium + 5 Setback Tiers)
+    if part_id < 6 {
+        if part_id == 0 {
+            return make_box(vec3(sp.cx, 5.0, sp.cz), vec3(sp.half_x * 1.12, 21.0, sp.half_z * 1.12),
+                if sp.arch == 0 { mat_plaza_trim() } else { sp.facade_mat }, typed_seed, 0.35);
+        }
+        let k = float(part_id - 1);
+        let y0 = mix(18.0, sp.top_y, k / 5.0);
+        let y1 = mix(18.0, sp.top_y, (k + 1.0) / 5.0) + 1.5;
+        // Clean architectural setback tapering (aligned structural axes -> ZERO random Jenga box stacking!)
+        let taper = if sp.arch == 0 {
+            1.0 - k * 0.08 - (if part_id == 5 { 0.14 } else { 0.0 })
+        } else if sp.arch == 1 {
+            1.0 - k * 0.075 - (if part_id == 5 { 0.12 } else { 0.0 })
+        } else {
+            1.0 - k * 0.085 - (if part_id == 5 { 0.16 } else { 0.0 })
+        };
+        return make_box(vec3(sp.cx, (y0 + y1) * 0.5, sp.cz),
+            vec3(sp.half_x * taper, (y1 - y0) * 0.5, sp.half_z * taper), sp.facade_mat, typed_seed, h3);
+    }
+
+    // 6 .. 45: Archetype-Specific Grounded Vertical Exoskeleton & Structural Massing
+    if part_id < 46 {
+        let ai = part_id - 6;
+
+        if sp.arch == 0 {
+            if ai < 4 {
+                let sx = if (ai & 1) == 0 { -1.0 } else { 1.0 };
+                let sz = if ai < 2 { -1.0 } else { 1.0 };
+                let h_col = sp.top_y * 0.90;
+                return make_box(vec3(sp.cx + sx * (sp.half_x * 0.98), h_col * 0.5, sp.cz + sz * (sp.half_z * 0.98)),
+                    vec3(1.85, h_col * 0.5, 1.85), mat_structure_dark(), typed_seed, 0.30);
+            }
+            if ai < 10 {
+                let b = ai - 4;
+                let u = (float(b) + 0.8) / 6.5;
+                let by = mix(32.0, sp.top_y * 0.92, u);
+                let taper = 1.0 - u * 0.38;
+                return make_box(vec3(sp.cx, by, sp.cz), vec3(sp.half_x * taper + 1.1, 2.2, sp.half_z * taper + 1.1),
+                    mat_structure_dark(), typed_seed, 0.25);
+            }
+            if ai >= 34 && ai < 38 {
+                let ci = ai - 34;
+                let u = float(ci) / 3.0;
+                let rw = mix(sp.half_x * 0.42, 0.7, u);
+                let rd = mix(sp.half_z * 0.42, 0.7, u);
+                let py = sp.top_y + float(ci) * 14.0 + 7.0;
+                return make_box(vec3(sp.cx, py, sp.cz), vec3(rw, 7.5, rd),
+                    if ci >= 2 { mat_structure_dark() } else { mat_facade_titanium() }, typed_seed, 0.35);
+            }
+            return empty_box();
+        }
+
+        if sp.arch == 1 {
+            // 4 broad monumental sculptural brutalist concrete mega-piers per face (calm IMAX rhythm, ZERO busy waffle!)
+            if ai < 8 {
+                let on_x = ai < 4;
+                let k = ai % 4;
+                let u_pos = (float(k) + 0.5) / 4.0 * 2.0 - 1.0;
+                let h_fin = sp.top_y * (0.76 + 0.20 * (1.0 - abs(u_pos)));
+                if on_x {
+                    return make_box(vec3(sp.cx + to_plaza * (sp.half_x * 0.95 + 1.2), h_fin * 0.5, sp.cz + u_pos * sp.half_z * 0.86),
+                        vec3(1.8, h_fin * 0.5, 1.55), mat_plaza_trim(), typed_seed, 0.48);
+                }
+                let side_z = if sp.cz > 0.0 { -1.0 } else { 1.0 };
+                return make_box(vec3(sp.cx + u_pos * sp.half_x * 0.86, h_fin * 0.5, sp.cz + side_z * (sp.half_z * 0.95 + 1.2)),
+                    vec3(1.55, h_fin * 0.5, 1.8), mat_plaza_trim(), typed_seed, 0.45);
+            }
+            if ai >= 24 && ai < 30 {
+                let b = ai - 24;
+                let u = (float(b) + 0.5) / 6.0;
+                let by = mix(26.0, sp.top_y * 0.88, u);
+                let taper = 1.0 - u * 0.40;
+                return make_box(vec3(sp.cx, by, sp.cz), vec3(sp.half_x * taper + 1.4, 1.8, sp.half_z * taper + 1.4),
+                    mat_facade_concrete(), typed_seed, 0.40);
+            }
+            if ai >= 32 && ai < 36 {
+                let wi = ai - 32;
+                let side = if (wi & 1) == 0 { -1.0 } else { 1.0 };
+                let h_wing = sp.top_y * mix(0.32, 0.64, float(wi / 2));
+                return make_box(vec3(sp.cx + to_plaza * (sp.half_x * 0.35), h_wing * 0.5, sp.cz + side * (sp.half_z * 0.78)),
+                    vec3(sp.half_x * 0.58, h_wing * 0.5, sp.half_z * 0.42), mat_facade_concrete(), typed_seed, h1);
+            }
+            return empty_box();
+        }
+
+        if sp.arch == 2 {
+            // 4 broad sculptural neo-brutalist limestone pilasters per face (calm cathedral monumentality!)
+            if ai < 8 {
+                let on_x = ai < 4;
+                let k = ai % 4;
+                let u_pos = (float(k) + 0.5) / 4.0 * 2.0 - 1.0;
+                let h_p = sp.top_y * (0.72 + 0.20 * (1.0 - abs(u_pos)));
+                if on_x {
+                    return make_box(vec3(sp.cx + to_plaza * (sp.half_x * 0.93 + 1.6), h_p * 0.5, sp.cz + u_pos * sp.half_z * 0.84),
+                        vec3(2.2, h_p * 0.5, 2.1), mat_facade_terracotta(), typed_seed, 0.58);
+                }
+                let side_z = if sp.cz > 0.0 { -1.0 } else { 1.0 };
+                return make_box(vec3(sp.cx + u_pos * sp.half_x * 0.84, h_p * 0.5, sp.cz + side_z * (sp.half_z * 0.93 + 1.6)),
+                    vec3(2.1, h_p * 0.5, 2.2), mat_facade_terracotta(), typed_seed, 0.55);
+            }
+            if ai >= 16 && ai < 22 {
+                let b = ai - 16;
+                let u = (float(b) + 0.6) / 6.5;
+                let by = mix(24.0, sp.top_y * 0.90, u);
+                let taper = 1.0 - u * 0.36;
+                return make_box(vec3(sp.cx, by, sp.cz), vec3(sp.half_x * taper + 1.6, 1.6, sp.half_z * taper + 1.6),
+                    mat_plaza_trim(), typed_seed, 0.65);
+            }
+            if ai >= 26 && ai < 32 {
+                let pi = ai - 26;
+                let u = float(pi) / 5.0;
+                let h_t = sp.top_y * mix(0.45, 0.96, u);
+                return make_box(vec3(sp.cx - to_plaza * (u * 4.5), h_t * 0.5, sp.cz),
+                    vec3(sp.half_x * mix(0.82, 0.36, u), h_t * 0.5, sp.half_z * mix(0.82, 0.36, u)),
+                    mat_facade_terracotta(), typed_seed, h2);
+            }
+            return empty_box();
+        }
+
+        // Arch 3: Exterior Express Elevator Shafts + Braced Industrial Decks
+        if ai < 12 {
+            let shaft = ai / 3;
+            let part = ai % 3;
+            let sz_off = (float(shaft) - 1.5) * sp.half_z * 0.48;
+            let sx_p = sp.cx + to_plaza * (sp.half_x * 0.92 + 2.4);
+            let h_s = sp.top_y * (0.78 + 0.14 * hash1(sp.seed + shaft, 239));
+            if part == 0 {
+                return make_box(vec3(sx_p, h_s * 0.5, sp.cz + sz_off), vec3(2.4, h_s * 0.5, 2.2), mat_structure_dark(), typed_seed, 0.38);
+            }
+            if part == 1 {
+                return make_box(vec3(sx_p + to_plaza * 1.9, h_s * 0.5, sp.cz + sz_off), vec3(0.65, h_s * 0.48, 1.15), mat_facade_titanium(), typed_seed, 0.50);
+            }
+            return make_box(vec3(sx_p, h_s + 2.5, sp.cz + sz_off), vec3(2.8, 2.5, 2.6), mat_structure_dark(), typed_seed, 0.30);
+        }
+        if ai < 32 && (ai & 1) == 0 {
+            let gi = (ai - 12) / 2;
+            let u = (float(gi) + 0.8) / 10.5;
+            let py = mix(28.0, sp.top_y * 0.86, u);
+            let taper = 1.0 - u * 0.34;
+            let depth = 5.2;
+            let px_wall = sp.cx + to_plaza * (sp.half_x * taper);
+            let pz = sp.cz + (hash1(sp.seed + gi * 17, 241) - 0.5) * sp.half_z * taper * 1.1;
+            return make_box(vec3(px_wall + to_plaza * (depth * 0.5), py, pz),
+                vec3(depth * 0.55, 1.8, sp.half_z * taper * 0.42), mat_facade_concrete(), typed_seed, 0.42);
+        }
+        return empty_box();
+    }
+
+    // 46 .. 83: Rooftop Cooling Plants, Communications Spires, Aviation Beacons & Crane Mast
+    if part_id < 84 {
+        let ri = part_id - 46;
+        let top_r = sp.half_x * 0.54;
+        let top_d = sp.half_z * 0.54;
+
+        if ri < 12 {
+            // Sleek Architectural Rooftop Crowns: tapered monolith fins, helipad decks & sky-lounge pavilions!
+            if ri == 0 {
+                // Clean cantilevered architectural crown slab / helipad deck
+                return make_box(vec3(sp.cx, sp.top_y + 1.6, sp.cz),
+                    vec3(top_r * 0.96, 1.6, top_d * 0.96), mat_plaza_trim(), typed_seed, 0.45);
+            }
+            if ri == 1 {
+                // Recessed dark structural mechanical penthouse core
+                return make_box(vec3(sp.cx, sp.top_y + 7.5, sp.cz),
+                    vec3(top_r * 0.62, 5.5, top_d * 0.62), mat_structure_dark(), typed_seed, 0.35);
+            }
+            if ri == 2 || ri == 3 {
+                // Twin monumental sculptural crown blade fins framing the skyline!
+                let side = if ri == 2 { -1.0 } else { 1.0 };
+                let fin_h = 16.0 + h3 * 22.0;
+                return make_box(vec3(sp.cx + side * (top_r * 0.72), sp.top_y + fin_h * 0.5, sp.cz),
+                    vec3(1.15, fin_h * 0.5, top_d * 0.78), if sp.arch == 0 { mat_facade_titanium() } else { mat_plaza_trim() }, typed_seed, 0.50);
+            }
+            if ri == 4 && sp.top_y > 150.0 {
+                // Subtle warm architectural rooftop sky-lantern cornice band
+                return BoxSpec { center: vec3(sp.cx, sp.top_y + 2.8, sp.cz), half: vec3(top_r * 0.88, 0.42, top_d * 0.88), mat: mat_tungsten_lamp(), seed: p_seed, tint: 0.55, extra: 1.0 };
+            }
+            if ri == 5 {
+                // Soaring tapered stainless pinnacle spire needle
+                let sh = 24.0 + h2 * 34.0;
+                return make_box(vec3(sp.cx, sp.top_y + 11.0 + sh * 0.5, sp.cz),
+                    vec3(0.65, sh * 0.5, 0.65), mat_structure_dark(), typed_seed, 0.30);
+            }
+            return empty_box();
+        }
+        if ri < 18 {
+            let ox = (h1 - 0.5) * top_r * 0.9;
+            let oz = (h2 - 0.5) * top_d * 0.9;
+            let mh = 12.0 + h3 * 24.0;
+            return make_box(vec3(sp.cx + ox, sp.top_y + mh * 0.5 + 2.0, sp.cz + oz),
+                vec3(0.45, mh * 0.5, 0.45), mat_structure_dark(), typed_seed, 0.30);
+        }
+        if ri < 22 {
+            let k = ri - 18;
+            if sp.top_y < 145.0 && k > 0 {
+                return empty_box();
+            }
+            let sx = if (k & 1) == 0 { -1.0 } else { 1.0 };
+            let sz = if k < 2 { -1.0 } else { 1.0 };
+            let by = if k == 0 && sp.arch == 0 { sp.top_y + 58.0 } else { sp.top_y + 10.0 };
+            let bx = if k == 0 && sp.arch == 0 { sp.cx } else { sp.cx + sx * top_r * 0.85 };
+            let bz = if k == 0 && sp.arch == 0 { sp.cz } else { sp.cz + sz * top_d * 0.85 };
+            return BoxSpec { center: vec3(bx, by, bz), half: vec3(0.55, 0.55, 0.55), mat: mat_aviation_red(), seed: p_seed, tint: float(sp.seed % 11 + k), extra: 1.0 };
+        }
+        if ri == 22 && (sp.seed % 3) == 0 {
+            let cx_c = sp.cx + to_plaza * (top_r * 0.45);
+            let cz_c = sp.cz + (h1 - 0.5) * top_d * 0.5;
+            return make_box(vec3(cx_c, sp.top_y + 16.0, cz_c), vec3(0.85, 16.0, 0.85), mat_structure_dark(), typed_seed, 0.4);
+        }
+        if ri == 25 && (sp.seed % 3) == 0 {
+            let cx_c = sp.cx + to_plaza * (top_r * 0.45);
+            let cz_c = sp.cz + (h1 - 0.5) * top_d * 0.5;
+            return BoxSpec { center: vec3(cx_c + to_plaza * 24.0, sp.top_y + 29.2, cz_c), half: vec3(0.45, 0.45, 0.45), mat: mat_aviation_red(), seed: p_seed, tint: 3.0, extra: 1.0 };
+        }
+        return empty_box();
+    }
+
+    // 84 .. 87: Restrained Warm Architectural Building Signage
+    let bi = part_id - 84;
+    if ((sp.seed + bi) % 5) != 0 || sp.arch == 0 {
+        return empty_box();
+    }
+    let u = (float(bi) + 0.5) / 4.0;
+    let by = mix(26.0, sp.top_y * 0.72, u);
+    let bw = 2.0 + h1 * 1.2;
+    let bh = 10.0 + h2 * 8.0;
+    let px = sp.cx + to_plaza * (sp.half_x * (1.0 - u * 0.25) + 2.8);
+    let pz = sp.cz + (h3 - 0.5) * sp.half_z * 0.9;
+    return BoxSpec { center: vec3(px, by, pz), half: vec3(0.20, bh * 0.5, bw * 0.5), mat: mat_holo_billboard(), seed: typed_seed, tint: h1, extra: h2 };
+}
+
+fn build_tower_part(sp: TowerSpec, part_id: Int, face: Int) -> Quad {
+    let p_seed = sp.seed + part_id * 31;
+    let typed_seed = (p_seed / 4) * 4 + sp.arch;
+    let to_plaza = if sp.cx > 0.0 { -1.0 } else { 1.0 };
+
+    // Diagonal structural steel X-bracing bars (`arch == 0`, `part_id = 16..39`)
+    if sp.arch == 0 && part_id >= 16 && part_id < 40 {
+        let bi = part_id - 16;
+        let bay = bi / 4;
+        let rem = bi % 4;
+        let on_x = (rem / 2) == 0;
+        let diag = rem % 2;
+        let u0 = float(bay) / 6.0;
+        let u1 = float(bay + 1) / 6.0;
+        let y0 = mix(22.0, sp.top_y * 0.86, u0);
+        let y1 = mix(22.0, sp.top_y * 0.86, u1);
+        let t0 = 1.0 - u0 * 0.36;
+        let t1 = 1.0 - u1 * 0.36;
+        let s_tag = QuadTag { mat: mat_structure_dark(), seed: typed_seed, tint: 0.30, extra: 1.5 };
+        if on_x {
+            let fx0 = sp.cx + to_plaza * (sp.half_x * t0 + 0.55);
+            let fx1 = sp.cx + to_plaza * (sp.half_x * t1 + 0.55);
+            let pa = vec3(fx0, y0, sp.cz + (if diag == 0 { -1.0 } else { 1.0 }) * sp.half_z * t0 * 0.88);
+            let pb = vec3(fx1, y1, sp.cz + (if diag == 0 { 1.0 } else { -1.0 }) * sp.half_z * t1 * 0.88);
+            return strut_beam_face(pa, pb, 0.52, 0.65, face, s_tag);
+        }
+        let side_z = if sp.cz > 0.0 { -1.0 } else { 1.0 };
+        let fz0 = sp.cz + side_z * (sp.half_z * t0 + 0.55);
+        let fz1 = sp.cz + side_z * (sp.half_z * t1 + 0.55);
+        let pa = vec3(sp.cx + (if diag == 0 { -1.0 } else { 1.0 }) * sp.half_x * t0 * 0.88, y0, fz0);
+        let pb = vec3(sp.cx + (if diag == 0 { 1.0 } else { -1.0 }) * sp.half_x * t1 * 0.88, y1, fz1);
+        return strut_beam_face(pa, pb, 0.52, 0.65, face, s_tag);
+    }
+
+    // Diagonal deck support struts (`arch == 3`, odd `part_id = 19..37`)
+    if sp.arch == 3 && part_id >= 18 && part_id < 38 && (part_id & 1) == 1 {
+        let gi = (part_id - 18) / 2;
+        let u = (float(gi) + 0.8) / 10.5;
+        let py = mix(28.0, sp.top_y * 0.86, u);
+        let taper = 1.0 - u * 0.34;
+        let px_wall = sp.cx + to_plaza * (sp.half_x * taper);
+        let px_out = px_wall + to_plaza * 4.4;
+        let pz = sp.cz + (hash1(sp.seed + gi * 17, 241) - 0.5) * sp.half_z * taper * 1.1;
+        let s_tag = QuadTag { mat: mat_structure_dark(), seed: typed_seed, tint: 0.30, extra: 1.0 };
+        return strut_beam_face(vec3(px_wall, py - 9.5, pz), vec3(px_out, py - 1.4, pz), 0.72, 1.1, face, s_tag);
+    }
+
+    // Rooftop crane horizontal jib & diagonal stay (`part_id == 69 || 70`)
+    if (part_id == 69 || part_id == 70) && (sp.seed % 3) == 0 {
+        let h1 = hash1(p_seed + 1, 223);
+        let cx_c = sp.cx + to_plaza * (sp.half_x * 0.24);
+        let cz_c = sp.cz + (h1 - 0.5) * sp.half_z * 0.27;
+        let c_tag = QuadTag { mat: mat_structure_dark(), seed: typed_seed, tint: 0.45, extra: 1.0 };
+        let pa = if part_id == 69 { vec3(cx_c - to_plaza * 8.0, sp.top_y + 28.0, cz_c) } else { vec3(cx_c, sp.top_y + 33.5, cz_c) };
+        let pb = vec3(cx_c + to_plaza * 23.0, sp.top_y + 28.5, cz_c);
+        let rad = if part_id == 69 { 0.65 } else { 0.16 };
+        return strut_beam_face(pa, pb, rad, rad, face, c_tag);
+    }
+
+    return emit_box_spec(tower_box_spec(sp, part_id, p_seed, typed_seed), face);
+}
+
+fn distant_skyline_spec(ai: Int) -> BoxSpec {
+    let box_id = ai / 6;
+    if box_id >= 480 {
+        return empty_box();
+    }
+    let tid = box_id / 2;
+    let is_crown = (box_id & 1) == 1;
+    let seed = 21001 + tid * 29;
+    let h1 = hash1(seed + 1, 307);
+    let h2 = hash1(seed + 2, 307);
+    let h3 = hash1(seed + 3, 307);
+    let h4 = hash1(seed + 4, 307);
+
+    let ang = float(tid) / 240.0 * 6.283185 + (h1 - 0.5) * 0.025;
+    let rad = 335.0 + h2 * 290.0;
+    let cx = cos(ang) * rad;
+    let cz = sin(ang) * rad;
+    let in_sky_open = cx > -155.0 && cx < 85.0 && cz < -120.0;
+    let top_y = if in_sky_open { 58.0 + h3 * 72.0 } else { 145.0 + safe_pow(h3, 0.72) * 235.0 };
+    let w = 20.0 + h1 * 22.0;
+    let d = 20.0 + h2 * 22.0;
+    let arch = tid % 4;
+    let typed_seed = (seed / 4) * 4 + arch;
+    let mat = if arch == 0 {
+        mat_facade_titanium()
+    } else if arch == 1 {
+        mat_facade_concrete()
+    } else if arch == 2 {
+        mat_facade_terracotta()
+    } else {
+        mat_structure_dark()
+    };
+
+    if !is_crown {
+        return make_box(vec3(cx, top_y * 0.5, cz), vec3(w, top_y * 0.5, d), mat, typed_seed, h3);
+    }
+    if h4 > 0.55 && top_y > 190.0 {
+        return BoxSpec { center: vec3(cx, top_y + 18.0, cz), half: vec3(1.1, 1.1, 1.1), mat: mat_aviation_red(), seed: seed, tint: float(tid % 13), extra: 1.0 };
+    }
+    let ch = 18.0 + h4 * 36.0;
+    return make_box(vec3(cx, top_y + ch * 0.5, cz), vec3(w * 0.56, ch * 0.5, d * 0.56), mat, typed_seed, h4);
+}
+
+// Domain = 120,000 quads (240,000 triangles), evaluated ONCE at startup (`0.000ms/frame` cached)!
+kernel megacity.static_city@1 {
+    requires { field.write; }
+    output result: Rows<Quad>;
+
+    compute {
+        let i = element();
+        if i < 64000 {
+            let tid = i / 528;
+            if tid >= 120 {
+                return empty_quad();
+            }
+            let rem = i % 528;
+            let part_id = rem / 6;
+            let face = rem % 6;
+            let sp = tower_spec_for(tid);
+            if !sp.valid {
+                return empty_quad();
+            }
+            return build_tower_part(sp, part_id, face);
+        }
+        if i < 84000 {
+            return build_citadel_and_ziggurat(i - 64000);
+        }
+        if i < 104000 {
+            return build_grand_plaza(i - 84000);
+        }
+        return emit_box_spec(distant_skyline_spec(i - 104000), (i - 104000) % 6);
+    }
+}

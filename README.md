@@ -12,6 +12,7 @@ Interactive showcase worlds, games, and real-time simulations built purely in **
 | --- | --- | --- | --- |
 | **[Eden](./eden/README.md)** | `260m × 260m` hardware-RT living woodland creek & wildflower valley (`530,720` procedural triangles, 4-mood Genesis Bloom wavefront, forked lightning & thunder, ONCE-cached 16× aniso PBR, 48 kHz procedural nature audio, ~260 KB total, zero external assets) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`eden/scene.esn`](./eden/scene.esn) |
 | **[Nimbus](./nimbus/README.md)** | 5-Pillar SOTA closed-loop real-time volumetric cloudscape & alpine fjord (`64×64×24` live 3D JFA SDF + 3D multi-bounce radiance GI + incompressible 3D Navier-Stokes with rain/virga & shockwave carving, planar-mirrored ocean cloud reflections, Hillaire planetary atmosphere LUTs, 48 kHz spatial wind & thunder audio, zero external assets) | [`nimbus_clouds.entpkg`](https://github.com/entpkg/nimbus_clouds.entpkg), [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`nimbus/scene.esn`](./nimbus/scene.esn) |
+| **[Megacity](./megacity/README.md)** | Playable zero-asset hardware-RT futuristic metropolis (`349,312` raster tris + `244,608` multi-mesh RT tris, 4 shared RT passes with Quantum Phase-Breach wall disintegration & see-through portal, playable *Cyber-Beast v4* flight with Mach Nitro & Holo-Boost Sky-Gates, ONCE-cached 16× aniso PBR, 48 kHz cinema synth score) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`megacity/scene.esn`](./megacity/scene.esn) |
 
 ---
 
@@ -55,13 +56,14 @@ export ENTELECHY_PACKAGES="<path-to-entelechy>/packages:<path-to-entelechy-shelf
 ```sh
 entelechy-player eden/scene.esn --backend gpu --window 1280x720
 entelechy-player nimbus/scene.esn --backend gpu --window 1280x720 --memory 2048
+entelechy-player megacity/scene.esn --backend gpu --window 1280x720
 ```
 
 ### 4. Verify Deterministically
 
 ```sh
-entelechy check eden/scene.esn nimbus/scene.esn
-entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay
+entelechy check eden/scene.esn nimbus/scene.esn megacity/scene.esn
+entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay megacity/tests/megacity.replay
 ```
 
 ---

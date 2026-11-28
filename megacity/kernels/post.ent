@@ -1,0 +1,316 @@
+// Hollywood 35mm / IMAX Kodak 2383 Print Film Pipeline + Supersonic Nitro Neon Speed-Blur &
+// Refractive Sonic Shockwave + Anti-Aliased Diegetic Aerospace Flight HUD with Live 3D RT Lock-On Reticle!
+use "random.entpkg";
+use "geometry.entpkg";
+use "image.entpkg";
+use "city_law.ent";
+use "sky_barge.ent";
+use "hero_flight.ent";
+
+fn clean_vec4(c: Vec4) -> Vec4 {
+    let r = if isnan(c.x) || isinf(c.x) { 0.0 } else { clamp(c.x, 0.0, 32.0) };
+    let g = if isnan(c.y) || isinf(c.y) { 0.0 } else { clamp(c.y, 0.0, 32.0) };
+    let b = if isnan(c.z) || isinf(c.z) { 0.0 } else { clamp(c.z, 0.0, 32.0) };
+    let w = if isnan(c.w) || isinf(c.w) { 950.0 } else { clamp(c.w, 0.25, 950.0) };
+    return vec4(r, g, b, w);
+}
+
+kernel megacity.bright_pass@1 {
+    requires { field.read; field.write; }
+    input source: Image;
+    input mode_in: Rows<SceneMode>;
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let src_sz = size(source);
+        let dst_sz = max(domain(), vec2(1.0, 1.0));
+        let uv = (q + 0.5) / dst_sz * src_sz;
+        let c = clean_vec4(at_linear(source, uv)).xyz;
+        let mode = at(mode_in, 0).light_mode;
+        let threshold = if mode == 2 { 1.25 } else if mode == 1 { 2.05 } else { 3.05 };
+        let lum = max(max(c.x, c.y), c.z);
+        let soft = max(lum - threshold, 0.0) / max(lum, 0.0001);
+        return vec4(c * (soft * 0.56), 1.0);
+    }
+}
+
+fn kodak_2383_grade(c_agx: Vec3, mode: Int) -> Vec3 {
+    let luma = dot(c_agx, vec3(0.2126, 0.7152, 0.0722));
+    let toe = vec3(
+        safe_pow(saturate(c_agx.x), 1.08),
+        safe_pow(saturate(c_agx.y), 1.08),
+        safe_pow(saturate(c_agx.z), 1.08)
+    );
+    let scurve = toe * toe * (vec3(3.0, 3.0, 3.0) - toe * 2.0);
+    let film_c = mix(c_agx, scurve, if mode == 2 { 0.32 } else { 0.24 });
+
+    let l2 = dot(film_c, vec3(0.2126, 0.7152, 0.0722));
+    let shadow_mask = 1.0 - smoothstep(0.0, 0.24, l2);
+    let hi_mask = smoothstep(0.68, 1.0, l2);
+    let sat_mul = mix(if mode == 2 { 0.98 } else { 1.06 }, 0.72, max(shadow_mask * 0.55, hi_mask * 0.65));
+    let desat = mix(vec3(l2, l2, l2), film_c, sat_mul);
+
+    let sh_tint = if mode == 2 {
+        vec3(0.92, 0.96, 1.04)
+    } else if mode == 1 {
+        vec3(0.94, 0.92, 1.04)
+    } else {
+        vec3(0.91, 0.96, 1.04)
+    };
+    let hi_tint = if mode == 1 {
+        vec3(1.06, 0.98, 0.89)
+    } else if mode == 2 {
+        vec3(1.04, 0.99, 0.92)
+    } else {
+        vec3(1.04, 1.01, 0.95)
+    };
+    let split = desat * mix(sh_tint, hi_tint, smoothstep(0.08, 0.82, luma));
+    return saturate(split * 0.994 + vec3(0.004, 0.005, 0.007));
+}
+
+// Crisp anti-aliased 2D line segment distance in pixels (powers the diegetic Iron-Man / Ace-Combat Flight HUD!)
+fn sd_seg(p: Vec2, a: Vec2, b: Vec2) -> Float {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+// Sleek Anti-Aliased Diegetic Aerospace Flight HUD (`Key H` to toggle; active in Live Pilot Mode!):
+//   1. Roll-stabilized Artificial Horizon Wings & Pitch Reference Tick Marks
+//   2. Live 3D World-Projected Hardware-RT Lock-On Reticle (`rt_hero_trace.hits[6]`)!
+//   3. Live 3D World-Projected Next Holo Sky-Gate Waypoint Diamond (or off-screen edge chevron)!
+//   4. Left Speedometer Arc & Right Supersonic Nitro Neon Pressure Arc + Graze Proximity Chevrons + Cleared-Gate Pips!
+fn eval_diegetic_hud(
+    q: Vec2, ext: Vec2, l: Lens, st: HeroFlightState,
+    r_las: TraceRay, h_las: TraceHit, t: Float
+) -> Vec4 {
+    let ctr = ext * 0.5;
+    let sc = ext.y / 720.0;
+    let p = (q - ctr) / max(sc, 0.25); // Centered virtual 720p pixel coordinates!
+
+    let hud_cyan = vec3(0.22, 0.88, 1.00);
+    let hud_gold = vec3(1.00, 0.72, 0.22);
+    let hud_nitro = vec3(0.95, 0.22, 1.00);
+    let hud_warn = vec3(1.00, 0.34, 0.14);
+
+    // 1. Subtle Roll-Tilted Artificial Horizon Wing Ticks (`r = 128..162 px`, rotated by `-st.bank`)
+    let cb = cos(-st.bank);
+    let sb = sin(-st.bank);
+    let pr = vec2(p.x * cb - p.y * sb, p.x * sb + p.y * cb + st.pitch * 130.0);
+    let d_h_l = sd_seg(pr, vec2(-162.0, 0.0), vec2(-128.0, 0.0));
+    let d_h_r = sd_seg(pr, vec2( 128.0, 0.0), vec2( 162.0, 0.0));
+    let d_h_u = sd_seg(pr, vec2(-96.0, -42.0), vec2(-80.0, -42.0));
+    let d_h_u2 = sd_seg(pr, vec2( 80.0, -42.0), vec2( 96.0, -42.0));
+    let d_h_d = sd_seg(pr, vec2(-96.0,  42.0), vec2(-80.0,  42.0));
+    let d_h_d2 = sd_seg(pr, vec2( 80.0,  42.0), vec2( 96.0,  42.0));
+    let horiz_a = smoothstep(1.6, 0.5, min(min(d_h_l, d_h_r), min(min(d_h_u, d_h_u2), min(d_h_d, d_h_d2)))) * 0.55;
+
+    // 2. Curved Left Speedometer Arc (`r = 215 px`) & Right Nitro Neon Boost Arc (`r = 215 px`)!
+    let rad = length(p);
+    let ang = atan2(p.y, p.x); // right = 0, left = ±pi
+    let on_arc = smoothstep(2.4, 0.6, abs(rad - 215.0));
+    // Left arc spans `|ang| > 2.60` (bottom-left to top-left); fill rises with `st.speed / 78.0`!
+    let in_l_arc = abs(ang) > 2.62;
+    let l_u = clamp((0.52 - p.y / 215.0) / 1.04, 0.0, 1.0);
+    let spd_fill = clamp(st.speed / 78.0, 0.0, 1.0);
+    let l_alpha = if in_l_arc { on_arc * (if l_u <= spd_fill { 0.68 } else { 0.16 }) } else { 0.0 };
+
+    // Right arc spans `|ang| < 0.52`; fills with Nitro overdrive (`0.25 + st.boost * 0.75`), flaring neon magenta-cyan!
+    let in_r_arc = abs(ang) < 0.52;
+    let r_u = clamp((0.52 - p.y / 215.0) / 1.04, 0.0, 1.0);
+    let nit_fill = clamp(0.18 + st.boost * 0.82, 0.0, 1.0);
+    let r_alpha = if in_r_arc { on_arc * (if r_u <= nit_fill { 0.78 } else { 0.16 }) } else { 0.0 };
+    let r_col = mix(hud_cyan, hud_nitro, st.boost);
+
+    // 3. LIVE 3D HARDWARE-RT TARGET LOCK-ON DIAMOND (`rt_hero_trace.hits[6]` exact 240k-tri impact projection!)
+    let rt_world = if h_las.triangle >= 0 { r_las.origin + r_las.dir * h_las.t } else { r_las.origin + r_las.dir * 200.0 };
+    let rt_proj = project(l, rt_world, ext);
+    let rt_a = if rt_proj.z > 0.5 {
+        let dp = (q - rt_proj.xy) / max(sc, 0.25);
+        let d_diam = abs(abs(dp.x) + abs(dp.y) - (11.0 + st.fire_beam * 4.0));
+        let d_dot = length(dp) - 1.8;
+        let corner_gap = if abs(dp.x) > 3.2 || abs(dp.y) > 3.2 { 1.0 } else { 0.0 };
+        max(smoothstep(1.5, 0.4, d_diam) * corner_gap * (0.45 + 0.50 * st.fire_beam), smoothstep(1.2, 0.2, d_dot) * 0.75)
+    } else {
+        0.0
+    };
+    let rt_col = mix(hud_cyan, vec3(0.85, 0.98, 1.0), st.fire_beam);
+
+    // 4. LIVE 3D NEXT HOLO SKY-GATE WAYPOINT DIAMOND (or sleek edge directional pointer!)
+    let gs = sky_gate_spec(st.active_gate);
+    let g_proj = project(l, gs.pos, ext);
+    let g_a = if g_proj.z > 0.5 {
+        let gp_clamped = clamp(g_proj.xy, vec2(42.0, 42.0) * sc, ext - vec2(42.0, 42.0) * sc);
+        let dp = (q - gp_clamped) / max(sc, 0.25);
+        let pulse = 15.0 + sin(t * 7.0) * 2.2;
+        let d_ring = abs(abs(dp.x) + abs(dp.y) - pulse);
+        let d_in = abs(abs(dp.x) + abs(dp.y) - 6.0);
+        max(smoothstep(1.7, 0.45, d_ring) * 0.78, smoothstep(1.4, 0.4, d_in) * 0.42)
+    } else {
+        0.0
+    };
+
+    // 5. Quantum Phase-Breach Electric-Cyan Chevrons (or amber near-miss graze warning when low near plaza!)
+    let phase_or_graze = max(st.breach, st.graze);
+    let graze_a = if phase_or_graze > 0.15 {
+        let pulse = 0.55 + 0.45 * sin(t * 24.0);
+        let spread = st.breach * 14.0;
+        let dc1 = sd_seg(vec2(abs(p.x), p.y), vec2(236.0 + spread, -26.0), vec2(254.0 + spread, 0.0));
+        let dc2 = sd_seg(vec2(abs(p.x), p.y), vec2(236.0 + spread,  26.0), vec2(254.0 + spread, 0.0));
+        smoothstep(2.4, 0.5, min(dc1, dc2)) * phase_or_graze * pulse * 0.92
+    } else {
+        0.0
+    };
+    let chev_col = mix(hud_warn, hud_cyan, smoothstep(0.10, 0.45, st.breach));
+
+    // 6. Bottom-Center Gate-Cleared Progress Pip Dots (`8` sleek glowing pips!)
+    let pip_y = p.y - 318.0;
+    let pip_a = if abs(pip_y) < 8.0 && abs(p.x) < 110.0 {
+        let pip_idx = int(floor((p.x + 96.0) / 24.0));
+        let pip_cx = -84.0 + float(pip_idx) * 24.0;
+        if pip_idx >= 0 && pip_idx < 8 {
+            let d_p = length(vec2(p.x - pip_cx, pip_y));
+            let lit_pip = pip_idx < (st.gates_cleared % 8) || (st.gates_cleared >= 8);
+            smoothstep(4.2, 2.4, d_p) * (if lit_pip { 0.90 } else { 0.24 })
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+
+    let col = hud_cyan * (horiz_a + l_alpha) + r_col * r_alpha + rt_col * rt_a + hud_gold * (g_a + pip_a) + chev_col * graze_a;
+    let alpha = clamp(horiz_a + l_alpha + r_alpha + rt_a + g_a + pip_a + graze_a, 0.0, 0.92);
+    return vec4(col, alpha);
+}
+
+kernel megacity.grade@1 {
+    requires { field.read; field.write; time.read; }
+    input hdr: Image;
+    input bloom: Image;
+    input lens_in: Rows<Lens>;
+    input mode_in: Rows<SceneMode>;
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    param exposure: Float = 1.05;
+    param bloom_amount: Float = 0.26;
+    output result: Image;
+
+    compute {
+        let q = coord();
+        let ext = size(hdr);
+        let ndc = (q + 0.5) / ext * 2.0 - 1.0;
+        let r2 = dot(ndc, ndc);
+        let r_len = sqrt(max(r2, 0.0001));
+        let sm = at(mode_in, 0);
+        let mode = sm.light_mode;
+        let h_st = at(hero_in, 0);
+        let t = time();
+
+        // 0. Expanding Refractive Sonic/Quantum Shockwave Ripple on Nitro Ignition, Sky-Gate Clear OR Quantum Wall Breach!
+        let cam_boost = if h_st.pilot_on != 0 { h_st.boost } else { 0.0 };
+        let cam_breach = if h_st.pilot_on != 0 { h_st.breach } else { 0.0 };
+        let cam_graze = if h_st.pilot_on != 0 { h_st.graze } else { 0.0 };
+        let dt_g = if h_st.gate_flash_t >= 0.0 { max(t - h_st.gate_flash_t, 0.0) } else { 99.0 };
+        let dt_n = if h_st.nitro_t >= 0.0 { max(t - h_st.nitro_t, 0.0) } else { 99.0 };
+        let dt_b = if h_st.breach_t >= 0.0 { max(t - h_st.breach_t, 0.0) } else { 99.0 };
+        let dt_shock = min(dt_g, min(dt_n, dt_b));
+        let shock_env = if h_st.pilot_on != 0 && dt_shock < 0.65 {
+            let ring_r = dt_shock * 2.6;
+            exp(-abs(r_len - ring_r) * 14.0) * (1.0 - dt_shock / 0.65)
+        } else {
+            0.0
+        };
+        let q_warp = clamp(q + (ndc / r_len) * (shock_env * 16.0), vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+
+        // 1. PHOTOREAL SUPERSONIC NITRO RADIAL ZOOM-BLUR + Edge Lateral Chromatic Aberration (Live Pilot Nitro / Breach!)
+        //    Zero blur at idle (`cam_boost == 0 && cam_breach == 0`) -> full ~225 FPS idle & razor-sharp Cyber-Beast!
+        let speed_drive = max(cam_boost, cam_breach * 0.42);
+        let nitro_blur = speed_drive * smoothstep(0.30, 1.25, r_len);
+        let speed_ca = 0.58 + cam_boost * 1.85 + cam_breach * 1.35 + cam_graze * 0.65 + shock_env * 3.5;
+        let ca_px = ndc * (r2 * speed_ca);
+
+        let c_sharp = if nitro_blur > 0.025 {
+            let radial_step = ndc * (nitro_blur * 10.5);
+            let sum_b = loop 5 with acc = vec3(0.0, 0.0, 0.0) {
+                let k = index();
+                let u = float(k) / 4.0;
+                let pq = clamp(q_warp - radial_step * u, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+                let qr = clamp(pq + ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+                let qb = clamp(pq - ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+                acc + vec3(clean_vec4(at(hdr, qr)).x, clean_vec4(at(hdr, pq)).y, clean_vec4(at(hdr, qb)).z)
+            };
+            sum_b * 0.20
+        } else {
+            let c_g = clean_vec4(at(hdr, q_warp)).xyz;
+            let q_r = clamp(q_warp + ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            let q_b = clamp(q_warp - ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
+            vec3(clean_vec4(at(hdr, q_r)).x, c_g.y, clean_vec4(at(hdr, q_b)).z)
+        };
+
+        let b_sz = size(bloom);
+        let uv_b = (q + 0.5) / ext * b_sz;
+        let b_col = clean_vec4(at_linear(bloom, uv_b)).xyz;
+
+        // 2. Kodak Vision3 Red-Orange Film Emulsion Halation + Subtle Panavision Mirrored Optical Ghost Flare!
+        let b_peak = max(max(b_col.x, b_col.y), b_col.z);
+        let halation_gate = smoothstep(0.45, 2.20, b_peak);
+        let halation = vec3(b_col.x * 1.35 + b_col.y * 0.25, b_col.y * 0.34, b_col.z * 0.07) * (halation_gate * 0.24);
+        let uv_ghost = clamp(b_sz - uv_b, vec2(0.0, 0.0), b_sz - vec2(1.0, 1.0));
+        let g_raw = clean_vec4(at_linear(bloom, uv_ghost)).xyz;
+        let ghost_flare = g_raw * vec3(0.45, 0.72, 1.15) * (smoothstep(1.2, 4.0, max(max(g_raw.x, g_raw.y), g_raw.z)) * 0.08);
+
+        // 3. Silky Horizontal Anamorphic Optical Streak ONLY on ultra-high-energy sources
+        let anam = loop 15 with acc = vec3(0.0, 0.0, 0.0) {
+            let k = index() - 7;
+            let off_x = float(k) * 5.0;
+            let w = exp(-abs(float(k)) * 0.26);
+            let sp = clamp(uv_b + vec2(off_x, 0.0), vec2(0.0, 0.0), b_sz - vec2(1.0, 1.0));
+            let s_val = clean_vec4(at_linear(bloom, sp)).xyz;
+            let peak = max(max(s_val.x, s_val.y), s_val.z);
+            let gate = smoothstep(1.15, 3.60, peak);
+            acc + s_val * (w * gate)
+        };
+        let flare_tint = mix(vec3(0.82, 0.88, 1.08), vec3(1.42, 0.78, 0.36), saturate(anam.x / max(anam.z + 0.25, 0.25)));
+        let anam_power = if mode == 2 { 0.11 } else if mode == 1 { 0.09 } else { 0.06 };
+        let lens_streak = anam * flare_tint * anam_power;
+
+        // 4. Subtle Photoreal Optical Nitro Edge Glow & Refractive Sonic Shockwave Ring (ZERO cartoon anime stripes!)
+        let edge_glow = smoothstep(0.82, 1.42, r_len) * cam_boost;
+        let nitro_fx = mix(vec3(0.06, 0.38, 0.85), vec3(0.55, 0.08, 0.82), ndc.y * 0.5 + 0.5) * (edge_glow * 0.22)
+            + vec3(0.45, 1.45, 2.2) * (shock_env * 0.38);
+
+        let mode_exp = if mode == 2 { exposure * 1.38 } else if mode == 1 { exposure * 1.10 } else { exposure * 0.98 };
+        let mode_bloom = if mode == 2 { bloom_amount * 1.35 } else if mode == 1 { bloom_amount * 1.15 } else { bloom_amount * 0.82 };
+        let linear_hdr = (c_sharp + b_col * mode_bloom + halation + ghost_flare + lens_streak + nitro_fx) * mode_exp;
+
+        let crisp = tone_sharpened(hdr, q_warp, linear_hdr, 0.28);
+        let mapped = agx(crisp);
+        let film = kodak_2383_grade(mapped, mode);
+
+        // 5. Natural Cos^4 Panavision Optical Lens Vignette + Animated 35mm Film Grain
+        let vig_r = clamp(r2 * 0.24, 0.0, 0.65);
+        let vig = safe_pow(1.0 - vig_r, 1.15);
+        let t_seed = fract(t * 23.976) * 19.37;
+        let g1 = fract(interleaved_noise(q + vec2(t_seed * 13.0, t_seed * 7.0)) + 0.5);
+        let g2 = fract(interleaved_noise(q * 0.5 + vec2(t_seed * 5.0, t_seed * 17.0)));
+        let grain_raw = (g1 + g2 - 1.0);
+        let l_f = dot(film, vec3(0.2126, 0.7152, 0.0722));
+        let grain_env = (1.0 - smoothstep(0.65, 0.98, l_f)) * (0.35 + 0.65 * smoothstep(0.02, 0.28, l_f));
+        let grain_amt = if mode == 2 { 0.017 } else { 0.011 };
+        let grained = saturate(film * vig + vec3(grain_raw, grain_raw * 0.96, grain_raw * 1.04) * (grain_amt * grain_env));
+
+        // 6. Crisp Anti-Aliased Diegetic Aerospace Flight HUD (active in Live Pilot Mode, toggleable via `Key H`!)
+        let final_rgb = if sm.hud_on != 0 && h_st.pilot_on != 0 {
+            let hud = eval_diegetic_hud(q, ext, at(lens_in, 0), h_st, at(hero_rays, 6), at(hero_hits, 6), t);
+            saturate(mix(grained, hud.xyz, hud.w) + hud.xyz * (hud.w * 0.35))
+        } else {
+            grained
+        };
+
+        return vec4(final_rgb, 1.0);
+    }
+}

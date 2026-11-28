@@ -1,0 +1,130 @@
+// Supporting Background Traffic Vehicles (`craft_id = 1..2519`) — subtle, crisp dark-charcoal/weathered-steel
+// airborne capsules & commuters streaming gracefully across the blazing white-gold sky (`uploaded_media`!)
+// ZERO neon-blue toy underside blocks competing with our ONE Hero Flying *Cyber-Beast*!
+use "random.entpkg";
+use "geometry.entpkg";
+use "city_law.ent";
+
+struct CraftPose {
+    pos: Vec3;
+    right: Vec3;
+    up: Vec3;
+    fwd: Vec3;
+    speed: Float;
+    scale: Float;
+    livery: Float;
+    seed: Int;
+}
+
+fn hull_world(p: CraftPose, lp: Vec3) -> Vec3 {
+    return p.pos + p.right * (lp.x * p.scale) + p.up * (lp.y * p.scale) + p.fwd * (lp.z * p.scale);
+}
+
+fn hull_norm(p: CraftPose, ln: Vec3) -> Vec3 {
+    return safe_norm(p.right * ln.x + p.up * ln.y + p.fwd * ln.z, p.up);
+}
+
+// Emits quad `q_idx` (`0..127`) of a Supporting Mid-Distance Cyber-Commuter (`smooth-beveled capsule silhouette!`)
+fn emit_hero_aerocraft_quad(pose: CraftPose, q_idx: Int) -> Quad {
+    let body_tag = QuadTag { mat: mat_craft_body(), seed: pose.seed, tint: pose.livery, extra: 1.0 };
+    let trim_tag = QuadTag { mat: mat_craft_trim(), seed: pose.seed, tint: pose.livery, extra: 1.0 };
+    let glass_tag = QuadTag { mat: mat_craft_canopy(), seed: pose.seed, tint: pose.livery, extra: 1.0 };
+    let tail_tag = QuadTag { mat: mat_craft_taillight(), seed: pose.seed, tint: 0.45, extra: 1.0 };
+    let head_tag = QuadTag { mat: mat_craft_headlight(), seed: pose.seed, tint: 0.45, extra: 1.0 };
+
+    // 0..95: Smoothly beveled 8-station x 12-rib compact dark commuter capsule (`96` quads, ZERO boxy sticks!)
+    if q_idx < 96 {
+        let st = q_idx / 12;
+        let k = q_idx % 12;
+        let u0 = float(st) / 8.0;
+        let u1 = float(st + 1) / 8.0;
+        let z0 = mix(1.65, -1.65, u0);
+        let z1 = mix(1.65, -1.65, u1);
+        let rx0 = sin(clamp(u0 * 0.86 + 0.07, 0.05, 0.95) * 3.14159) * 0.86;
+        let rx1 = sin(clamp(u1 * 0.86 + 0.07, 0.05, 0.95) * 3.14159) * 0.86;
+        let ry0 = sin(clamp(u0 * 0.86 + 0.07, 0.05, 0.95) * 3.14159) * 0.42;
+        let ry1 = sin(clamp(u1 * 0.86 + 0.07, 0.05, 0.95) * 3.14159) * 0.42;
+
+        let a0 = float(k) / 12.0 * 6.283185;
+        let a1 = float(k + 1) / 12.0 * 6.283185;
+        let sx0 = (if sin(a0) >= 0.0 { 1.0 } else { -1.0 }) * safe_pow(abs(sin(a0)), 0.65);
+        let sy0 = (if cos(a0) >= 0.0 { 1.0 } else { -1.0 }) * safe_pow(abs(cos(a0)), 0.65);
+        let sx1 = (if sin(a1) >= 0.0 { 1.0 } else { -1.0 }) * safe_pow(abs(sin(a1)), 0.65);
+        let sy1 = (if cos(a1) >= 0.0 { 1.0 } else { -1.0 }) * safe_pow(abs(cos(a1)), 0.65);
+
+        let p00 = vec3(sx0 * rx0, sy0 * ry0, z0);
+        let p10 = vec3(sx1 * rx0, sy1 * ry0, z0);
+        let p11 = vec3(sx1 * rx1, sy1 * ry1, z1);
+        let p01 = vec3(sx0 * rx1, sy0 * ry1, z1);
+        let n0 = hull_norm(pose, vec3(sin(a0), cos(a0), 0.0));
+        let n1 = hull_norm(pose, vec3(sin(a1), cos(a1), 0.0));
+
+        let is_glass = (st == 2 || st == 3) && (k <= 2 || k >= 10);
+        let is_bot = k >= 4 && k <= 8;
+        let tag = if is_glass { glass_tag } else if is_bot { trim_tag } else { body_tag };
+        return make_smooth_quad(
+            hull_world(pose, p00), hull_world(pose, p10), hull_world(pose, p11), hull_world(pose, p01),
+            n0, n1, n1, n0, vec2(float(k) / 12.0, u0), vec2(float(k + 1) / 12.0, u0),
+            vec2(float(k + 1) / 12.0, u1), vec2(float(k) / 12.0, u1), tag
+        );
+    }
+
+    // 96..107: Subtle recessed amber taillight slit (`6`) & warm headlight slit (`6`)
+    if q_idx < 102 {
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, 0.04, -1.62)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.56, 0.042, 0.035) * pose.scale, q_idx - 96, tail_tag
+        );
+    }
+    if q_idx < 108 {
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, 0.02, 1.62)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.52, 0.036, 0.035) * pose.scale, q_idx - 102, head_tag
+        );
+    }
+    return empty_quad();
+}
+
+// Emits quad `q_idx` (`0..15`) of one of the 2,400 Distant Dark-Silhouetted Airborne Skyway Vehicles (`uploaded_media`!)
+fn emit_swarm_aerocraft_quad(pose: CraftPose, q_idx: Int) -> Quad {
+    let body_tag = QuadTag { mat: mat_craft_body(), seed: pose.seed, tint: pose.livery, extra: 0.0 };
+    let trim_tag = QuadTag { mat: mat_craft_trim(), seed: pose.seed, tint: pose.livery, extra: 0.0 };
+    let tail_tag = QuadTag { mat: mat_craft_taillight(), seed: pose.seed, tint: 0.35, extra: 0.0 };
+    let head_tag = QuadTag { mat: mat_craft_headlight(), seed: pose.seed, tint: 0.35, extra: 0.0 };
+
+    // 0..5: Sleek slim aerodynamic airborne dart hull (`6` faces, streamlined Blade Runner silhouette!)
+    if q_idx < 6 {
+        let tag = if q_idx == 5 { trim_tag } else { body_tag };
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, 0.0, 0.0)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.46, 0.16, 1.52) * pose.scale, q_idx, tag
+        );
+    }
+    // 6..11: Low-profile canopy greenhouse deck (`6` faces)
+    if q_idx < 12 {
+        return oriented_box_face(
+            hull_world(pose, vec3(0.0, 0.19, -0.06)),
+            pose.right, pose.up, pose.fwd,
+            vec3(0.32, 0.09, 0.72) * pose.scale, q_idx - 6, trim_tag
+        );
+    }
+    // 12..13: Subtle rear amber taillight bar & front warm headlight bar (NO bright giant cyan underside boxes!)
+    if q_idx == 12 {
+        let c = hull_world(pose, vec3(0.0, 0.04, -1.41));
+        let rx = pose.right * (0.48 * pose.scale);
+        let uy = pose.up * (0.045 * pose.scale);
+        return make_quad(c - rx - uy, c + rx - uy, c + rx + uy, c - rx + uy,
+            vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), tail_tag);
+    }
+    if q_idx == 13 {
+        let c = hull_world(pose, vec3(0.0, 0.02, 1.41));
+        let rx = pose.right * (0.44 * pose.scale);
+        let uy = pose.up * (0.038 * pose.scale);
+        return make_quad(c + rx - uy, c - rx - uy, c - rx + uy, c + rx + uy,
+            vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0), head_tag);
+    }
+    return empty_quad();
+}
