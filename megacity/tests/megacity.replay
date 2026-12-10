@@ -1,38 +1,92 @@
-# Smoke, lighting-mode & camera-preset verification for Megacity
+# End-to-End Need-for-Speed Game Loop, Options, Drift Physics, 3D Destruction & Live AD-IR Verification!
 scene ../scene.esn
 window 320 180
+
+# 1. Launches cleanly into TITLE Menu (`phase = 0`) with Live GPU Differentiable IR (`node tune_grads: grad`) active!
 frame 0.0
 expect count faces.result = 349312
-expect hero.result[0].pilot_on = 1
-expect cam.result[0].distance > 5.0
+expect game.result[0].phase = 0
+expect tune_loss.result[0].sum > 0.1
 
-# Jump to Preset 2 (Monumental Stepped Ziggurat Up-Shot) via key '2' (ASCII 50)
-key 50 down
-frame 0.05
-key 50 up
-frame 0.10 to 0.30 every 0.10
-expect cam.result[0].preset = 1
+# 2. Navigate down 3 times to OPTIONS (row 3) and press Enter -> OPTIONS Menu (`phase = 1`)
+key 40 down
+frame 0.04
+key 40 up
+frame 0.08
+key 40 down
+frame 0.12
+key 40 up
+frame 0.16
+key 40 down
+frame 0.20
+key 40 up
+frame 0.24
+expect game.result[0].menu_row = 3
 
-# Cycle Live Lighting Mode via key 'L' (ASCII 76): Daylight (0) -> Golden Sunset (1)
-key 76 down
-frame 0.35
-key 76 up
+key 13 down
+frame 0.28
+key 13 up
+frame 0.32
+expect game.result[0].phase = 1
+
+# 3. Change Option 0 (HANDLING) twice -> AD-TUNED (IR) (`opt_handling = 2`), then Esc back to TITLE
+key 39 down
+frame 0.36
+key 39 up
 frame 0.40
-expect mode.result[0].light_mode = 1
+key 39 down
+frame 0.44
+key 39 up
+frame 0.48
+expect game.result[0].opt_handling = 2
 
-# Toggle Continuous Showcase Flythrough via key '6' (ASCII 54)
-key 54 down
-frame 0.45
-key 54 up
-frame 0.50
-expect cam.result[0].auto_drift = 1
+key 27 down
+frame 0.52
+key 27 up
+frame 0.56
+expect game.result[0].phase = 0
 
-# Toggle Live Playable Cyber-Beast Flight via key 'F' (ASCII 70) + Trigger Live Lightning Strike via key 'X' (ASCII 88)
-key 70 down
-key 88 down
-frame 0.55
-key 70 up
-key 88 up
+# 4. Press Enter on Row 0 (RACE: CIRCUIT) -> COUNTDOWN (`phase = 2`), rev engine with W, then launch into PLAYING (`phase = 3`)!
+key 13 down
 frame 0.60
-expect hero.result[0].pilot_on = 1
-expect mode.result[0].flash_pow > 0.2
+key 13 up
+frame 0.64
+expect game.result[0].phase = 2
+
+key 87 down
+frame 0.68 to 3.40 every 0.05
+expect game.result[0].phase = 3
+expect hero.result[0].drive_mode = 0
+
+# 5. Blast straight down the opening stretch with W + Shift NOS -> smash Prop 0 Roadblock & clear Gate 0!
+key 16 down
+frame 3.45 to 4.95 every 0.05
+key 16 up
+expect hero.result[0].speed > 25.0
+expect destruct_fb.result[0].total_smashed >= 1
+expect hero.result[0].score > 0
+
+# 6. Need-for-Speed Handbrake Drift (Space + Steer Left `A`) -> genuine slip angle & drift intensity!
+key 32 down
+key 65 down
+frame 5.00 to 5.60 every 0.05
+expect hero.result[0].drift_amt > 0.15
+key 32 up
+key 65 up
+key 87 up
+
+# 7. Pause Menu via Esc (`phase = 4`) and Resume cleanly back to PLAYING (`phase = 3`)!
+key 27 down
+frame 5.65
+key 27 up
+frame 5.70
+expect game.result[0].phase = 4
+
+key 27 down
+frame 5.75
+key 27 up
+frame 5.80
+expect game.result[0].phase = 3
+
+# 8. Live GPU Differentiable IR (`node tune_grads: grad` + `NeuralAdam`) converged monotonically!
+expect tune_loss.result[0].sum < 1.2

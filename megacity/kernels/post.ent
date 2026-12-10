@@ -3,6 +3,7 @@
 use "random.entpkg";
 use "geometry.entpkg";
 use "image.entpkg";
+use "game_loop.ent";
 use "city_law.ent";
 use "sky_barge.ent";
 use "hero_flight.ent";
@@ -138,8 +139,8 @@ fn eval_diegetic_hud(
     };
     let rt_col = mix(hud_cyan, vec3(0.85, 0.98, 1.0), st.fire_beam);
 
-    // 4. LIVE 3D NEXT HOLO SKY-GATE WAYPOINT DIAMOND (or sleek edge directional pointer!)
-    let gs = sky_gate_spec(st.active_gate);
+    // 4. LIVE 3D NEXT CHECKPOINT WAYPOINT DIAMOND (adapts seamlessly between Street & Aero circuits!)
+    let gs = race_gate_spec(st.active_gate, st.drive_mode);
     let g_proj = project(l, gs.pos, ext);
     let g_a = if g_proj.z > 0.5 {
         let gp_clamped = clamp(g_proj.xy, vec2(42.0, 42.0) * sc, ext - vec2(42.0, 42.0) * sc);
@@ -181,8 +182,9 @@ fn eval_diegetic_hud(
         0.0
     };
 
-    let col = hud_cyan * (horiz_a + l_alpha) + r_col * r_alpha + rt_col * rt_a + hud_gold * (g_a + pip_a) + chev_col * graze_a;
-    let alpha = clamp(horiz_a + l_alpha + r_alpha + rt_a + g_a + pip_a + graze_a, 0.0, 0.92);
+    // Keep sleek roll-stabilized artificial horizon, 3D RT Lock-On Reticle & Next Sky-Gate Waypoint Diamond active in flight!
+    let col = hud_cyan * (horiz_a * 0.85) + rt_col * (rt_a * (0.35 + 0.65 * st.fire_beam)) + hud_gold * (g_a + pip_a) + chev_col * graze_a;
+    let alpha = clamp(horiz_a * 0.85 + rt_a * (0.35 + 0.65 * st.fire_beam) + g_a + pip_a + graze_a, 0.0, 0.92);
     return vec4(col, alpha);
 }
 
@@ -193,6 +195,7 @@ kernel megacity.grade@1 {
     input lens_in: Rows<Lens>;
     input mode_in: Rows<SceneMode>;
     input hero_in: Rows<HeroFlightState>;
+    input game_in: Rows<GameState>;
     input hero_rays: Rows<TraceRay>;
     input hero_hits: Rows<TraceHit>;
     param exposure: Float = 1.05;
@@ -208,19 +211,22 @@ kernel megacity.grade@1 {
         let sm = at(mode_in, 0);
         let mode = sm.light_mode;
         let h_st = at(hero_in, 0);
+        let g_st = at(game_in, 0);
         let t = time();
+        let active_play = g_st.phase == 3 && h_st.pilot_on != 0;
 
-        // 0. Expanding Refractive Sonic/Quantum Shockwave Ripple on Nitro Ignition, Sky-Gate Clear OR Quantum Wall Breach!
-        let cam_boost = if h_st.pilot_on != 0 { h_st.boost } else { 0.0 };
-        let cam_breach = if h_st.pilot_on != 0 { h_st.breach } else { 0.0 };
-        let cam_graze = if h_st.pilot_on != 0 { h_st.graze } else { 0.0 };
+        // 0. Expanding Refractive Sonic/Quantum Shockwave Ripple on Nitro Ignition, Sky-Gate Clear, Breach OR Smash!
+        let cam_boost = if active_play { max(h_st.boost, clamp((h_st.speed - 45.0) / 48.0, 0.0, 0.65)) } else { 0.0 };
+        let cam_breach = if active_play { h_st.breach } else { 0.0 };
+        let cam_graze = if active_play { max(h_st.graze, h_st.drift_amt * 0.6) } else { 0.0 };
         let dt_g = if h_st.gate_flash_t >= 0.0 { max(t - h_st.gate_flash_t, 0.0) } else { 99.0 };
         let dt_n = if h_st.nitro_t >= 0.0 { max(t - h_st.nitro_t, 0.0) } else { 99.0 };
         let dt_b = if h_st.breach_t >= 0.0 { max(t - h_st.breach_t, 0.0) } else { 99.0 };
-        let dt_shock = min(dt_g, min(dt_n, dt_b));
-        let shock_env = if h_st.pilot_on != 0 && dt_shock < 0.65 {
-            let ring_r = dt_shock * 2.6;
-            exp(-abs(r_len - ring_r) * 14.0) * (1.0 - dt_shock / 0.65)
+        let dt_ev = if h_st.event_t >= 0.0 && (h_st.event_kind == 2 || h_st.event_kind == 3) { max(t - h_st.event_t, 0.0) } else { 99.0 };
+        let dt_shock = min(min(dt_g, dt_n), min(dt_b, dt_ev));
+        let shock_env = if active_play && dt_shock < 0.60 {
+            let ring_r = dt_shock * 2.7;
+            exp(-abs(r_len - ring_r) * 14.0) * (1.0 - dt_shock / 0.60)
         } else {
             0.0
         };
@@ -303,8 +309,8 @@ kernel megacity.grade@1 {
         let grain_amt = if mode == 2 { 0.017 } else { 0.011 };
         let grained = saturate(film * vig + vec3(grain_raw, grain_raw * 0.96, grain_raw * 1.04) * (grain_amt * grain_env));
 
-        // 6. Crisp Anti-Aliased Diegetic Aerospace Flight HUD (active in Live Pilot Mode, toggleable via `Key H`!)
-        let final_rgb = if sm.hud_on != 0 && h_st.pilot_on != 0 {
+        // 6. Crisp Anti-Aliased 3D Waypoint & RT Lock-On Reticle (active only during PLAYING!)
+        let final_rgb = if sm.hud_on != 0 && active_play {
             let hud = eval_diegetic_hud(q, ext, at(lens_in, 0), h_st, at(hero_rays, 6), at(hero_hits, 6), t);
             saturate(mix(grained, hud.xyz, hud.w) + hud.xyz * (hud.w * 0.35))
         } else {

@@ -1,7 +1,8 @@
 // Core geometry primitives, material IDs, lighting-mode law, and city canyon
-// spatial math for Megacity.
+// spatial math for Megacity Overdrive.
 use "random.entpkg";
 use "geometry.entpkg";
+use "game_loop.ent";
 
 // Material IDs
 fn mat_facade_concrete() -> Int { return 1; }
@@ -29,6 +30,9 @@ fn mat_barge_glow() -> Int { return 22; }
 fn mat_gate_active() -> Int { return 23; }
 fn mat_gate_idle() -> Int { return 24; }
 fn mat_quantum_voxel() -> Int { return 25; }
+fn mat_destruct_prop() -> Int { return 26; }
+fn mat_debris_fire() -> Int { return 27; }
+fn mat_drift_spark() -> Int { return 28; }
 
 struct MeshPoint {
     pos: Vec3;
@@ -311,20 +315,18 @@ kernel megacity.mode_start@1 {
 kernel megacity.mode_step@1 {
     requires { field.read; field.write; input.read; time.read; }
     input previous: Rows<SceneMode>;
+    input game_in: Rows<GameState>;
     output result: Rows<SceneMode>;
 
     compute {
         let prev = at(previous, 0);
+        let gs = at(game_in, 0);
         let now = time();
-        // Key `L` (76) cycles Daylight (0) -> Golden Dusk (1) -> Electric Storm Night (2)
+        // Weather stays 100% synced with GameState (driven by Options OR Key `L`)!
         let l_dn = if key(76) { 1 } else { 0 };
-        let next_mode = if l_dn == 1 && prev.prev_l_key == 0 {
-            (prev.light_mode + 1) % 3
-        } else {
-            prev.light_mode
-        };
+        let next_mode = clamp(gs.opt_weather, 0, 2);
 
-        // Key `B` (66) toggles continuous Hardware-RT Tactical Laser (also fires while holding Space / Left-Click!)
+        // Key `B` (66) toggles continuous Hardware-RT Tactical Laser (also fires via Left-Click in Playing mode!)
         let b_dn = if key(66) { 1 } else { 0 };
         let next_laser = if b_dn == 1 && prev.prev_b_key == 0 {
             1 - prev.laser_on
@@ -332,7 +334,7 @@ kernel megacity.mode_step@1 {
             prev.laser_on
         };
 
-        // Key `H` (72) toggles Diegetic Holographic Flight HUD cleanly on/off!
+        // Key `H` (72) toggles HUD cleanly on/off!
         let h_dn = if key(72) { 1 } else { 0 };
         let next_hud = if h_dn == 1 && prev.prev_h_key == 0 {
             1 - prev.hud_on

@@ -1,14 +1,14 @@
-//! Megacity — Zero-Asset Pure-Code Hardware Ray-Traced Edition (`8007e9eb` + `rt_cinema.entpkg`, `349,312` tris!).
-//! DEFAULT LIVE PLAYABLE CYBER-BEAST FLIGHT FROM FRAME 1 (`start_pilot = 1`!):
-//!   - WASD / Arrows      : Crisp Bank-Turn & Throttle | Q / E : Dive / Climb
-//!   - Shift              : SUPERSONIC NITRO NEON (Mach Shock-Diamond Cyan-Magenta Plumes, FOV Kick, Radial Speed-Blur & Neon Underglow!)
-//!   - Space / Left-Click : 100%-Straight Hardware-RT Volumetric Railgun Laser (exact 240k-tri occlusion + impact light!)
-//!   - Fly Through the 8 Glowing Holo-Boost Sky-Gates weaving through the 420m Citadel -> Overdrive Surge + Sonic Shockwave!
-//!   - Key B              : Toggle Continuous Straight-Ahead Hardware-RT Tactical Laser
-//!   - Key X              : Summon Live Forked Storm Lightning Bolt + Whole-City Illumination + 48 kHz Thunderclap!
-//!   - Key L              : Instant Live Weather Morph (IMAX Daylight -> Molten Golden Dusk -> Storm Night!)
-//!   - Key H              : Toggle Diegetic Aerospace Flight HUD (Live 3D RT Lock-On Reticle, Horizon, Nitro Arc!)
-//!   - Keys 1..5 / 6      : 5 Hollywood IMAX Director Cameras / Director Flythrough (Key F or R returns to Pilot!)
+//! Megacity Overdrive — Zero-Asset Pure-Code Hardware Ray-Traced Aerial NFS Edition!
+//! FULL GAME LOOP + AERIAL 3D NFS DRIFT FLIGHT + 3D DESTRUCTION + LIVE DIFFERENTIABLE IR (`grad` / BPTT)!
+//!   - TITLE / OPTIONS / COUNTDOWN / PLAYING / PAUSED / RESULTS complete arcade racing loop
+//!   - WASD / Arrows + Q/E : High-Altitude Cyber-Beast v4 Throttle, Brake/Reverse, Steering, Dive & Climb
+//!   - Space               : Need-for-Speed AERIAL DRIFT THRUSTER (3D Slip-Angle Slide, Sparks & NOS Recharge!)
+//!   - Shift               : SUPERSONIC NOS BOOST (Mach Shock-Diamond Plumes, FOV Kick, Speed-Blur & Quantum Wall-Breach!)
+//!   - Left-Click / Key B  : 100%-Straight Hardware-RT Volumetric Tactical Laser (blasts aerial targets & carves skyscrapers!)
+//!   - Key V / C / L / M   : Switch Aero Drift<->Cruise / Cycle Chase Camera / Cycle Weather / Toggle Mute
+//!   - Key Esc / P / R     : Pause Menu / Restart Run
+//!   - Keys 1..5 / 6 / F   : Hollywood IMAX Director Cameras & Return to Flight
+//!   - Native `.esn` Differentiable IR (`node tune_grads: grad` + `neural.adam_step@1`) auto-tunes 6 NFS physics parameters live on GPU!
 use "kernels/";
 use "geometry.entpkg";
 use "raster.entpkg";
@@ -17,10 +17,16 @@ use "controls.entpkg";
 use "orbit_camera.entpkg";
 use "audio.entpkg";
 use "rt_cinema.entpkg";
+use "neural.entpkg";
+use "text.entpkg";
 
 input actions: Rows<ActionBinding> = "assets/actions.csv";
+input ui_text: Rows<Int> = bytes "assets/ui_strings.txt";
 
+param start_menu: Int = 1;
 param start_pilot: Int = 1;
+param start_drive: Int = 0;
+param start_handling: Int = 0;
 param start_preset: Int = 0;
 param start_light: Int = 0;
 param start_laser: Int = 0;
@@ -32,6 +38,23 @@ param god_rays: Float = 1.0;
 param sound_volume: Float = 0.78;
 param exposure: Float = 1.05;
 param bloom_amount: Float = 0.26;
+
+// Protocol-solvable BPTT Drift Trajectory Parameters (`op: "grad"` / `op: "solve"` with `steps: 30`!)
+param bptt_launch_spd: Float = 36.0;
+param bptt_launch_yaw: Float = 0.45;
+param bptt_steer: Float = 0.42;
+param bptt_throttle: Float = 0.92;
+param bptt_handbrake: Float = 0.70;
+param bptt_nitro: Float = 0.25;
+
+// Zero-Asset Frame-0 Font Atlas & Decoded UI String Rows (`width = 40`)
+node font_atlas: megacity.font_atlas@1 { domain = vec2(96, 48); }
+node ui_no_codes: text.no_codes@1 { domain = 1; }
+node ui_words: graph "text.entpkg/graphs/decode.esn" {
+    text <- ui_text;
+    codes <- ui_no_codes.result;
+    width = 40;
+}
 
 node act0: controls.start@1 { domain = 1; }
 node act: controls.read@1 {
@@ -46,6 +69,84 @@ node ptr: controls.pointer@1 {
     domain = 1;
 }
 
+// ============================================================================
+// FULL GAME LOOP, OPTIONS STATE MACHINE & LIVE GPU DIFFERENTIABLE IR AUTO-TUNER
+// ============================================================================
+node summary0: megacity.summary_start@1 { domain = 1; }
+node game0: megacity.game_start@1 {
+    start_menu = start_menu;
+    start_light = start_light;
+    start_drive = start_drive;
+    start_handling = start_handling;
+    domain = 1;
+}
+node game: megacity.game_step@1 {
+    previous <~ game.result from game0.result;
+    controls <- act.result;
+    pointer_in <- ptr.result;
+    summary_prev <~ run_summary.result from summary0.result;
+    domain = 1;
+}
+node handling_style: megacity.handling_style@1 {
+    game_in <- game.result;
+    domain = 1;
+}
+
+// Native `.esn` Reverse-Mode Differentiable IR (`node tune_grads: grad`) optimizing 6 NFS handling params live on GPU!
+node tune_p0: megacity.tune_init_params@1 { domain = 6; }
+node tune_adam0: neural.adam_init@1 { weights <- tune_p0.result; }
+node tune_w_prev: neural.adam_weights@1 {
+    state <~ tune_adam.result from tune_adam0.result;
+}
+node tune_loss_prev: megacity.tune_loss@1 {
+    params <- tune_w_prev.result;
+    style_in <- handling_style.result;
+}
+node tune_grads: grad {
+    of <- tune_loss_prev.result;
+    wrt <- tune_w_prev.result;
+}
+node tune_adam: neural.adam_step@1 {
+    state <~ tune_adam.result from tune_adam0.result;
+    grads <- tune_grads.result;
+    lr = 0.085;
+    beta1 = 0.85;
+    beta2 = 0.98;
+    grad_clip = 3.5;
+    scale = 1.0;
+}
+node tune_w: neural.adam_weights@1 { state <- tune_adam.result; }
+node tune_loss: megacity.tune_loss@1 {
+    params <- tune_w.result;
+    style_in <- handling_style.result;
+}
+node tune_profile: megacity.tune_decode@1 {
+    params <- tune_w.result;
+    loss_in <- tune_loss.result;
+    domain = 1;
+}
+node tune_hist0: megacity.tune_hist_init@1 { domain = 48; }
+node tune_hist: megacity.tune_hist_step@1 {
+    prev <~ tune_hist.result from tune_hist0.result;
+    loss_in <- tune_loss.result;
+    domain = 48;
+}
+
+// 1-Element Checkpointed Multi-Frame BPTT Vehicle Probe (`op: "grad"` & `op: "solve"` with `steps: T`!)
+node bptt0: megacity.bptt_init@1 {
+    launch_spd = bptt_launch_spd;
+    launch_yaw = bptt_launch_yaw;
+    domain = 1;
+}
+node bptt_car: megacity.bptt_step@1 {
+    prev <~ bptt_car.state from bptt0.state;
+    bptt_steer = bptt_steer;
+    bptt_throttle = bptt_throttle;
+    bptt_handbrake = bptt_handbrake;
+    bptt_nitro = bptt_nitro;
+    domain = 1;
+}
+
 node mode0: megacity.mode_start@1 {
     start_light = start_light;
     start_laser = start_laser;
@@ -54,6 +155,7 @@ node mode0: megacity.mode_start@1 {
 }
 node mode: megacity.mode_step@1 {
     previous <~ mode.result from mode0.result;
+    game_in <- game.result;
     domain = 1;
 }
 node mode_cut: megacity.mode_cut_id@1 {
@@ -65,7 +167,7 @@ node sun_dir: megacity.sun_dir@1 {
     domain = 1;
 }
 
-// Zero-Asset Frame-0 ONCE-Cached 1024x1024 Auto-Mipmap 16x Aniso PBR Maps via `rt_cinema.entpkg` (0 bytes on disk!)
+// Zero-Asset Frame-0 ONCE-Cached 1024x1024 Auto-Mipmap 16x Aniso PBR Maps via `rt_cinema.entpkg`
 node concrete_albedo: rt_cinema.pbr_albedo@1 { kind = 3; domain = vec2(1024, 1024); }
 node concrete_normal: rt_cinema.pbr_normal@1 { kind = 3; domain = vec2(1024, 1024); }
 node citadel_armor:   rt_cinema.pbr_albedo@1 { kind = 4; domain = vec2(1024, 1024); }
@@ -79,10 +181,7 @@ node static_city: megacity.static_city@1 {
     domain = 120000;
 }
 
-// ONCE-Cached Multi-Mesh Hardware RT BLAS Inputs (`0.000ms/frame` BLAS rebuild!):
-//   Mesh 0 (`240,000` tris): Static Monumental Megacity (`mask = 1`)
-//   Mesh 1 (`4,096` tris)  : Live Playable Hero *Tesla Cyber-Beast v4* (`mask = 2`)
-//   Mesh 2 (`512` tris)    : Colossal 68m Leviathan Sky-Barge Airship (`mask = 2`)
+// ONCE-Cached Multi-Mesh Hardware RT BLAS Inputs (`0.000ms/frame` BLAS rebuild!)
 node rt_actor_q: megacity.rt_actor_quads@1 {
     domain = 2304;
 }
@@ -100,12 +199,12 @@ node rt_meshes: megacity.rt_meshes@1 {
     domain = 3;
 }
 
-// Default Live Playable Hero Cyber-Beast v4 Physics + Interactive Sky-Gates + 8-Ray Hardware RT Probes!
-node rt_hero_hits0: rt_cinema.rt_probe_init@1 {
-    domain = 8;
-}
+// Playable Hero Cyber-Beast v4 NFS Physics + 32 Destructible Props + 8-Ray Hardware RT Probes!
+node rt_hero_hits0: rt_cinema.rt_probe_init@1 { domain = 8; }
+node destruct_fb0: megacity.destruct_fb_start@1 { domain = 1; }
 node hero0: megacity.hero_start@1 {
     start_pilot = start_pilot;
+    start_drive = start_drive;
     domain = 1;
 }
 node hero: megacity.hero_step@1 {
@@ -114,11 +213,14 @@ node hero: megacity.hero_step@1 {
     pointer_in <- ptr.result;
     mode_in <- mode.result;
     rt_hits_prev <~ rt_hero_trace.hits from rt_hero_hits0.result;
+    game_in <- game.result;
+    tune_in <- tune_profile.result;
+    destruct_fb <~ destruct_fb.result from destruct_fb0.result;
     traffic_speed = traffic_speed;
     domain = 1;
 }
 
-// Live Per-Frame 3-Instance Hardware TLAS (`180 bytes` in JIT -> shared across all 4 RT passes!)
+// Live Per-Frame 3-Instance Hardware TLAS (`180 bytes` -> shared across all 4 RT passes!)
 node rt_instances: megacity.rt_instances@1 {
     hero_in <- hero.result;
     traffic_speed = traffic_speed;
@@ -140,10 +242,33 @@ node rt_hero_trace: native.trace@2 {
     mask = 1;
 }
 
-// Live-Pilot & Director Camera Rig
+// 32 Destructible Street Barriers, Energy Pylons, Holo-Billboards & Moving Patrol Interceptors!
+node destruct0: megacity.destruct_start@1 { domain = 32; }
+node destruct: megacity.destruct_step@1 {
+    previous <~ destruct.result from destruct0.result;
+    hero_in <- hero.result;
+    hero_rays <- rt_hero_rays.result;
+    hero_hits <- rt_hero_trace.hits;
+    game_in <- game.result;
+    domain = 32;
+}
+node destruct_fb: megacity.destruct_feedback@1 {
+    props <- destruct.result;
+    prev_fb <~ destruct_fb.result from destruct_fb0.result;
+    game_in <- game.result;
+    domain = 1;
+}
+node run_summary: megacity.run_summary@1 {
+    hero_in <- hero.result;
+    fb_in <- destruct_fb.result;
+    domain = 1;
+}
+
+// Need-for-Speed Chase, Title Showroom & Director Camera Rig
 node cam0: megacity.camera_start@1 {
     start_preset = start_preset;
     start_pilot = start_pilot;
+    start_menu = start_menu;
     auto_walk = auto_walk;
     domain = 1;
 }
@@ -152,6 +277,7 @@ node cam: megacity.camera_step@1 {
     controls <- act.result;
     pointer_in <- ptr.result;
     hero_in <- hero.result;
+    game_in <- game.result;
     traffic_speed = traffic_speed;
     domain = 1;
 }
@@ -175,11 +301,13 @@ node taa_state: rt_cinema.taa_step@1 {
     domain = 1;
 }
 
-// Dynamic Fleet: Hero Cyber-Beast v4 (2,048) + 68m Sky-Barge (256) + 16 Elevators (96) + Mach Nitro Plumes (128) + Sky-Gates (384) + 1,024 3D Quantum Voxel Shards (6,144) + Traffic = 54,656 quads!
+// Dynamic Fleet + Destructible Street Props + 512 Shatter Debris Shards + 128 Drift Sparks = 54,656 quads!
 node traffic: megacity.traffic_quads@1 {
     hero_in <- hero.result;
     hero_rays <- rt_hero_rays.result;
     hero_hits <- rt_hero_trace.hits;
+    props_in <- destruct.result;
+    game_in <- game.result;
     traffic_speed = traffic_speed;
     domain = 54656;
 }
@@ -194,7 +322,7 @@ node faces: megacity.quad_faces@1 {
     domain = 349312;
 }
 
-// 1024x1024 Texel-Snapped Shadow Map (for Volumetric God Rays, Dynamic Traffic Shadows & Secondary RT Bounce Shadows!)
+// 1024x1024 Texel-Snapped Shadow Map
 node proj_shadow: megacity.project_shadow@1 {
     city_q <- static_city.result;
     traffic_q <- traffic.result;
@@ -209,7 +337,7 @@ node rast_shadow: native.rasterize@1 {
     domain = vec2(1024, 1024);
 }
 
-// HiDPI Logical Main Hardware Rasterization + Drop-In `rt_cinema.entpkg` Capped Half-Res SHADER_F16 GTAO!
+// HiDPI Logical Main Hardware Rasterization + Capped Half-Res SHADER_F16 GTAO
 node proj_main: megacity.project_main@1 {
     city_q <- static_city.result;
     traffic_q <- traffic.result;
@@ -237,13 +365,8 @@ node gtao: graph "rt_cinema.entpkg/graphs/gtao.esn" {
     contact_reach = 120.0;
 }
 
-// ============================================================================
-// MULTI-MESH INSTANCED HARDWARE RAY TRACING PIPELINE (`native.trace@2`, `8007e9eb`!)
-//   Shares ONE 3-instance TLAS + capped half-res `rt_dims` (<= 960x600) across RT shadows & reflections!
-// ============================================================================
-node rt_dims: rt_cinema.rt_dims@1 {
-    domain = 3;
-}
+// MULTI-MESH INSTANCED HARDWARE RAY TRACING PIPELINE (`native.trace@2`)
+node rt_dims: rt_cinema.rt_dims@1 { domain = 3; }
 
 node rt_sh_rays: megacity.rt_shadow_rays@1 {
     dims <- rt_dims.result;
@@ -317,7 +440,7 @@ node rt_refl_clean: megacity.rt_refl_blur@1 {
     domain = size(refl);
 }
 
-// 4th Live Hardware RT Pass: Quantum Wall-Breach See-Through Portal Continuation (GPU indirect ray compaction!)
+// 4th Live Hardware RT Pass: Quantum Wall-Breach See-Through Portal Continuation
 node rt_breach_rays: megacity.rt_breach_rays@1 {
     surface <- rast_main.surface;
     tags <- tags.result;
@@ -338,7 +461,7 @@ node rt_breach_trace: native.trace@2 {
     mask = 1;
 }
 
-// Primary SHADER_F16 Photoreal Shading + Live Quantum Phase-Breach Disintegration Field!
+// Primary SHADER_F16 Photoreal Shading
 node raw_hdr: megacity.shade_main@1 {
     surface <- rast_main.surface;
     rt_shadow <- rt_sh_clean.result;
@@ -364,7 +487,7 @@ node raw_hdr: megacity.shade_main@1 {
     domain = size(surface);
 }
 
-// Capped Half-Res SHADER_F16 18-Step Volumetric Atmosphere + Straight Hardware-RT Tactical Laser + Sky-Barge Searchlights!
+// Volumetric Atmosphere + Straight Hardware-RT Tactical Laser + Sky-Barge Searchlights
 node raw_vol: megacity.volumetric@1 {
     surface <- rast_main.surface;
     shadow_surf <- rast_shadow.surface;
@@ -390,7 +513,7 @@ node clean_hdr: rt_cinema.sanitize_hdr@1 {
     domain = size(source);
 }
 
-// Zero-Flicker Halton 8-Sample Subpixel TAA Resolve via `rt_cinema.entpkg`!
+// Zero-Flicker Halton 8-Sample Subpixel TAA Resolve
 node taa_init: rt_cinema.taa_init@1 {
     domain = max(ceil(window() / max(scale(), 1)), vec2(1, 1));
 }
@@ -405,7 +528,7 @@ node taa_hdr: rt_cinema.taa_resolve@1 {
     domain = size(current);
 }
 
-// Selective HDR Bloom + Supersonic Nitro Radial Motion Blur + Sonic Shockwave + Kodak 2383 + Diegetic RT Flight HUD + FXAA
+// Selective HDR Bloom + Supersonic Nitro Speed-Blur + Kodak 2383 + FXAA + Razor-Sharp NFS Menus & HUD!
 node bright: megacity.bright_pass@1 {
     source <- taa_hdr.result;
     mode_in <- mode.result;
@@ -422,6 +545,7 @@ node graded: megacity.grade@1 {
     lens_in <- lens.result;
     mode_in <- mode.result;
     hero_in <- hero.result;
+    game_in <- game.result;
     hero_rays <- rt_hero_rays.result;
     hero_hits <- rt_hero_trace.hits;
     exposure = exposure;
@@ -429,13 +553,26 @@ node graded: megacity.grade@1 {
     domain = size(hdr);
 }
 
-node final_view: image.fxaa@1 {
+node fxaa_view: image.fxaa@1 {
     image <- graded.result;
     subpixel = 0.28;
     domain = size(image);
 }
 
-// 48 kHz *Blade Runner / Hans Zimmer* Cinema Score + Nitro Ignition Boom + Gate Chime + Rolling Thunder!
+node final_view: megacity.ui_overlay@1 {
+    image <- fxaa_view.result;
+    letters <- font_atlas.result;
+    words <- ui_words.letters;
+    game_in <- game.result;
+    mode_in <- mode.result;
+    hero_in <- hero.result;
+    destruct_fb <- destruct_fb.result;
+    tune_in <- tune_profile.result;
+    tune_hist <- tune_hist.result;
+    domain = size(image);
+}
+
+// 48 kHz NFS Synth Score + Dynamic V10 Engine + Tire Screech + Destruction Impacts + UI/Countdown SFX!
 node paced0: audio.paced_start@1 { domain = 1; }
 node paced: audio.paced@1 {
     previous <~ paced.result from paced0.result;
@@ -452,6 +589,7 @@ node audio_samples: audio.paced_size@1 {
 node sound_state0: megacity.sound_start@1 { domain = 1; }
 node sound_state: megacity.sound_step@1 {
     previous <~ sound_state.result from sound_state0.result;
+    game_in <- game.result;
     domain = 1;
 }
 node city_sound: megacity.soundscape@1 {
@@ -461,9 +599,13 @@ node city_sound: megacity.soundscape@1 {
     sound_state <- sound_state.result;
     mode_in <- mode.result;
     hero_in <- hero.result;
+    game_in <- game.result;
+    destruct_fb <- destruct_fb.result;
     sound_volume = sound_volume;
     domain = value(samples, 0);
 }
 
 output result <- final_view.result;
 output sound <- city_sound.result to sound;
+output tune_loss <- tune_loss.result;
+output bptt_car <- bptt_car.state;

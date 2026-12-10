@@ -1,20 +1,27 @@
 // Living Megacity Dynamic Fleet (`54,656` dynamic quads -> total scene stays EXACTLY `349,312` tris!):
-//   - 0 .. 2047      : ONE Undisputed Hero Flying *TESLA CYBER-BEAST v4* (`2,048` quads, live playable by default!)
-//   - 2048 .. 2303   : Colossal 68m Illuminated Armored Sky-Barge Airship (`256` quads!)
-//   - 2304 .. 2399   : 16 Animated Exterior Express-Elevator Glass Capsules (`96` quads!)
-//   - 2400 .. 2527   : Hero Supersonic Mach Shock-Diamond Nitro Neon Exhaust Plumes (`128` quads!)
-//   - 2528 .. 2911   : Sleek 16-Sided Precision Holographic Sky-Gates (`384` quads!)
-//   - 2912 .. 9055   : 1,024 REAL 3D TUMBLING QUANTUM BREACH VOXEL BUILDING SHARDS (`6,144` quads!)
+//   - 0 .. 2047      : ONE Undisputed Hero *TESLA CYBER-BEAST v4* (`2,048` quads)
+//   - 2048 .. 2303   : Colossal 68m Illuminated Armored Sky-Barge Airship (`256` quads)
+//   - 2304 .. 2399   : 16 Animated Exterior Express-Elevator Glass Capsules (`96` quads)
+//   - 2400 .. 2527   : Hero Supersonic Mach Shock-Diamond Nitro & Shift-Backfire Plumes (`128` quads)
+//   - 2528 .. 2911   : 16-Sided Precision Holo Street Arch / Sky-Gate Checkpoints (`384` quads)
+//   - 2912 .. 9055   : 1,024 Multi-Purpose 3D Dynamic Cubes (`6,144` quads):
+//                        * cid   0..419 : 420 Quantum Phase-Breach Building Voxels
+//                        * cid 420..611 : 32 Intact 3D Destructible Street Props & Patrol Interceptors (192 parts)
+//                        * cid 612..739 : 128 NFS Rear-Wheel Drift Sparks & Tire Plasma Plumes
+//                        * cid 768..927 : 160 Hardware-RT Laser Ablation Voxels
 //   - 9056 .. 24287  : 119 Supporting Rounded-Capsule Commuters x 128 quads (`15,232` quads)
-//   - 24288 .. 54655 : 1,898 Supporting Streamlined High-Sky Airborne Darts x 16 quads (`30,368` quads)
+//   - 24288 .. 51583 : 1,706 High-Sky Airborne Darts x 16 quads (`27,296` quads)
+//   - 51584 .. 54655 : 512 Ballistic 3D Destruction Shatter Debris Shards (`32 props x 16 shards = 3,072` quads!)
 use "random.entpkg";
 use "geometry.entpkg";
+use "game_loop.ent";
 use "city_law.ent";
 use "aerocraft.ent";
 use "cyber_beast.ent";
 use "sky_barge.ent";
 use "hero_flight.ent";
 use "quantum_breach.ent";
+use "destruction.ent";
 
 fn make_craft_basis(pos: Vec3, raw_vel: Vec3, bank_rad: Float, scale: Float, livery: Float, seed: Int) -> CraftPose {
     return make_hero_basis(pos, raw_vel, bank_rad, scale, livery, seed);
@@ -54,7 +61,7 @@ fn aerocraft_pose(id: Int, t: Float) -> CraftPose {
     }
 
     if bucket < 15 {
-        let dir_s = if (bucket & 1) == 0 { 1.0 } else { -1.0 };
+        let dir_s = if (bucket & 1) == 0 { -1.0 } else { 1.0 };
         let lane_z = mix(-140.0, 40.0, h1);
         let safe_z = if abs(lane_z + 28.0) < 16.0 { lane_z - 22.0 } else { lane_z };
         let alt_y = mix(60.0, 235.0, h2);
@@ -92,20 +99,13 @@ fn aerocraft_pose(id: Int, t: Float) -> CraftPose {
     return make_craft_basis(pos, vel, 0.0, scale * 0.78, h4, seed);
 }
 
-// Domain = 54,656 quads:
-//   0 .. 2047      : Hero *Tesla Cyber-Beast v4* (`2,048` quads — live playable by default!)
-//   2048 .. 2303   : 68m Leviathan Armored Sky-Barge Airship (`256` quads!)
-//   2304 .. 2399   : 16 Animated Exterior Express-Elevator Pods (`96` quads!)
-//   2400 .. 2527   : Hero Supersonic Mach Shock-Diamond Nitro Neon Exhaust Plumes (`128` quads!)
-//   2528 .. 2911   : Sleek 16-Sided Holographic Sky-Gates (`384` quads!)
-//   2912 .. 9055   : 1,024 REAL 3D TUMBLING QUANTUM BREACH VOXEL CUBES (`6,144` quads!)
-//   9056 .. 24287  : 119 Mid-Distance Commuters x 128 quads (`15,232` quads)
-//   24288 .. 54655 : 1,898 Distant Streamlined Sky Darts x 16 quads (`30,368` quads)
 kernel megacity.traffic_quads@1 {
     requires { field.read; field.write; time.read; }
     input hero_in: Rows<HeroFlightState>;
     input hero_rays: Rows<TraceRay>;
     input hero_hits: Rows<TraceHit>;
+    input props_in: Rows<DestructProp>;
+    input game_in: Rows<GameState>;
     param traffic_speed: Float = 1.0;
     output result: Rows<Quad>;
 
@@ -113,6 +113,8 @@ kernel megacity.traffic_quads@1 {
         let i = element();
         let t = time() * traffic_speed;
         let st = at(hero_in, 0);
+        let gs = at(game_in, 0);
+
         if i < 2048 {
             let pose = hero_pose_from_state(st);
             return emit_hero_cyber_beast_quad(pose, i, t);
@@ -125,10 +127,23 @@ kernel megacity.traffic_quads@1 {
         }
         if i < 2528 {
             let pose = hero_pose_from_state(st);
-            return emit_hero_nitro_plumes(pose, st.boost, t, i - 2400);
+            // Flare exhaust plumes on NOS, upshift backfire pop, or hard drift!
+            let shift_pop = if (t - st.shift_t) >= 0.0 && (t - st.shift_t) < 0.18 { 0.85 } else { 0.0 };
+            let plume_pow = max(st.boost, max(shift_pop, st.drift_amt * 0.45));
+            return emit_hero_nitro_plumes(pose, plume_pow, t, i - 2400);
         }
         if i < 2912 {
-            return emit_sky_gate_quad(st.pilot_on, st.active_gate, t, i - 2528);
+            let show_gates = if (gs.phase == 2 || gs.phase == 3) && st.pilot_on != 0 { 1 } else { 0 };
+            return emit_sky_gate_quad(show_gates, st.drive_mode, st.active_gate, t, i - 2528);
+        }
+        // Single shared `emit_destruct_system_quad` entry for intact props, drift sparks & ballistic shatter shards!
+        let is_dest_prop  = i >= 2912 + 420 * 6 && i < 2912 + 612 * 6;
+        let is_drift_sp   = i >= 2912 + 612 * 6 && i < 2912 + 740 * 6;
+        let is_dest_shard = i >= 51584;
+        if is_dest_prop || is_drift_sp || is_dest_shard {
+            let dk = if is_dest_prop { 0 } else if is_drift_sp { 1 } else { 2 };
+            let local_q = if is_dest_prop { i - (2912 + 420 * 6) } else if is_drift_sp { i - (2912 + 612 * 6) } else { i - 51584 };
+            return emit_destruct_system_quad(props_in, st, gs.opt_fx, dk, local_q / 6, local_q % 6, t);
         }
         if i < 9056 {
             return emit_quantum_voxel_quad(st, at(hero_rays, 6), at(hero_hits, 6), t, i - 2912);

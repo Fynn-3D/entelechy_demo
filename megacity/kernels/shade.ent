@@ -184,6 +184,65 @@ kernel megacity.shade_main@1 {
         let ss_ao = at_linear(ao_map, (q + 0.5) / ext * size(ao_map));
         let rain_c = night_rain_glint(q, ext, dist, t, mode, sm.flash_pow);
 
+        // === DESTRUCTIBLE STREET PROPS, BALLISTIC SHATTER DEBRIS & NFS DRIFT SPARKS ===
+        if m == mat_destruct_prop() {
+            let sun_d = city_sun_dir(mode);
+            let ndl_d = max(dot(n_geom, sun_d), 0.0);
+            let boost_d = if mode == 2 { 1.35 } else if mode == 1 { 1.15 } else { 0.95 };
+            // Roadblock orange-black diagonal hazard chevrons (`extra < 0.5`)
+            let prop_col = if tag.extra < 0.5 {
+                let stripe = fract((s.uv.x * 5.0 + s.uv.y * 2.0));
+                let is_hi = stripe < 0.5;
+                if is_hi { vec3(16.5, 4.2, 0.55) * boost_d } else { vec3(0.06, 0.07, 0.09) + vec3(0.28, 0.28, 0.30) * ndl_d }
+            } else if tag.extra < 1.5 {
+                // Energy Pylon pulsing electric cyan plasma core
+                let pulse_e = 0.72 + 0.28 * sin(t * 10.0 + s.uv.y * 12.0);
+                vec3(0.85, 13.5, 24.0) * (pulse_e * boost_d)
+            } else if tag.extra < 2.5 {
+                // Hazard Cone / Hydrant bright amber-orange reflective safety bands
+                let band = if fract(s.uv.y * 3.0) > 0.42 { 1.0 } else { 0.0 };
+                mix(vec3(12.0, 3.2, 0.35), vec3(18.0, 16.5, 13.0), band) * (0.75 * boost_d)
+            } else if tag.extra < 3.5 {
+                // Giant Cyber Holo-Billboard magenta-cyan scanline display
+                let scan_b = 0.65 + 0.35 * sin(s.uv.y * 38.0 - t * 14.0);
+                let border_b = smoothstep(0.10, 0.02, min(min(s.uv.x, 1.0 - s.uv.x), min(s.uv.y, 1.0 - s.uv.y)));
+                let panel_c = mix(vec3(14.5, 1.8, 18.0), vec3(1.2, 13.5, 22.0), sin(s.uv.x * 6.28 + t * 2.2) * 0.5 + 0.5);
+                (panel_c * scan_b + vec3(18.0, 14.0, 22.0) * border_b) * (0.85 * boost_d)
+            } else {
+                // Patrol Interceptor flashing red/blue police strobe bar!
+                if tag.tint < 0.30 { vec3(24.0, 1.4, 1.2) * boost_d } else { vec3(1.4, 8.5, 26.0) * boost_d }
+            };
+            return vec4(sanitize_rgb(apply_canyon_haze(prop_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_debris_fire() {
+            let sun_f = city_sun_dir(mode);
+            let ndl_f = max(dot(n_geom, sun_f), 0.0);
+            let edge_f = smoothstep(0.24, 0.02, min(min(s.uv.x, 1.0 - s.uv.x), min(s.uv.y, 1.0 - s.uv.y)));
+            let heat = clamp(tag.tint, 0.0, 1.0);
+            let charred = vec3(0.06, 0.06, 0.07) + vec3(0.35, 0.33, 0.30) * ndl_f;
+            let glow_hue = if tag.extra > 0.55 {
+                mix(vec3(1.2, 11.5, 24.0), vec3(18.0, 2.5, 24.0), edge_f)
+            } else {
+                mix(vec3(22.0, 5.2, 0.55), vec3(28.0, 18.5, 4.5), edge_f)
+            };
+            let deb_col = charred + glow_hue * (heat * (0.55 + edge_f * 1.15));
+            return vec4(sanitize_rgb(apply_canyon_haze(deb_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+        if m == mat_drift_spark() {
+            let intensity = clamp(tag.tint, 0.05, 1.0);
+            let sp_col = if tag.extra > 0.65 {
+                // Fine electric cyan-violet plasma tire arc
+                vec3(1.6, 5.2, 11.5) * (intensity * 1.10)
+            } else if tag.extra > 0.30 {
+                // NOS-charged electric cyan-white wheel spark
+                vec3(4.5, 15.0, 26.0) * intensity
+            } else {
+                // Classic Need-for-Speed crisp white-gold-orange tire/metal spark streak!
+                vec3(24.0, 11.5, 1.8) * intensity
+            };
+            return vec4(sanitize_rgb(apply_canyon_haze(sp_col, l.eye, world_pos, dir, mode) + rain_c), dist);
+        }
+
         // === QUANTUM PHASE-BREACH 3D MICRO-VOXEL DEBRIS CUBES (86% Dark Brutalist Concrete/Glass + Crisp Cyan/Gold Edges!) ===
         if m == mat_quantum_voxel() {
             let sun_v = city_sun_dir(mode);

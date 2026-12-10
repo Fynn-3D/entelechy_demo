@@ -1,0 +1,638 @@
+//! Full Need-for-Speed Game Loop, Options State Machine & Shared Menu Geometry.
+//!
+//! Phases:
+//!   0 = TITLE     (Cyber-Beast live street showcase + 4-item main menu)
+//!   1 = OPTIONS   (7 real-time options + BACK, returns to TITLE or PAUSED)
+//!   2 = COUNTDOWN (2.6s 3-2-1-GO! grid start with launch-rev audio)
+//!   3 = PLAYING   (Circuit 2-Lap Race / 60s Destruction Rush / Free Roam)
+//!   4 = PAUSED    (Frozen world + 4-item pause menu via Esc / P)
+//!   5 = RESULTS   (Grade S/A/B/C, score, time, smash, top speed, best records)
+use "controls.entpkg";
+
+/// Compact per-frame telemetry fed back via `<~` from hero physics + destruction.
+struct RunSummary {
+    run_id: Int;
+    gates_cleared: Int;
+    score: Int;
+    smash_count: Int;
+    max_combo: Int;
+    top_kmh: Int;
+}
+
+/// 1-element per-frame destruction feedback fed back via `<~` to `hero_step@1` and `soundscape@1`.
+struct DestructFeedback {
+    run_id: Int;
+    hit_now: Int;
+    takedown_now: Int;
+    total_smashed: Int;
+    score_gain: Int;
+    nitro_gain: Float;
+    shake_gain: Float;
+    last_smash_t: Float;
+    last_takedown_t: Float;
+    last_smash_pos: Vec3;
+}
+
+kernel megacity.destruct_fb_start@1 {
+    requires { field.write; }
+    output result: Rows<DestructFeedback>;
+    compute {
+        return DestructFeedback {
+            run_id: 0, hit_now: 0, takedown_now: 0, total_smashed: 0,
+            score_gain: 0, nitro_gain: 0.0, shake_gain: 0.0,
+            last_smash_t: -10.0, last_takedown_t: -10.0, last_smash_pos: vec3(0.0, -999.0, 0.0)
+        };
+    }
+}
+
+/// Authoritative game loop & player options state (`domain = 1`).
+struct GameState {
+    phase: Int;
+    play_mode: Int;      // 0=Circuit (2 laps = 16 CPs), 1=Destruction Rush (60s), 2=Free Roam
+    options_return: Int; // 0=TITLE, 4=PAUSED
+    menu_row: Int;
+    run_id: Int;
+    run_time: Float;
+    countdown_t: Float;
+    phase_t: Float;
+    ui_click_t: Float;
+
+    // 7 Live Player Options
+    opt_handling: Int;   // 0=NFS Drift, 1=Grip Pro, 2=AD-Tuned (IR)
+    opt_drive: Int;      // 0=Street NFS, 1=Aero Flight
+    opt_weather: Int;    // 0=IMAX Daylight, 1=Golden Dusk, 2=Storm Night
+    opt_cam: Int;        // 0=Dynamic NFS, 1=Close, 2=Wide
+    opt_fx: Int;         // 0=Normal, 1=High, 2=Extreme
+    opt_audio: Int;      // 0=Full, 1=SFX Only, 2=Low, 3=Muted
+    opt_ad_tune: Int;    // 0=Off, 1=On
+
+    // Persistent session records & results snapshot
+    best_circuit_t: Float;
+    best_score: Int;
+    final_score: Int;
+    final_smash: Int;
+    final_combo: Int;
+    final_top_kmh: Int;
+    final_grade: Int;    // 0=S, 1=A, 2=B, 3=C
+
+    // Edge-trigger latches
+    prev_l_key: Int;
+    prev_c_key: Int;
+    prev_v_key: Int;
+    prev_m_key: Int;
+    prev_r_key: Int;
+    prev_enter: Int;
+    prev_esc: Int;
+    last_t: Float;
+}
+
+// ============================================================================
+// SHARED VIRTUAL-720P MENU BUTTON HIT-TEST GEOMETRY
+// Used identically by `game_step@1` (mouse hover/click) and `ui_menu.ent` (rendering)
+// so pointer hover & click align to the exact pixel at every window size & HiDPI scale!
+// ============================================================================
+
+/// Converts logical window pixel coordinate `p` (top-left origin) to centered virtual 720p space.
+fn to_v720(q: Vec2, ext: Vec2) -> Vec2 {
+    let sc = max(ext.y / 720.0, 0.25);
+    return (q - ext * 0.5) / sc;
+}
+
+/// Returns `(x0, y0, x1, y1)` in centered virtual-720p coordinates for menu row `row` in `phase`.
+fn menu_item_box(phase: Int, row: Int) -> Vec4 {
+    if phase == 0 {
+        // TITLE menu: sleek left-aligned angled NFS column
+        let y0 = -24.0 + float(row) * 58.0;
+        return vec4(-540.0, y0, -118.0, y0 + 46.0);
+    }
+    if phase == 1 {
+        // OPTIONS menu: centered 8-row tuning table
+        let y0 = -196.0 + float(row) * 50.0;
+        return vec4(-260.0, y0, 260.0, y0 + 40.0);
+    }
+    if phase == 4 {
+        // PAUSED menu: centered 4-row card
+        let y0 = -86.0 + float(row) * 56.0;
+        return vec4(-195.0, y0, 195.0, y0 + 44.0);
+    }
+    // RESULTS (phase == 5): 2 side-by-side action buttons at bottom of results card
+    let x0 = if row == 0 { -220.0 } else { 20.0 };
+    return vec4(x0, 148.0, x0 + 200.0, 196.0);
+}
+
+fn menu_row_count(phase: Int) -> Int {
+    if phase == 0 { return 4; }
+    if phase == 1 { return 8; }
+    if phase == 4 { return 4; }
+    if phase == 5 { return 2; }
+    return 0;
+}
+
+fn hit_test_menu(phase: Int, vpos: Vec2) -> Int {
+    let n = menu_row_count(phase);
+    if n <= 0 {
+        return -1;
+    }
+    return loop 8 with hit = -1 {
+        let r = index();
+        if hit >= 0 || r >= n {
+            hit
+        } else {
+            let b = menu_item_box(phase, r);
+            if vpos.x >= b.x && vpos.x <= b.z && vpos.y >= b.y && vpos.y <= b.w { r } else { -1 }
+        }
+    };
+}
+
+fn compute_grade(play_mode: Int, run_time: Float, score: Int) -> Int {
+    if play_mode == 0 {
+        // Circuit 2-Lap (16 CPs): S <= 52s or high style score, A <= 68s, B <= 88s, else C
+        if run_time <= 52.0 || score >= 14000 { return 0; }
+        if run_time <= 68.0 || score >= 9500  { return 1; }
+        if run_time <= 88.0 || score >= 5500  { return 2; }
+        return 3;
+    }
+    // Destruction Rush (60s)
+    if score >= 12000 { return 0; }
+    if score >= 7500  { return 1; }
+    if score >= 4000  { return 2; }
+    return 3;
+}
+
+kernel megacity.summary_start@1 {
+    requires { field.write; }
+    output result: Rows<RunSummary>;
+    compute {
+        return RunSummary { run_id: 0, gates_cleared: 0, score: 0, smash_count: 0, max_combo: 1, top_kmh: 0 };
+    }
+}
+
+kernel megacity.game_start@1 {
+    requires { field.write; }
+    param start_menu: Int = 1;
+    param start_light: Int = 0;
+    param start_drive: Int = 0;
+    param start_handling: Int = 0;
+    output result: Rows<GameState>;
+    compute {
+        return GameState {
+            phase: if start_menu != 0 { 0 } else { 3 },
+            play_mode: if start_menu != 0 { 0 } else { 2 },
+            options_return: 0,
+            menu_row: 0,
+            run_id: if start_menu != 0 { 0 } else { 1 },
+            run_time: 0.0,
+            countdown_t: 0.0,
+            phase_t: 0.0,
+            ui_click_t: -10.0,
+
+            opt_handling: clamp(start_handling, 0, 2),
+            opt_drive: clamp(start_drive, 0, 1),
+            opt_weather: clamp(start_light, 0, 2),
+            opt_cam: 0,
+            opt_fx: 1,
+            opt_audio: 0,
+            opt_ad_tune: 1,
+
+            best_circuit_t: 999.0,
+            best_score: 0,
+            final_score: 0,
+            final_smash: 0,
+            final_combo: 1,
+            final_top_kmh: 0,
+            final_grade: 3,
+
+            prev_l_key: 0,
+            prev_c_key: 0,
+            prev_v_key: 0,
+            prev_m_key: 0,
+            prev_r_key: 0,
+            prev_enter: 0,
+            prev_esc: 0,
+            last_t: 0.0,
+        };
+    }
+}
+
+kernel megacity.game_step@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input previous: Rows<GameState>;
+    input controls: Rows<ActionControls>;
+    input pointer_in: Rows<PointerControls>;
+    input summary_prev: Rows<RunSummary>;
+    output result: Rows<GameState>;
+
+    compute {
+        let s = at(previous, 0);
+        let c = at(controls, 0);
+        let p = at(pointer_in, 0);
+        let sum = at(summary_prev, 0);
+        let now = time();
+        let dt = clamp(if now > s.last_t { now - s.last_t } else { 1.0 / 60.0 }, 0.001, 0.08);
+
+        // Edge-detected keys & actions
+        let l_dn = if key(76) { 1 } else { 0 };
+        let c_dn = if key(67) { 1 } else { 0 };
+        let v_dn = if key(86) { 1 } else { 0 };
+        let m_dn = if key(77) { 1 } else { 0 };
+        let r_dn = if key(82) { 1 } else { 0 };
+        let enter_dn = if key(13) || action_held(c, 4) { 1 } else { 0 };
+        let esc_dn = if key(27) || key(80) || action_held(c, 5) { 1 } else { 0 };
+
+        let l_press = l_dn == 1 && s.prev_l_key == 0;
+        let c_press = c_dn == 1 && s.prev_c_key == 0;
+        let v_press = v_dn == 1 && s.prev_v_key == 0;
+        let m_press = m_dn == 1 && s.prev_m_key == 0;
+        let r_press = r_dn == 1 && s.prev_r_key == 0;
+        let enter_press = enter_dn == 1 && s.prev_enter == 0;
+        let esc_press = esc_dn == 1 && s.prev_esc == 0;
+
+        // Global quick hotkeys (always stay in sync with Options!)
+        let mut_weather = if l_press { (s.opt_weather + 1) % 3 } else { s.opt_weather };
+        let mut_cam = if c_press && (s.phase == 3 || s.phase == 2) { (s.opt_cam + 1) % 3 } else { s.opt_cam };
+        let mut_drive = if v_press && (s.phase == 3 || s.phase == 2) { 1 - s.opt_drive } else { s.opt_drive };
+        let mut_audio = if m_press { if s.opt_audio == 3 { 0 } else { 3 } } else { s.opt_audio };
+
+        // Pointer hover & click in logical window space
+        let sc = max(scale(), 1.0);
+        let log_ext = max(ceil(window() / sc), vec2(1.0, 1.0));
+        let log_ptr = pointer_points(p);
+        let vpos = to_v720(log_ptr, log_ext);
+        let hovered = hit_test_menu(s.phase, vpos);
+        let click_l = pointer_pressed(p, 0);
+
+        let nav_up = action_stick_stepped(c, 1);
+        let nav_dn = action_stick_stepped(c, 2);
+        let nav_lt = action_stick_stepped(c, 4);
+        let nav_rt = action_stick_stepped(c, 8);
+        let space_confirm = (s.phase == 0 || s.phase == 1 || s.phase == 4 || s.phase == 5) && action_pressed(c, 3);
+        let confirm = enter_press || space_confirm || (click_l && hovered >= 0);
+
+        // Compute navigated row
+        let n_rows = menu_row_count(s.phase);
+        let row_moved = if n_rows > 0 {
+            if hovered >= 0 && (p.moved || click_l) {
+                hovered
+            } else if nav_up || (s.phase == 5 && nav_lt) {
+                (s.menu_row + n_rows - 1) % n_rows
+            } else if nav_dn || (s.phase == 5 && nav_rt) {
+                (s.menu_row + 1) % n_rows
+            } else {
+                clamp(s.menu_row, 0, n_rows - 1)
+            }
+        } else {
+            0
+        };
+        let row_changed = n_rows > 0 && row_moved != s.menu_row;
+
+        // Defaults carried forward
+        let next_phase = s.phase;
+        let next_mode = s.play_mode;
+        let next_ret = s.options_return;
+        let next_row = row_moved;
+        let next_run_id = s.run_id;
+        let next_run_t = s.run_time;
+        let next_cd = s.countdown_t;
+        let next_phase_t = s.phase_t;
+        let next_click = if row_changed || confirm || nav_lt || nav_rt || esc_press { now } else { s.ui_click_t };
+
+        let next_handling = s.opt_handling;
+        let next_drive = mut_drive;
+        let next_weather = mut_weather;
+        let next_cam = mut_cam;
+        let next_fx = s.opt_fx;
+        let next_audio = mut_audio;
+        let next_ad = s.opt_ad_tune;
+
+        let next_best_t = s.best_circuit_t;
+        let next_best_sc = s.best_score;
+        let next_f_score = s.final_score;
+        let next_f_smash = s.final_smash;
+        let next_f_combo = s.final_combo;
+        let next_f_top = s.final_top_kmh;
+        let next_f_grade = s.final_grade;
+
+        // ---------------- PHASE 0: TITLE MENU ----------------
+        if s.phase == 0 {
+            let start_circuit = confirm && row_moved == 0;
+            let start_rush    = confirm && row_moved == 1;
+            let start_roam    = confirm && row_moved == 2;
+            let open_opts     = confirm && row_moved == 3;
+            if start_circuit {
+                return GameState {
+                    phase: 2, play_mode: 0, options_return: 0, menu_row: 0,
+                    run_id: s.run_id + 1, run_time: 0.0, countdown_t: 2.6, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if start_rush {
+                return GameState {
+                    phase: 2, play_mode: 1, options_return: 0, menu_row: 0,
+                    run_id: s.run_id + 1, run_time: 0.0, countdown_t: 2.6, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if start_roam {
+                return GameState {
+                    phase: 3, play_mode: 2, options_return: 0, menu_row: 0,
+                    run_id: s.run_id + 1, run_time: 0.0, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if open_opts {
+                return GameState {
+                    phase: 1, play_mode: next_mode, options_return: 0, menu_row: 0,
+                    run_id: next_run_id, run_time: next_run_t, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            return GameState {
+                phase: 0, play_mode: next_mode, options_return: 0, menu_row: next_row,
+                run_id: next_run_id, run_time: next_run_t, countdown_t: 0.0, phase_t: next_phase_t, ui_click_t: next_click,
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                final_top_kmh: next_f_top, final_grade: next_f_grade,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+
+        // ---------------- PHASE 1: OPTIONS MENU ----------------
+        if s.phase == 1 {
+            let leave_opts = esc_press || (confirm && row_moved == 7);
+            if leave_opts {
+                return GameState {
+                    phase: s.options_return, play_mode: next_mode, options_return: s.options_return, menu_row: 0,
+                    run_id: next_run_id, run_time: next_run_t, countdown_t: next_cd, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            let delta = if nav_lt { -1 } else if nav_rt || confirm { 1 } else { 0 };
+            let o_hand = if delta != 0 && row_moved == 0 { (next_handling + 3 + delta) % 3 } else { next_handling };
+            let o_drv  = if delta != 0 && row_moved == 1 { (next_drive + 2 + delta) % 2 } else { next_drive };
+            let o_wth  = if delta != 0 && row_moved == 2 { (next_weather + 3 + delta) % 3 } else { next_weather };
+            let o_cam  = if delta != 0 && row_moved == 3 { (next_cam + 3 + delta) % 3 } else { next_cam };
+            let o_fx   = if delta != 0 && row_moved == 4 { (next_fx + 3 + delta) % 3 } else { next_fx };
+            let o_aud  = if delta != 0 && row_moved == 5 { (next_audio + 4 + delta) % 4 } else { next_audio };
+            let o_ad   = if delta != 0 && row_moved == 6 { (next_ad + 2 + delta) % 2 } else { next_ad };
+
+            return GameState {
+                phase: 1, play_mode: next_mode, options_return: next_ret, menu_row: next_row,
+                run_id: next_run_id, run_time: next_run_t, countdown_t: next_cd, phase_t: next_phase_t,
+                ui_click_t: if delta != 0 { now } else { next_click },
+                opt_handling: o_hand, opt_drive: o_drv, opt_weather: o_wth,
+                opt_cam: o_cam, opt_fx: o_fx, opt_audio: o_aud, opt_ad_tune: o_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                final_top_kmh: next_f_top, final_grade: next_f_grade,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+
+        // ---------------- PHASE 2: COUNTDOWN (3-2-1-GO!) ----------------
+        if s.phase == 2 {
+            if esc_press {
+                return GameState {
+                    phase: 4, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: next_run_id, run_time: 0.0, countdown_t: s.countdown_t, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            let cd = max(s.countdown_t - dt, 0.0);
+            let go_live = cd <= 0.001;
+            return GameState {
+                phase: if go_live { 3 } else { 2 }, play_mode: next_mode, options_return: 4, menu_row: 0,
+                run_id: next_run_id, run_time: 0.0, countdown_t: cd, phase_t: if go_live { now } else { s.phase_t },
+                ui_click_t: if go_live { now } else { s.ui_click_t },
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+
+        // ---------------- PHASE 3: PLAYING ----------------
+        if s.phase == 3 {
+            if esc_press {
+                return GameState {
+                    phase: 4, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: next_run_id, run_time: s.run_time, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if r_press {
+                let want_cd = if s.play_mode == 2 { 0.0 } else { 2.6 };
+                return GameState {
+                    phase: if s.play_mode == 2 { 3 } else { 2 }, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: s.run_id + 1, run_time: 0.0, countdown_t: want_cd, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+
+            let t_run = s.run_time + dt;
+            let same_run = sum.run_id == s.run_id;
+            let finished_circuit = same_run && s.play_mode == 0 && sum.gates_cleared >= 16;
+            let finished_rush = same_run && s.play_mode == 1 && t_run >= 60.0;
+            if finished_circuit || finished_rush {
+                let gr = compute_grade(s.play_mode, t_run, sum.score);
+                let bt = if finished_circuit { min(s.best_circuit_t, t_run) } else { s.best_circuit_t };
+                let bs = max(s.best_score, sum.score);
+                return GameState {
+                    phase: 5, play_mode: next_mode, options_return: 0, menu_row: 0,
+                    run_id: next_run_id, run_time: t_run, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: bt, best_score: bs,
+                    final_score: sum.score, final_smash: sum.smash_count, final_combo: sum.max_combo,
+                    final_top_kmh: sum.top_kmh, final_grade: gr,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+
+            return GameState {
+                phase: 3, play_mode: next_mode, options_return: 4, menu_row: 0,
+                run_id: next_run_id, run_time: t_run, countdown_t: 0.0, phase_t: next_phase_t, ui_click_t: s.ui_click_t,
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: max(next_best_sc, if same_run { sum.score } else { 0 }),
+                final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                final_top_kmh: next_f_top, final_grade: next_f_grade,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+
+        // ---------------- PHASE 4: PAUSED ----------------
+        if s.phase == 4 {
+            let resume_go = esc_press || (confirm && row_moved == 0);
+            let restart_go = confirm && row_moved == 1;
+            let opts_go = confirm && row_moved == 2;
+            let menu_go = confirm && row_moved == 3;
+            if resume_go {
+                let ret_phase = if s.countdown_t > 0.01 { 2 } else { 3 };
+                return GameState {
+                    phase: ret_phase, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: next_run_id, run_time: next_run_t, countdown_t: next_cd, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if restart_go {
+                let want_cd = if s.play_mode == 2 { 0.0 } else { 2.6 };
+                return GameState {
+                    phase: if s.play_mode == 2 { 3 } else { 2 }, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: s.run_id + 1, run_time: 0.0, countdown_t: want_cd, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if opts_go {
+                return GameState {
+                    phase: 1, play_mode: next_mode, options_return: 4, menu_row: 0,
+                    run_id: next_run_id, run_time: next_run_t, countdown_t: next_cd, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            if menu_go {
+                return GameState {
+                    phase: 0, play_mode: next_mode, options_return: 0, menu_row: 0,
+                    run_id: next_run_id, run_time: 0.0, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                    opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                    opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                    best_circuit_t: next_best_t, best_score: next_best_sc,
+                    final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                    final_top_kmh: next_f_top, final_grade: next_f_grade,
+                    prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                    prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+                };
+            }
+            return GameState {
+                phase: 4, play_mode: next_mode, options_return: 4, menu_row: next_row,
+                run_id: next_run_id, run_time: next_run_t, countdown_t: next_cd, phase_t: next_phase_t, ui_click_t: next_click,
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                final_top_kmh: next_f_top, final_grade: next_f_grade,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+
+        // ---------------- PHASE 5: RESULTS ----------------
+        let again = confirm && row_moved == 0;
+        let to_title = esc_press || (confirm && row_moved == 1);
+        if again {
+            let want_cd = if s.play_mode == 2 { 0.0 } else { 2.6 };
+            return GameState {
+                phase: if s.play_mode == 2 { 3 } else { 2 }, play_mode: next_mode, options_return: 4, menu_row: 0,
+                run_id: s.run_id + 1, run_time: 0.0, countdown_t: want_cd, phase_t: now, ui_click_t: now,
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: 0, final_smash: 0, final_combo: 1, final_top_kmh: 0, final_grade: 3,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+        if to_title {
+            return GameState {
+                phase: 0, play_mode: next_mode, options_return: 0, menu_row: 0,
+                run_id: next_run_id, run_time: 0.0, countdown_t: 0.0, phase_t: now, ui_click_t: now,
+                opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+                opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+                best_circuit_t: next_best_t, best_score: next_best_sc,
+                final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+                final_top_kmh: next_f_top, final_grade: next_f_grade,
+                prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+                prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+            };
+        }
+        return GameState {
+            phase: 5, play_mode: next_mode, options_return: 0, menu_row: next_row,
+            run_id: next_run_id, run_time: next_run_t, countdown_t: 0.0, phase_t: next_phase_t, ui_click_t: next_click,
+            opt_handling: next_handling, opt_drive: next_drive, opt_weather: next_weather,
+            opt_cam: next_cam, opt_fx: next_fx, opt_audio: next_audio, opt_ad_tune: next_ad,
+            best_circuit_t: next_best_t, best_score: next_best_sc,
+            final_score: next_f_score, final_smash: next_f_smash, final_combo: next_f_combo,
+            final_top_kmh: next_f_top, final_grade: next_f_grade,
+            prev_l_key: l_dn, prev_c_key: c_dn, prev_v_key: v_dn, prev_m_key: m_dn,
+            prev_r_key: r_dn, prev_enter: enter_dn, prev_esc: esc_dn, last_t: now,
+        };
+    }
+}
+
+/// Exposes the current `opt_handling` (0=NFS Drift, 1=Grip Pro, 2=AD-Tuned) as a 1-element
+/// `Rows<Int>` for the live GPU differentiable handling tuner (`megacity.tune_loss@1`).
+kernel megacity.handling_style@1 {
+    requires { field.read; field.write; }
+    input game_in: Rows<GameState>;
+    output result: Rows<Int>;
+    compute {
+        return at(game_in, 0).opt_handling;
+    }
+}

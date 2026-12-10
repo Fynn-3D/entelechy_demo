@@ -170,7 +170,10 @@ fn is_emissive_hardware(m: Int) -> Bool {
         || m == mat_barge_glow()
         || m == mat_gate_active()
         || m == mat_gate_idle()
-        || m == mat_quantum_voxel();
+        || m == mat_quantum_voxel()
+        || m == mat_destruct_prop()
+        || m == mat_debris_fire()
+        || m == mat_drift_spark();
 }
 
 // ============================================================================

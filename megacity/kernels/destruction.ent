@@ -1,0 +1,524 @@
+//! 32 AERIAL Destructible Sky-Targets & Patrol Interceptors + 512 Ballistic 3D Shatter Debris Shards +
+//! 128 Need-for-Speed Aerial Drift Plasma Sparks!
+//!   All 32 targets float cleanly along the 3D Sky-Gate canyon circuit (`y = 16m..52m`) around the 420m Citadel:
+//!       0 = Aerial Laser Roadblock Gate   (220 pts, +0.16 NOS)
+//!       1 = Floating Cyber Energy Core    (280 pts, +0.26 NOS)
+//!       2 = Hovering Aero Buoy Array      (180 pts, +0.14 NOS)
+//!       3 = Giant Sky Holo-Billboard      (360 pts, +0.22 NOS)
+//!       4 = Sky-Patrol Interceptor Craft  (650 pts, +0.36 NOS, TAKEDOWN!)
+use "random.entpkg";
+use "geometry.entpkg";
+use "game_loop.ent";
+use "city_law.ent";
+use "sky_barge.ent";
+use "hero_flight.ent";
+
+struct DestructProp {
+    alive: Int;       // 1 = intact, 0 = smashed (emitting 16 tumbling physics shards!)
+    kind: Int;        // 0..4
+    hit_now: Int;     // 1 on the exact frame it was smashed (for scoring & shake!)
+    run_id: Int;
+    pos: Vec3;
+    yaw: Float;
+    hit_t: Float;
+    hit_pos: Vec3;
+    hit_vel: Vec3;
+    respawn_t: Float;
+    patrol_u: Float;
+}
+
+/// 3D aerial anchor position `(x, y, z, kind)` for props `0..23` along the 8-Gate Sky Circuit!
+fn aerial_prop_pos_kind(id: Int) -> Vec4 {
+    if id == 0  { return vec4(-17.0, 31.5,  38.0, 0.0); } // Right ahead of aerial launch toward Gate 0!
+    if id == 1  { return vec4(-14.5, 30.2,  29.0, 1.0); } // Opening Sky Energy Core!
+    if id == 2  { return vec4(-18.0, 26.5,   4.0, 3.0); } // Giant Sky Holo-Billboard after Gate 0!
+    if id == 3  { return vec4(-23.0, 24.0, -10.0, 2.0); } // Hovering Aero Buoy Array
+    if id == 4  { return vec4(-27.0, 22.5, -20.0, 0.0); } // Gate 1 approach Aerial Roadblock
+    if id == 5  { return vec4(-24.0, 23.0, -44.0, 1.0); } // West Canyon Sky Energy Core
+    if id == 6  { return vec4(-19.0, 24.5, -60.0, 3.0); } // West Canyon Holo-Billboard
+    if id == 7  { return vec4(-15.0, 25.5, -70.0, 0.0); } // NW Drift Entry Roadblock
+    if id == 8  { return vec4(  2.0, 28.0, -78.0, 2.0); } // North Spire Pass Buoys
+    if id == 9  { return vec4( 14.0, 29.5, -77.5, 1.0); } // North Apex Energy Core
+    if id == 10 { return vec4( 26.0, 31.0, -77.0, 0.0); } // North Exit Roadblock
+    if id == 11 { return vec4( 41.0, 29.0, -58.0, 3.0); } // East Skyline Holo-Billboard
+    if id == 12 { return vec4( 43.0, 25.5, -42.0, 1.0); } // East Canyon Energy Core
+    if id == 13 { return vec4( 44.0, 23.0, -32.0, 0.0); } // Gate 4 Approach Roadblock
+    if id == 14 { return vec4( 40.0, 20.0,  -8.0, 2.0); } // Mirror Basin Low-Pass Buoys
+    if id == 15 { return vec4( 34.0, 18.0,   8.0, 3.0); } // Mirror Basin Holo-Billboard
+    if id == 16 { return vec4( 30.0, 16.5,  18.0, 1.0); } // Gate 5 Energy Core
+    if id == 17 { return vec4( 18.0, 26.0,  34.0, 0.0); } // High Climb Roadblock
+    if id == 18 { return vec4(  8.0, 35.0,  44.0, 1.0); } // Upper Climb Energy Core
+    if id == 19 { return vec4(-14.0, 46.5,  42.0, 3.0); } // High Skyline Holo-Billboard
+    if id == 20 { return vec4(-26.0, 48.5,  29.0, 2.0); } // High Skyline Buoy Cluster
+    if id == 21 { return vec4(-30.0, 43.0,  34.0, 0.0); } // Dive-In Roadblock
+    if id == 22 { return vec4(-25.0, 38.0,  46.0, 1.0); } // Final Stretch Energy Core
+    return               vec4(  6.0, 36.0,  18.0, 3.0);   // Grand Citadel Forecourt Billboard
+}
+
+fn aerial_prop_yaw(id: Int) -> Float {
+    if id < 2  { return -0.27; }
+    if id < 5  { return  0.34; }
+    if id < 8  { return -0.30; }
+    if id < 11 { return -1.55; }
+    if id < 14 { return  3.05; }
+    if id < 17 { return  2.82; }
+    if id < 19 { return  2.35; }
+    if id < 21 { return  0.78; }
+    return -0.45;
+}
+
+/// Evaluates smooth cyclic 3D aerial sky-circuit position & yaw `(x, y, z, yaw)` for Sky-Patrol Cruiser `u in [0, 8)`.
+fn patrol_aerial_pose(u_in: Float) -> Vec4 {
+    let u = mod(u_in, 8.0);
+    let idx = clamp(int(floor(u)), 0, 7);
+    let frac = u - float(idx);
+    let g0 = sky_gate_spec(idx);
+    let g1 = sky_gate_spec((idx + 1) % 8);
+    let p = mix(g0.pos, g1.pos, frac);
+    let d = vec2(g1.pos.x - g0.pos.x, g1.pos.z - g0.pos.z);
+    let yaw = atan2(-d.x, -d.y);
+    return vec4(p.x, p.y, p.z, yaw);
+}
+
+fn prop_spawn(id: Int, run_id: Int) -> DestructProp {
+    if id < 24 {
+        let sp = aerial_prop_pos_kind(id);
+        let p = vec3(sp.x, sp.y, sp.z);
+        return DestructProp {
+            alive: 1, kind: int(sp.w), hit_now: 0, run_id: run_id,
+            pos: p, yaw: aerial_prop_yaw(id),
+            hit_t: -20.0, hit_pos: p, hit_vel: vec3(0.0, 0.0, 0.0),
+            respawn_t: -20.0, patrol_u: 0.0
+        };
+    }
+    let u0 = float(id - 24) + 0.50;
+    let pp = patrol_aerial_pose(u0);
+    let p = vec3(pp.x, pp.y, pp.z);
+    return DestructProp {
+        alive: 1, kind: 4, hit_now: 0, run_id: run_id,
+        pos: p, yaw: pp.w,
+        hit_t: -20.0, hit_pos: p, hit_vel: vec3(0.0, 0.0, 0.0),
+        respawn_t: -20.0, patrol_u: u0
+    };
+}
+
+fn prop_score_val(kind: Int) -> Int {
+    if kind == 4 { return 650; }
+    if kind == 3 { return 360; }
+    if kind == 1 { return 280; }
+    if kind == 0 { return 220; }
+    return 180;
+}
+
+fn prop_nitro_val(kind: Int) -> Float {
+    if kind == 4 { return 0.36; }
+    if kind == 1 { return 0.26; }
+    if kind == 3 { return 0.22; }
+    if kind == 0 { return 0.16; }
+    return 0.14;
+}
+
+kernel megacity.destruct_start@1 {
+    requires { field.write; }
+    output result: Rows<DestructProp>;
+    compute {
+        return prop_spawn(element(), 0);
+    }
+}
+
+kernel megacity.destruct_step@1 {
+    requires { field.read; field.write; time.read; }
+    input previous: Rows<DestructProp>;
+    input hero_in: Rows<HeroFlightState>;
+    input hero_rays: Rows<TraceRay>;
+    input hero_hits: Rows<TraceHit>;
+    input game_in: Rows<GameState>;
+    output result: Rows<DestructProp>;
+
+    compute {
+        let id = element();
+        let prev = at(previous, id);
+        let hero = at(hero_in, 0);
+        let gs = at(game_in, 0);
+        let now = time();
+
+        if gs.run_id != prev.run_id || gs.phase == 0 {
+            return prop_spawn(id, gs.run_id);
+        }
+
+        if gs.phase == 1 || gs.phase == 4 {
+            return DestructProp {
+                alive: prev.alive, kind: prev.kind, hit_now: 0, run_id: prev.run_id,
+                pos: prev.pos, yaw: prev.yaw, hit_t: prev.hit_t,
+                hit_pos: prev.hit_pos, hit_vel: prev.hit_vel,
+                respawn_t: prev.respawn_t, patrol_u: prev.patrol_u
+            };
+        }
+
+        // Advance flying Sky-Patrol Interceptors (`id = 24..31`) along the 3D Sky-Gate circuit!
+        let dt_p = if gs.phase == 3 { 1.0 / 60.0 } else { 0.0 };
+        let next_u = if prev.kind == 4 { prev.patrol_u + dt_p * (0.18 + float(id % 3) * 0.04) } else { prev.patrol_u };
+        let pp = if prev.kind == 4 { patrol_aerial_pose(next_u) } else { vec4(prev.pos.x, prev.pos.y, prev.pos.z, prev.yaw) };
+        let bob = sin(now * 2.2 + float(id) * 0.9) * 0.45;
+        let cur_pos = if prev.kind == 4 { vec3(pp.x, pp.y + bob, pp.z) } else { prev.pos };
+        let cur_yaw = if prev.kind == 4 { pp.w } else { prev.yaw };
+
+        let respawn_delay = if gs.play_mode == 1 { 10.0 } else { 16.0 };
+        if prev.alive == 0 {
+            let can_respawn = gs.phase == 3 && (now - prev.hit_t) > respawn_delay;
+            if can_respawn {
+                return DestructProp {
+                    alive: 1, kind: prev.kind, hit_now: 0, run_id: prev.run_id,
+                    pos: cur_pos, yaw: cur_yaw, hit_t: prev.hit_t,
+                    hit_pos: prev.hit_pos, hit_vel: prev.hit_vel,
+                    respawn_t: now, patrol_u: next_u
+                };
+            }
+            return DestructProp {
+                alive: 0, kind: prev.kind, hit_now: 0, run_id: prev.run_id,
+                pos: cur_pos, yaw: cur_yaw, hit_t: prev.hit_t,
+                hit_pos: prev.hit_pos, hit_vel: prev.hit_vel,
+                respawn_t: prev.respawn_t, patrol_u: next_u
+            };
+        }
+
+        // Full 3D Spherical High-Speed Aerial Ramming + Hardware-RT Tactical Laser Hit Test!
+        let hit_r = if prev.kind == 4 { 6.2 } else if prev.kind == 3 { 6.0 } else { 5.4 };
+        let d_3d = length(hero.pos - cur_pos);
+        let rammed = gs.phase == 3 && hero.pilot_on != 0 && d_3d < hit_r && hero.speed > 5.0;
+
+        let r_las = at(hero_rays, 6);
+        let h_las = at(hero_hits, 6);
+        let las_len = if h_las.triangle >= 0 { min(h_las.t, 280.0) } else { 240.0 };
+        let proj_t = clamp(dot(cur_pos - r_las.origin, r_las.dir), 0.0, las_len);
+        let closest_las = r_las.origin + r_las.dir * proj_t;
+        let las_hit = gs.phase == 3 && hero.fire_beam > 0.25 && length(cur_pos - closest_las) < (hit_r * 0.90);
+
+        if rammed || las_hit {
+            let blast_vel = if rammed {
+                hero.vel * 0.85 + vec3(0.0, 9.0 + hero.speed * 0.14, 0.0)
+            } else {
+                r_las.dir * 28.0 + vec3(0.0, 10.0, 0.0)
+            };
+            return DestructProp {
+                alive: 0, kind: prev.kind, hit_now: 1, run_id: prev.run_id,
+                pos: cur_pos, yaw: cur_yaw, hit_t: now,
+                hit_pos: cur_pos, hit_vel: blast_vel,
+                respawn_t: prev.respawn_t, patrol_u: next_u
+            };
+        }
+
+        return DestructProp {
+            alive: 1, kind: prev.kind, hit_now: 0, run_id: prev.run_id,
+            pos: cur_pos, yaw: cur_yaw, hit_t: prev.hit_t,
+            hit_pos: prev.hit_pos, hit_vel: prev.hit_vel,
+            respawn_t: prev.respawn_t, patrol_u: next_u
+        };
+    }
+}
+
+kernel megacity.destruct_feedback@1 {
+    requires { field.read; field.write; time.read; }
+    input props: Rows<DestructProp>;
+    input prev_fb: Rows<DestructFeedback>;
+    input game_in: Rows<GameState>;
+    output result: Rows<DestructFeedback>;
+
+    compute {
+        let prev = at(prev_fb, 0);
+        let gs = at(game_in, 0);
+        let now = time();
+        if gs.run_id != prev.run_id || gs.phase == 0 {
+            return DestructFeedback {
+                run_id: gs.run_id, hit_now: 0, takedown_now: 0, total_smashed: 0,
+                score_gain: 0, nitro_gain: 0.0, shake_gain: 0.0,
+                last_smash_t: -10.0, last_takedown_t: -10.0, last_smash_pos: vec3(0.0, -999.0, 0.0)
+            };
+        }
+        let acc_i = loop 32 with a = ivec4(0, 0, 0, -1) {
+            let i = index();
+            let pr = at(props, i);
+            if pr.hit_now != 0 {
+                ivec4(a.x + 1, a.y + (if pr.kind == 4 { 1 } else { 0 }), a.z + prop_score_val(pr.kind), i)
+            } else {
+                a
+            }
+        };
+        let acc_f = loop 32 with f = vec2(0.0, 0.0) {
+            let pr = at(props, index());
+            if pr.hit_now != 0 {
+                vec2(f.x + prop_nitro_val(pr.kind), max(f.y, if pr.kind == 4 { 0.85 } else { 0.48 }))
+            } else {
+                f
+            }
+        };
+        let hit_cnt = acc_i.x;
+        let td_cnt = acc_i.y;
+        let last_idx = acc_i.w;
+        let smash_p = if last_idx >= 0 { at(props, last_idx).hit_pos } else { prev.last_smash_pos };
+        return DestructFeedback {
+            run_id: gs.run_id, hit_now: hit_cnt, takedown_now: td_cnt,
+            total_smashed: prev.total_smashed + hit_cnt, score_gain: acc_i.z,
+            nitro_gain: acc_f.x, shake_gain: acc_f.y,
+            last_smash_t: if hit_cnt > 0 { now } else { prev.last_smash_t },
+            last_takedown_t: if td_cnt > 0 { now } else { prev.last_takedown_t },
+            last_smash_pos: smash_p
+        };
+    }
+}
+
+kernel megacity.run_summary@1 {
+    requires { field.read; field.write; }
+    input hero_in: Rows<HeroFlightState>;
+    input fb_in: Rows<DestructFeedback>;
+    output result: Rows<RunSummary>;
+    compute {
+        let h = at(hero_in, 0);
+        let f = at(fb_in, 0);
+        return RunSummary {
+            run_id: h.run_id, gates_cleared: h.gates_cleared, score: h.score,
+            smash_count: f.total_smashed, max_combo: h.max_combo, top_kmh: h.top_kmh
+        };
+    }
+}
+
+// ============================================================================
+// 3D GEOMETRY EMITTERS FOR FLOATING AERIAL PROPS, FALLING SHATTER DEBRIS & DRIFT SPARKS
+// ============================================================================
+
+struct PropLocalBox {
+    local_pos: Vec3;
+    half: Vec3;
+    mat: Int;
+    seed: Int;
+    tint: Float;
+    extra: Float;
+}
+
+/// Centered around `pr.pos` (floating in mid-air with hover thrusters / beacon rings!).
+fn prop_part_local(pr: DestructProp, pid: Int, part: Int, t: Float) -> PropLocalBox {
+    // Kind 0: Floating Aerial Laser Roadblock Barrier (twin hover pods + blazing orange-black hazard bar!)
+    if pr.kind == 0 {
+        if part == 0 { return PropLocalBox { local_pos: vec3( 0.0,  0.45, 0.0), half: vec3(4.20, 0.55, 0.28), mat: mat_destruct_prop(),  seed: 4100 + pid, tint: 0.10, extra: 0.0 }; }
+        if part == 1 { return PropLocalBox { local_pos: vec3(-4.2,  0.00, 0.0), half: vec3(0.45, 1.45, 0.72), mat: mat_structure_dark(), seed: 4101 + pid, tint: 0.30, extra: 1.0 }; }
+        if part == 2 { return PropLocalBox { local_pos: vec3( 4.2,  0.00, 0.0), half: vec3(0.45, 1.45, 0.72), mat: mat_structure_dark(), seed: 4102 + pid, tint: 0.30, extra: 1.0 }; }
+        if part == 3 { return PropLocalBox { local_pos: vec3( 0.0, -0.55, 0.0), half: vec3(3.80, 0.26, 0.24), mat: mat_destruct_prop(),  seed: 4103 + pid, tint: 0.15, extra: 0.0 }; }
+        let bx = if part == 4 { -4.2 } else { 4.2 };
+        return PropLocalBox { local_pos: vec3(bx, 1.65, 0.0), half: vec3(0.28, 0.28, 0.28), mat: mat_aviation_red(), seed: 4104 + pid + part, tint: float(part) * 1.5, extra: 1.0 };
+    }
+    // Kind 1: Floating Cyber Energy Surge Core (glowing cyan plasma column + armored hover rings!)
+    if pr.kind == 1 {
+        if part == 0 { return PropLocalBox { local_pos: vec3(0.0, -2.10, 0.0), half: vec3(1.25, 0.35, 1.25), mat: mat_structure_dark(), seed: 4200 + pid, tint: 0.35, extra: 1.0 }; }
+        if part == 1 { return PropLocalBox { local_pos: vec3(0.0,  0.00, 0.0), half: vec3(0.62, 2.05, 0.62), mat: mat_destruct_prop(),  seed: 4201 + pid, tint: 0.45, extra: 1.0 }; }
+        if part == 2 || part == 3 {
+            let sx = if part == 2 { -1.05 } else { 1.05 };
+            return PropLocalBox { local_pos: vec3(sx, 0.00, 0.0), half: vec3(0.22, 1.85, 0.32), mat: mat_structure_dark(), seed: 4202 + pid, tint: 0.30, extra: 1.0 };
+        }
+        if part == 4 { return PropLocalBox { local_pos: vec3(0.0,  2.10, 0.0), half: vec3(1.25, 0.35, 1.25), mat: mat_structure_dark(), seed: 4204 + pid, tint: 0.35, extra: 1.0 }; }
+        let bob = sin(t * 5.0 + float(pid)) * 0.28;
+        return PropLocalBox { local_pos: vec3(0.0, 2.95 + bob, 0.0), half: vec3(0.62, 0.62, 0.62), mat: mat_destruct_prop(), seed: 4205 + pid, tint: 0.50, extra: 1.0 };
+    }
+    // Kind 2: Hovering Aerial Hazard Beacon Cluster (5 floating orange-white sky-buoys!)
+    if pr.kind == 2 {
+        if part == 0 { return PropLocalBox { local_pos: vec3(0.0, 0.0, 0.0), half: vec3(0.75, 1.15, 0.75), mat: mat_destruct_prop(),  seed: 4300 + pid, tint: 0.72, extra: 2.0 }; }
+        if part == 1 { return PropLocalBox { local_pos: vec3(0.0, 1.35, 0.0), half: vec3(0.88, 0.22, 0.88), mat: mat_structure_dark(), seed: 4301 + pid, tint: 0.30, extra: 1.0 }; }
+        let cx = if part == 2 { -2.4 } else if part == 3 { -1.2 } else if part == 4 { 1.2 } else { 2.4 };
+        let cy = if (part & 1) == 0 { 0.85 } else { -0.85 };
+        return PropLocalBox { local_pos: vec3(cx, cy, 0.0), half: vec3(0.45, 0.82, 0.45), mat: mat_destruct_prop(), seed: 4302 + pid + part, tint: 0.75, extra: 2.0 };
+    }
+    // Kind 3: Giant Floating Sky Holo-Billboard (fly straight through the glowing neon glass panel!)
+    if pr.kind == 3 {
+        if part == 0 { return PropLocalBox { local_pos: vec3( 0.0,  0.00, 0.0), half: vec3(4.50, 2.15, 0.22), mat: mat_destruct_prop(),  seed: 4400 + pid, tint: 0.92, extra: 3.0 }; }
+        if part == 1 || part == 2 {
+            let sx = if part == 1 { -4.70 } else { 4.70 };
+            return PropLocalBox { local_pos: vec3(sx, 0.00, 0.0), half: vec3(0.32, 2.55, 0.48), mat: mat_structure_dark(), seed: 4401 + pid, tint: 0.32, extra: 1.0 };
+        }
+        if part == 3 { return PropLocalBox { local_pos: vec3( 0.0,  2.42, 0.0), half: vec3(4.95, 0.28, 0.52), mat: mat_structure_dark(), seed: 4403 + pid, tint: 0.35, extra: 1.0 }; }
+        if part == 4 { return PropLocalBox { local_pos: vec3( 0.0, -2.42, 0.0), half: vec3(4.95, 0.26, 0.48), mat: mat_structure_dark(), seed: 4404 + pid, tint: 0.35, extra: 1.0 }; }
+        return PropLocalBox { local_pos: vec3(0.0, 2.85, 0.0), half: vec3(3.40, 0.20, 0.28), mat: mat_destruct_prop(), seed: 4405 + pid, tint: 0.48, extra: 1.0 };
+    }
+    // Kind 4: Flying Sky-Patrol Interceptor Cruiser (RAM OR LASER FOR AERIAL TAKEDOWN!)
+    if part == 0 { return PropLocalBox { local_pos: vec3(0.0,  0.00,  0.00), half: vec3(1.65, 0.50, 3.25), mat: mat_structure_dark(),  seed: 4500 + pid, tint: 0.18, extra: 1.0 }; }
+    if part == 1 { return PropLocalBox { local_pos: vec3(0.0,  0.66, -0.15), half: vec3(1.22, 0.38, 1.55), mat: mat_craft_canopy(),    seed: 4501 + pid, tint: 0.15, extra: 1.0 }; }
+    if part == 2 {
+        let flash_col = if fract(t * 4.8 + float(pid) * 0.3) < 0.5 { 0.12 } else { 0.48 };
+        return PropLocalBox { local_pos: vec3(0.0, 1.18, 0.12), half: vec3(0.98, 0.16, 0.26), mat: mat_destruct_prop(), seed: 4502 + pid, tint: flash_col, extra: 4.0 };
+    }
+    if part == 3 { return PropLocalBox { local_pos: vec3(0.0,  0.00,  3.28), half: vec3(1.30, 0.16, 0.12), mat: mat_craft_headlight(), seed: 4503 + pid, tint: 1.00, extra: 1.0 }; }
+    if part == 4 { return PropLocalBox { local_pos: vec3(0.0,  0.05, -3.28), half: vec3(1.35, 0.18, 0.12), mat: mat_craft_taillight(), seed: 4504 + pid, tint: 1.00, extra: 1.0 }; }
+    return PropLocalBox { local_pos: vec3(0.0, -0.18, -3.45), half: vec3(1.05, 0.18, 0.24), mat: mat_craft_thruster(), seed: 4505 + pid, tint: 1.00, extra: 1.0 };
+}
+
+struct DynBoxSpec {
+    center: Vec3;
+    r: Vec3;
+    u: Vec3;
+    f: Vec3;
+    half: Vec3;
+    tag: QuadTag;
+}
+
+fn empty_dyn_box() -> DynBoxSpec {
+    return DynBoxSpec {
+        center: vec3(0.0, -9999.0, 0.0),
+        r: vec3(1.0, 0.0, 0.0), u: vec3(0.0, 1.0, 0.0), f: vec3(0.0, 0.0, 1.0),
+        half: vec3(0.0, 0.0, 0.0),
+        tag: QuadTag { mat: 0, seed: 0, tint: 0.0, extra: 0.0 }
+    };
+}
+
+fn emit_dyn_box(b: DynBoxSpec, face: Int) -> Quad {
+    if b.tag.mat == 0 {
+        return empty_quad();
+    }
+    return oriented_box_face(b.center, b.r, b.u, b.f, b.half, face, b.tag);
+}
+
+fn destruct_prop_box(props: Rows<DestructProp>, cube_idx: Int, t: Float) -> DynBoxSpec {
+    let pid = cube_idx / 6;
+    let part = cube_idx % 6;
+    if pid >= 32 {
+        return empty_dyn_box();
+    }
+    let pr = at(props, pid);
+    if pr.alive == 0 {
+        return empty_dyn_box();
+    }
+    let fwd = vec3(-sin(pr.yaw), 0.0, -cos(pr.yaw));
+    let rgt = vec3(cos(pr.yaw), 0.0, -sin(pr.yaw));
+    let up = vec3(0.0, 1.0, 0.0);
+    let hover = sin(t * 2.4 + float(pid) * 1.1) * 0.35;
+    let b = prop_part_local(pr, pid, part, t);
+    let world_c = pr.pos + vec3(0.0, hover, 0.0) + rgt * b.local_pos.x + up * b.local_pos.y + fwd * b.local_pos.z;
+    return DynBoxSpec {
+        center: world_c, r: rgt, u: up, f: fwd, half: b.half,
+        tag: QuadTag { mat: b.mat, seed: b.seed, tint: b.tint, extra: b.extra }
+    };
+}
+
+/// 512 ballistic tumbling 3D debris shards blasting out in mid-air and raining fiery meteors down the canyon!
+fn destruct_debris_box(props: Rows<DestructProp>, fx_lvl: Int, shard_cube: Int, t: Float) -> DynBoxSpec {
+    let pid = shard_cube / 16;
+    let sid = shard_cube % 16;
+    if pid >= 32 {
+        return empty_dyn_box();
+    }
+    let lim = if fx_lvl == 0 { 8 } else if fx_lvl == 2 { 16 } else { 12 };
+    if sid >= lim {
+        return empty_dyn_box();
+    }
+    let pr = at(props, pid);
+    if pr.alive != 0 || pr.hit_t < 0.0 {
+        return empty_dyn_box();
+    }
+    let dt = t - pr.hit_t;
+    let life = if pr.kind == 4 { 4.4 } else { 3.5 };
+    if dt < 0.0 || dt > life {
+        return empty_dyn_box();
+    }
+
+    let seed = pid * 131 + sid * 37 + 7100;
+    let h1 = hash1(seed + 1, 977);
+    let h2 = hash1(seed + 2, 977);
+    let h3 = hash1(seed + 3, 977);
+    let h4 = hash1(seed + 4, 977);
+
+    let ang = h1 * 6.283185;
+    let rad_spd = 8.0 + h2 * 22.0 + (if pr.kind == 4 { 9.0 } else { 0.0 });
+    let v0 = pr.hit_vel * (0.45 + h3 * 0.45)
+        + vec3(cos(ang) * rad_spd, (h4 - 0.30) * 18.0, sin(ang) * rad_spd);
+    let p0 = pr.hit_pos + vec3(cos(ang) * (0.6 + h3 * 1.8), (h2 - 0.5) * 2.2, sin(ang) * (0.6 + h3 * 1.8));
+
+    // Mid-air ballistic arc tumbling downward into the metropolis canyon (`g = 18 m/s^2`)!
+    let g = 18.0;
+    let drag_f = (1.0 - exp(-dt * 0.48)) / 0.48;
+    let px = p0.x + v0.x * drag_f;
+    let pz = p0.z + v0.z * drag_f;
+    let py = max(p0.y + v0.y * dt - 0.5 * g * dt * dt, 0.30);
+
+    let fade = smoothstep(life, life * 0.55, dt);
+    let base_sz = (if pr.kind == 4 { 0.34 } else if pr.kind == 3 { 0.38 } else { 0.26 }) * (0.65 + h4 * 0.85) * fade;
+    let fx_sc = if fx_lvl == 2 { 1.25 } else { 1.0 };
+    let sz = base_sz * fx_sc;
+    if sz < 0.025 {
+        return empty_dyn_box();
+    }
+
+    let s1 = dt * (6.5 + h2 * 10.0) + h1 * 6.28;
+    let s2 = dt * (4.5 + h3 * 8.0) + h4 * 6.28;
+    let c1 = cos(s1);
+    let n1 = sin(s1);
+    let c2 = cos(s2);
+    let n2 = sin(s2);
+    let r_ax = vec3(c1 * c2, n1, c1 * n2);
+    let u_ax = vec3(-n1 * c2, c1, -n1 * n2);
+    let f_ax = cross(r_ax, u_ax);
+
+    let heat = clamp(1.0 - dt / (life * 0.78), 0.0, 1.0);
+    let is_energy = pr.kind == 1 || pr.kind == 3;
+    return DynBoxSpec {
+        center: vec3(px, py, pz), r: r_ax, u: u_ax, f: f_ax,
+        half: vec3(sz * (0.6 + h1 * 0.9), sz * (0.28 + h2 * 0.5), sz * (0.6 + h3 * 0.9)),
+        tag: QuadTag { mat: mat_debris_fire(), seed: seed, tint: heat, extra: if is_energy { 0.85 } else { 0.15 + h3 * 0.25 } }
+    };
+}
+
+/// 128 Crisp Aerial Drift Vector-Thruster Sparks & Plasma Streamers trailing the rear pods!
+fn drift_spark_box(st: HeroFlightState, fx_lvl: Int, spark_id: Int, t: Float) -> DynBoxSpec {
+    let act = max(st.drift_amt, max(st.graze * 0.85, if (t - st.shift_t) < 0.28 { 0.85 } else { 0.0 }));
+    if st.pilot_on == 0 || act < 0.10 || st.speed < 8.0 {
+        return empty_dyn_box();
+    }
+    let lim = if fx_lvl == 0 { 48 } else if fx_lvl == 2 { 128 } else { 88 };
+    if spark_id >= lim {
+        return empty_dyn_box();
+    }
+
+    let h1 = hash1(spark_id * 89 + 17, 991);
+    let h2 = hash1(spark_id * 89 + 37, 991);
+    let h3 = hash1(spark_id * 89 + 61, 991);
+
+    let pose = hero_pose_from_state(st);
+    let ph = fract(h1 + t * (2.8 + h2 * 2.8 + st.boost * 1.4));
+    let side = if (spark_id & 1) == 0 { -1.35 } else { 1.35 };
+    let pod_orig = pose.pos + pose.right * side - pose.fwd * 2.15 - pose.up * 0.45;
+
+    let back_dir = safe_norm(-st.vel, -pose.fwd);
+    let spread_r = (h2 - 0.5) * 1.35 * ph;
+    let spread_u = (h3 - 0.5) * 1.05 * ph;
+    let dist_back = ph * min(2.2 + st.speed * 0.045, 4.1);
+    let pos = pod_orig + back_dir * dist_back + pose.right * spread_r + pose.up * spread_u;
+
+    let life = smoothstep(0.0, 0.08, ph) * smoothstep(1.0, 0.28, ph) * act;
+    let is_arc = (spark_id % 3) == 0;
+    let sx = if is_arc { (0.042 + ph * 0.075) * life } else { (0.026 + h3 * 0.026) * life };
+    let sy = if is_arc { (0.032 + ph * 0.058) * life } else { (0.026 + h3 * 0.026) * life };
+    let sz = if is_arc { (0.24 + ph * 0.36) * life } else { (0.22 + h2 * 0.38) * life };
+    if sx < 0.010 {
+        return empty_dyn_box();
+    }
+
+    return DynBoxSpec {
+        center: pos, r: pose.right, u: pose.up, f: back_dir,
+        half: vec3(sx, sy, sz),
+        tag: QuadTag {
+            mat: mat_drift_spark(), seed: 5500 + spark_id,
+            tint: clamp((1.0 - ph * 0.7) * act, 0.1, 1.0),
+            extra: if is_arc { 0.85 } else { if st.boost > 0.45 { 0.42 } else { 0.10 } }
+        }
+    };
+}
+
+fn emit_destruct_system_quad(
+    props: Rows<DestructProp>, st: HeroFlightState,
+    fx_lvl: Int, kind: Int, cube_idx: Int, face: Int, t: Float
+) -> Quad {
+    let b = if kind == 0 {
+        destruct_prop_box(props, cube_idx, t)
+    } else if kind == 1 {
+        drift_spark_box(st, fx_lvl, cube_idx, t)
+    } else {
+        destruct_debris_box(props, fx_lvl, cube_idx, t)
+    };
+    return emit_dyn_box(b, face);
+}

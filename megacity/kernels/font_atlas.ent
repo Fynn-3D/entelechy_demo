@@ -1,0 +1,150 @@
+//! Procedural 5x7 printable ASCII bitmap font atlas (`96x48` Grid<Float>) baked once on GPU Frame 0.
+//! Zero external font assets: 16 columns x 6 rows of 6x8 cells covering ASCII 32..126.
+
+/// Seven five-bit rows packed into two words: top four in `hi`, bottom three in `lo`.
+struct FontBits { hi: Int; lo: Int; }
+
+/// Pack seven five-bit rows (top first, leftmost pixel highest).
+fn font_bits(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int) -> FontBits {
+    return FontBits { hi: a << 15 | b << 10 | c << 5 | d, lo: e << 10 | f << 5 | g };
+}
+
+/// Extract row `y` (0 at top) of glyph `b` as a 5-bit mask.
+fn font_row(b: FontBits, y: Int) -> Int {
+    return if y < 4 { (b.hi >> (5 * (3 - y))) & 31 } else { (b.lo >> (5 * (6 - y))) & 31 };
+}
+
+// Space, punctuation, and digits (ASCII 32..63).
+fn font_low(c: Int) -> FontBits {
+    return match c {
+        32 => font_bits(0, 0, 0, 0, 0, 0, 0),
+        33 => font_bits(4, 4, 4, 4, 4, 0, 4),
+        34 => font_bits(10, 10, 10, 0, 0, 0, 0),
+        35 => font_bits(10, 10, 31, 10, 31, 10, 10),
+        36 => font_bits(4, 15, 20, 14, 5, 30, 4),
+        37 => font_bits(24, 25, 2, 4, 8, 19, 3),
+        38 => font_bits(12, 18, 20, 8, 21, 18, 13),
+        39 => font_bits(4, 4, 4, 0, 0, 0, 0),
+        40 => font_bits(2, 4, 8, 8, 8, 4, 2),
+        41 => font_bits(8, 4, 2, 2, 2, 4, 8),
+        42 => font_bits(0, 4, 21, 14, 21, 4, 0),
+        43 => font_bits(0, 4, 4, 31, 4, 4, 0),
+        44 => font_bits(0, 0, 0, 0, 12, 4, 8),
+        45 => font_bits(0, 0, 0, 31, 0, 0, 0),
+        46 => font_bits(0, 0, 0, 0, 0, 12, 12),
+        47 => font_bits(0, 1, 2, 4, 8, 16, 0),
+        48 => font_bits(14, 17, 19, 21, 25, 17, 14),
+        49 => font_bits(4, 12, 4, 4, 4, 4, 14),
+        50 => font_bits(14, 17, 1, 2, 4, 8, 31),
+        51 => font_bits(31, 2, 4, 2, 1, 17, 14),
+        52 => font_bits(2, 6, 10, 18, 31, 2, 2),
+        53 => font_bits(31, 16, 30, 1, 1, 17, 14),
+        54 => font_bits(6, 8, 16, 30, 17, 17, 14),
+        55 => font_bits(31, 1, 2, 4, 8, 8, 8),
+        56 => font_bits(14, 17, 17, 14, 17, 17, 14),
+        57 => font_bits(14, 17, 17, 15, 1, 2, 12),
+        58 => font_bits(0, 12, 12, 0, 12, 12, 0),
+        59 => font_bits(0, 12, 12, 0, 12, 4, 8),
+        60 => font_bits(2, 4, 8, 16, 8, 4, 2),
+        61 => font_bits(0, 0, 31, 0, 31, 0, 0),
+        62 => font_bits(8, 4, 2, 1, 2, 4, 8),
+        63 => font_bits(14, 17, 1, 2, 4, 0, 4),
+        _ => font_bits(0, 0, 0, 0, 0, 0, 0),
+    };
+}
+
+// Uppercase letters and brackets (ASCII 64..95).
+fn font_mid(c: Int) -> FontBits {
+    return match c {
+        64 => font_bits(14, 17, 1, 13, 21, 21, 14),
+        65 => font_bits(14, 17, 17, 31, 17, 17, 17),
+        66 => font_bits(30, 17, 17, 30, 17, 17, 30),
+        67 => font_bits(14, 17, 16, 16, 16, 17, 14),
+        68 => font_bits(28, 18, 17, 17, 17, 18, 28),
+        69 => font_bits(31, 16, 16, 30, 16, 16, 31),
+        70 => font_bits(31, 16, 16, 30, 16, 16, 16),
+        71 => font_bits(14, 17, 16, 23, 17, 17, 15),
+        72 => font_bits(17, 17, 17, 31, 17, 17, 17),
+        73 => font_bits(14, 4, 4, 4, 4, 4, 14),
+        74 => font_bits(7, 2, 2, 2, 2, 18, 12),
+        75 => font_bits(17, 18, 20, 24, 20, 18, 17),
+        76 => font_bits(16, 16, 16, 16, 16, 16, 31),
+        77 => font_bits(17, 27, 21, 21, 17, 17, 17),
+        78 => font_bits(17, 17, 25, 21, 19, 17, 17),
+        79 => font_bits(14, 17, 17, 17, 17, 17, 14),
+        80 => font_bits(30, 17, 17, 30, 16, 16, 16),
+        81 => font_bits(14, 17, 17, 17, 21, 18, 13),
+        82 => font_bits(30, 17, 17, 30, 20, 18, 17),
+        83 => font_bits(15, 16, 16, 14, 1, 1, 30),
+        84 => font_bits(31, 4, 4, 4, 4, 4, 4),
+        85 => font_bits(17, 17, 17, 17, 17, 17, 14),
+        86 => font_bits(17, 17, 17, 17, 17, 10, 4),
+        87 => font_bits(17, 17, 17, 21, 21, 27, 17),
+        88 => font_bits(17, 17, 10, 4, 10, 17, 17),
+        89 => font_bits(17, 17, 17, 10, 4, 4, 4),
+        90 => font_bits(31, 1, 2, 4, 8, 16, 31),
+        91 => font_bits(14, 8, 8, 8, 8, 8, 14),
+        92 => font_bits(0, 16, 8, 4, 2, 1, 0),
+        93 => font_bits(14, 2, 2, 2, 2, 2, 14),
+        94 => font_bits(4, 10, 17, 0, 0, 0, 0),
+        95 => font_bits(0, 0, 0, 0, 0, 0, 31),
+        _ => font_bits(0, 0, 0, 0, 0, 0, 0),
+    };
+}
+
+// Lowercase letters and braces (ASCII 96..126).
+fn font_high(c: Int) -> FontBits {
+    return match c {
+        96 => font_bits(8, 4, 2, 0, 0, 0, 0),
+        97 => font_bits(0, 0, 14, 1, 15, 17, 15),
+        98 => font_bits(16, 16, 22, 25, 17, 17, 30),
+        99 => font_bits(0, 0, 14, 16, 16, 17, 14),
+        100 => font_bits(1, 1, 13, 19, 17, 17, 15),
+        101 => font_bits(0, 0, 14, 17, 31, 16, 14),
+        102 => font_bits(6, 9, 8, 28, 8, 8, 8),
+        103 => font_bits(0, 15, 17, 17, 15, 1, 14),
+        104 => font_bits(16, 16, 22, 25, 17, 17, 17),
+        105 => font_bits(4, 0, 12, 4, 4, 4, 14),
+        106 => font_bits(2, 0, 6, 2, 2, 18, 12),
+        107 => font_bits(16, 16, 18, 20, 24, 20, 18),
+        108 => font_bits(12, 4, 4, 4, 4, 4, 14),
+        109 => font_bits(0, 0, 26, 21, 21, 17, 17),
+        110 => font_bits(0, 0, 22, 25, 17, 17, 17),
+        111 => font_bits(0, 0, 14, 17, 17, 17, 14),
+        112 => font_bits(0, 0, 30, 17, 30, 16, 16),
+        113 => font_bits(0, 0, 15, 17, 15, 1, 1),
+        114 => font_bits(0, 0, 22, 25, 16, 16, 16),
+        115 => font_bits(0, 0, 15, 16, 14, 1, 30),
+        116 => font_bits(8, 8, 28, 8, 8, 9, 6),
+        117 => font_bits(0, 0, 17, 17, 17, 19, 13),
+        118 => font_bits(0, 0, 17, 17, 17, 10, 4),
+        119 => font_bits(0, 0, 17, 17, 21, 21, 10),
+        120 => font_bits(0, 0, 17, 10, 4, 10, 17),
+        121 => font_bits(0, 0, 17, 17, 15, 1, 14),
+        122 => font_bits(0, 0, 31, 2, 4, 8, 31),
+        123 => font_bits(2, 4, 4, 8, 4, 4, 2),
+        124 => font_bits(4, 4, 4, 4, 4, 4, 4),
+        125 => font_bits(8, 4, 4, 2, 4, 4, 8),
+        126 => font_bits(0, 0, 9, 21, 18, 0, 0),
+        _ => font_bits(0, 0, 0, 0, 0, 0, 0),
+    };
+}
+
+fn font_glyph(code: Int) -> FontBits {
+    return if code < 64 { font_low(code) } else if code < 96 { font_mid(code) } else { font_high(code) };
+}
+
+fn font_pixel(code: Int, x: Int, y: Int) -> Bool {
+    return x >= 0 && y >= 0 && x < 5 && y < 7 && code <= 126 && (font_row(font_glyph(code), y) >> (4 - x)) & 1 == 1;
+}
+
+kernel megacity.font_atlas@1 {
+    requires { field.write; }
+    output result: Grid<Float>;
+    compute {
+        let p = coord();
+        let col = int(floor(p.x / 6.0));
+        let row = int(floor(p.y / 8.0));
+        return float(font_pixel(32 + row * 16 + col, int(p.x) - col * 6, int(p.y) - row * 8));
+    }
+}

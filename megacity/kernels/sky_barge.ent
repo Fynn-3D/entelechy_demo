@@ -18,6 +18,20 @@ struct SkyGateSpec {
     radius: Float;
 }
 
+// 8-Gate High-Speed Street Circuit (y = 4.0m) weaving cleanly through the Grand Plaza & 16m Colonnade Avenues!
+// Zero overlap with columns (`x = ±74`), lamps (`x = ±56`), benches (`x = ±48`), or mirror basin (`r = 44.5`).
+fn street_gate_spec(gid_in: Int) -> SkyGateSpec {
+    let g = ((gid_in % 8) + 8) % 8;
+    if g == 0 { return SkyGateSpec { pos: vec3(-36.0, 4.0,   62.0), fwd: normalize(vec3(-0.62, 0.0, -0.78)), radius: 8.5 }; }
+    if g == 1 { return SkyGateSpec { pos: vec3(-64.5, 4.0,   10.0), fwd: normalize(vec3( 0.00, 0.0, -1.00)), radius: 7.5 }; }
+    if g == 2 { return SkyGateSpec { pos: vec3(-64.5, 4.0,  -68.0), fwd: normalize(vec3( 0.14, 0.0, -0.99)), radius: 7.5 }; }
+    if g == 3 { return SkyGateSpec { pos: vec3(-34.0, 4.0, -124.0), fwd: normalize(vec3( 0.92, 0.0, -0.38)), radius: 8.5 }; }
+    if g == 4 { return SkyGateSpec { pos: vec3( 34.0, 4.0, -124.0), fwd: normalize(vec3( 0.85, 0.0,  0.52)), radius: 8.5 }; }
+    if g == 5 { return SkyGateSpec { pos: vec3( 64.5, 4.0,  -68.0), fwd: normalize(vec3( 0.00, 0.0,  1.00)), radius: 7.5 }; }
+    if g == 6 { return SkyGateSpec { pos: vec3( 64.5, 4.0,   16.0), fwd: normalize(vec3(-0.18, 0.0,  0.98)), radius: 7.5 }; }
+    return SkyGateSpec { pos: vec3( 32.0, 4.0,   82.0), fwd: normalize(vec3(-0.92, 0.0,  0.38)), radius: 8.5 };
+}
+
 // 8-Gate High-Speed Aerial Canyon Circuit weaving dramatically through 100% open air around the 420m Citadel!
 //   Every gate is cleared >34m from the Citadel core & flying buttresses, and ZERO gate blocks spawn (`(-22, 34, 56)`).
 fn sky_gate_spec(gid_in: Int) -> SkyGateSpec {
@@ -30,6 +44,11 @@ fn sky_gate_spec(gid_in: Int) -> SkyGateSpec {
     if g == 5 { return SkyGateSpec { pos: vec3( 28.0, 16.0,  24.0), fwd: normalize(vec3(-0.68,  0.20,  0.70)), radius: 9.0 }; }
     if g == 6 { return SkyGateSpec { pos: vec3( -2.0, 44.0,  54.0), fwd: normalize(vec3(-0.85,  0.14, -0.50)), radius: 9.5 }; }
     return SkyGateSpec { pos: vec3(-38.0, 50.0,  16.0), fwd: normalize(vec3( 0.45, -0.25, -0.85)), radius: 9.5 };
+}
+
+fn race_gate_spec(gid_in: Int, drive_mode: Int) -> SkyGateSpec {
+    // Both AERO NFS (`0`) and AERO CRUISE (`1`) race the iconic 3D aerial sky-gate canyon circuit!
+    return sky_gate_spec(gid_in);
 }
 
 // World position & orientation of the colossal 68m Leviathan Sky-Barge Airship cruising across the upper sky!
@@ -244,56 +263,46 @@ fn emit_hero_nitro_plumes(pose: CraftPose, boost: Float, t: Float, pi: Int) -> Q
 //   - In Live Pilot Mode (`pilot_on != 0`), renders ONLY the Active Target Gate (smooth 16-sided glowing cyan-gold
 //     precision ring + 4 dark armored corner locator brackets) + Next 1 Upcoming Preview Gate (thin icy-cyan ring) -> ZERO skyline clutter!
 // ============================================================================
-fn emit_sky_gate_quad(pilot_on: Int, active_gate: Int, t: Float, gi: Int) -> Quad {
+fn emit_sky_gate_quad(pilot_on: Int, drive_mode: Int, active_gate: Int, t: Float, gi: Int) -> Quad {
     if pilot_on == 0 || gi >= 216 {
         return empty_quad();
     }
     let ag = ((active_gate % 8) + 8) % 8;
 
-    // 192 .. 215: 4 Sleek Dark Armored Corner Locator Pylons framing the Active Target Gate (`4 x 6 = 24` quads!)
-    if gi >= 192 {
-        let p_id = (gi - 192) / 6;
-        let face = (gi - 192) % 6;
-        let gs = sky_gate_spec(ag);
-        let fwd = safe_norm(gs.fwd, vec3(0.0, 0.0, -1.0));
-        let rgt = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
-        let up_v = cross(rgt, fwd);
-        let bob = sin(t * 1.4 + float(ag) * 1.1) * 0.55;
-        let ctr = gs.pos + vec3(0.0, bob, 0.0);
-        let ang = float(p_id) * 1.570796 + 0.785398;
-        let rad_dir = rgt * cos(ang) + up_v * sin(ang);
-        let tan_dir = -rgt * sin(ang) + up_v * cos(ang);
-        let pos_p = ctr + rad_dir * (gs.radius + 0.55);
-        let tag = QuadTag { mat: mat_structure_dark(), seed: 8600 + p_id, tint: 0.90, extra: 1.0 };
-        return oriented_box_face(pos_p, tan_dir, rad_dir, fwd, vec3(0.55, 0.78, 0.48), face, tag);
-    }
-
-    // 0 .. 95: Active Target Gate (smooth 16-sided thin glowing cyan-gold precision ring!)
-    // 96 .. 191: Next 1 Preview Gate (smooth 16-sided subtle icy-cyan ring!)
-    let is_active = gi < 96;
+    // 0 .. 215: Compute unified 3D Aerial Holo Sky-Gate ring + 4 corner armored pylons (single `oriented_box_face` call!)
+    let is_pylon = gi >= 192;
+    let is_active = gi < 96 || is_pylon;
     let g_id = if is_active { ag } else { (ag + 1) % 8 };
-    let rem = if is_active { gi } else { gi - 96 };
-    let seg = rem / 6; // 0..15
-    let face = rem % 6;
-
     let gs = sky_gate_spec(g_id);
     let fwd = safe_norm(gs.fwd, vec3(0.0, 0.0, -1.0));
     let rgt = safe_norm(cross(fwd, vec3(0.0, 1.0, 0.0)), vec3(1.0, 0.0, 0.0));
     let up_v = cross(rgt, fwd);
-
     let bob = sin(t * 1.4 + float(g_id) * 1.1) * 0.55;
-    let ctr = gs.pos + vec3(0.0, bob, 0.0);
-    let ang = (float(seg) + 0.5) / 16.0 * 6.283185 + (if is_active { t * 0.22 } else { 0.0 });
+
+    let rem = if is_pylon { gi - 192 } else if is_active { gi } else { gi - 96 };
+    let idx_p = rem / 6;
+    let face = rem % 6;
+
+    let ang = if is_pylon {
+        float(idx_p) * 1.570796 + 0.785398
+    } else {
+        (float(idx_p) + 0.5) / 16.0 * 6.283185 + (if is_active { t * 0.22 } else { 0.0 })
+    };
     let rad_dir = rgt * cos(ang) + up_v * sin(ang);
     let tan_dir = -rgt * sin(ang) + up_v * cos(ang);
-
     let r_ring = gs.radius * (if is_active { 1.0 + sin(t * 6.0) * 0.018 } else { 1.0 });
-    let seg_len = r_ring * 0.195;
-    let thick = if is_active { 0.14 } else { 0.095 };
-    let depth = if is_active { 0.22 } else { 0.14 };
-    let seg_pos = ctr + rad_dir * r_ring;
 
-    let mat = if is_active { mat_gate_active() } else { mat_gate_idle() };
-    let tag = QuadTag { mat: mat, seed: 8500 + g_id * 17 + seg, tint: if is_active { 1.0 } else { 0.45 }, extra: 1.0 };
-    return oriented_box_face(seg_pos, tan_dir, rad_dir, fwd, vec3(seg_len, thick, depth), face, tag);
+    let b_pos = gs.pos + vec3(0.0, bob, 0.0) + rad_dir * (if is_pylon { gs.radius + 0.55 } else { r_ring });
+    let b_h = if is_pylon {
+        vec3(0.55, 0.78, 0.48)
+    } else {
+        let seg_len = r_ring * 0.195;
+        let thick = if is_active { 0.16 } else { 0.10 };
+        let depth = if is_active { 0.24 } else { 0.15 };
+        vec3(seg_len, thick, depth)
+    };
+    let b_mat = if is_pylon { mat_structure_dark() } else if is_active { mat_gate_active() } else { mat_gate_idle() };
+    let b_tint = if is_pylon { 0.90 } else if is_active { 1.0 } else { 0.45 };
+    let tag = QuadTag { mat: b_mat, seed: (if is_pylon { 8600 } else { 8500 + g_id * 17 }) + idx_p, tint: b_tint, extra: 1.0 };
+    return oriented_box_face(b_pos, tan_dir, rad_dir, fwd, b_h, face, tag);
 }

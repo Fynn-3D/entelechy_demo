@@ -1,4 +1,8 @@
 #name,key,key2,pad
-sprint,16,-1,14
-breeze,66,-1,8
-drift,67,-1,9
+nitro,16,-1,14
+laser,66,-1,10
+camera,67,-1,11
+handbrake,32,-1,8
+confirm,13,-1,8
+back,27,80,9
+drive_mode,86,-1,12

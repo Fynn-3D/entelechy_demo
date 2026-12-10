@@ -1,13 +1,9 @@
-// 48 kHz *Blade Runner 2049 / Hans Zimmer* Real-Time Procedural Cinema Score + Spatial SFX:
-//   1. Epic Analog CS-80 Brass & Sub-Bass Chord Swells (D minor -> Bb -> C -> Asus4, 16-second cinema arc!)
-//   2. Dynamic Reactive Pulse Bass Arpeggio intensifying live with Hero Flight Speed, Boost & RT Graze!
-//   3. Live Rolling Stereo Sub-Bass Thunderclap triggered by Storm Lightning Strikes (`Key X` / Storm Night!)
-//   4. Hero Cyber-Beast Turbine Afterburner Surge + Tactical Hardware-RT Laser Harmonic Hum!
-//   5. High-Altitude Canyon Wind & Stereo Doppler-Sweeping Traffic Flybys!
-// Press `M` (ASCII 77) to toggle audio mute cleanly at runtime.
+//! 48 kHz Need-for-Speed Cinema Synth Score + Dynamic V10/Cyber Engine + Upshift Backfire +
+//! Drift Tire Screech + Destruction Smash/Takedown Impacts + Countdown & UI Audio!
 use "random.entpkg";
 use "geometry.entpkg";
 use "audio.entpkg";
+use "game_loop.ent";
 use "city_law.ent";
 use "hero_flight.ent";
 
@@ -19,7 +15,6 @@ struct SoundState {
 kernel megacity.sound_start@1 {
     requires { field.write; }
     output result: Rows<SoundState>;
-
     compute {
         return SoundState { muted: 0, prev_key: 0 };
     }
@@ -28,17 +23,15 @@ kernel megacity.sound_start@1 {
 kernel megacity.sound_step@1 {
     requires { field.read; field.write; input.read; }
     input previous: Rows<SoundState>;
+    input game_in: Rows<GameState>;
     output result: Rows<SoundState>;
-
     compute {
-        let prev = at(previous, 0);
+        let gs = at(game_in, 0);
         let down = if key(77) { 1 } else { 0 };
-        let next_muted = if down == 1 && prev.prev_key == 0 { 1 - prev.muted } else { prev.muted };
-        return SoundState { muted: next_muted, prev_key: down };
+        return SoundState { muted: if gs.opt_audio == 3 { 1 } else { 0 }, prev_key: down };
     }
 }
 
-// Warm detuned CS-80 analog brass voice (rich 1st/2nd/3rd/5th harmonics softened like filtered brass!)
 fn cs80_voice(t: Float, freq: Float, detune: Float) -> Float {
     let f1 = freq * (1.0 + detune);
     let f2 = freq * (1.0 - detune);
@@ -52,44 +45,35 @@ fn cs80_voice(t: Float, freq: Float, detune: Float) -> Float {
     return (a + b) * 0.5;
 }
 
-// 16-Second Epic *Blade Runner* Cinema Brass & Sub-Bass Score + Dynamic Pilot Pulse Arpeggio!
-fn cinema_score_lr(t: Float, boost: Float, graze: Float, pilot_on: Int) -> Vec2 {
+fn cinema_score_lr(t: Float, boost: Float, drift: Float, active_race: Bool) -> Vec2 {
     let bar_t = mod(t, 16.0);
-    let bar = int(floor(bar_t / 4.0)); // 0: Dm, 1: Bb, 2: C, 3: Asus4
+    let bar = int(floor(bar_t / 4.0));
     let u_bar = fract(bar_t / 4.0);
-    // Slow dramatic Hans-Zimmer brass swell per 4-second bar
     let swell = smoothstep(0.0, 0.32, u_bar) * smoothstep(1.0, 0.72, u_bar);
 
     let root = if bar == 0 { 73.42 } else if bar == 1 { 58.27 } else if bar == 2 { 65.41 } else { 55.00 };
     let fifth = root * 1.4983;
     let third = if bar == 0 { root * 1.1892 } else if bar == 3 { root * 1.3348 } else { root * 1.2599 };
 
-    // Deep sub-octave Hans Zimmer bass drone (`36.7 .. 65.4 Hz`)
-    let sub = sin(tau() * fract(root * 0.5 * t)) * 0.24 * (0.65 + 0.35 * swell);
-    let pad_l = cs80_voice(t, root * 2.0, 0.0045) * 0.12 + cs80_voice(t, fifth * 2.0, 0.0055) * 0.09 + cs80_voice(t, third * 4.0, 0.004) * 0.06;
-    let pad_r = cs80_voice(t, root * 2.0, -0.0050) * 0.12 + cs80_voice(t, fifth * 2.0, -0.0045) * 0.09 + cs80_voice(t, third * 4.0, -0.005) * 0.06;
-    let brass_env = (0.35 + 0.65 * swell) * (1.0 + boost * 0.45);
+    let sub = sin(tau() * fract(root * 0.5 * t)) * 0.20 * (0.65 + 0.35 * swell);
+    let pad_l = cs80_voice(t, root * 2.0, 0.0045) * 0.10 + cs80_voice(t, fifth * 2.0, 0.0055) * 0.08 + cs80_voice(t, third * 4.0, 0.004) * 0.05;
+    let pad_r = cs80_voice(t, root * 2.0, -0.0050) * 0.10 + cs80_voice(t, fifth * 2.0, -0.0045) * 0.08 + cs80_voice(t, third * 4.0, -0.005) * 0.05;
+    let brass_env = (0.35 + 0.65 * swell) * (1.0 + boost * 0.40);
 
-    // Subtle driving 16th-note cyberpunk synth bass pulse (amplifies when piloting or boosting!)
-    let step_u = fract(t * 4.0);
-    let step_idx = int(floor(t * 4.0)) % 4;
+    // Driving 16th-note NFS synthwave pulse during active races!
+    let step_u = fract(t * 4.2);
+    let step_idx = int(floor(t * 4.2)) % 4;
     let arp_f = if step_idx == 0 { root } else if step_idx == 1 { fifth } else if step_idx == 2 { root * 2.0 } else { third * 2.0 };
-    let arp_env = exp(-step_u * 6.5) * (0.045 + (if pilot_on != 0 { 0.085 } else { 0.0 }) + boost * 0.11 + graze * 0.08);
-    let arp = (sin(tau() * fract(arp_f * t)) * 0.65 + sin(tau() * fract(arp_f * 2.0 * t)) * 0.35) * arp_env;
+    let arp_env = exp(-step_u * 6.2) * ((if active_race { 0.11 } else { 0.045 }) + boost * 0.11 + drift * 0.07);
+    let arp = (sin(tau() * fract(arp_f * t)) * 0.62 + sin(tau() * fract(arp_f * 2.0 * t)) * 0.38) * arp_env;
 
     return vec2(sub + pad_l * brass_env + arp * 0.92, sub + pad_r * brass_env + arp * 1.08);
 }
 
-// Rolling Stereo Sub-Bass Thunderclap following every Storm Lightning Bolt (`sm.bolt_t`)!
 fn storm_thunder_lr(t: Float, bolt_t: Float, bolt_seed: Int) -> Vec2 {
-    if bolt_t < 0.0 {
-        return vec2(0.0, 0.0);
-    }
+    if bolt_t < 0.0 { return vec2(0.0, 0.0); }
     let dt = t - bolt_t;
-    if dt < 0.04 || dt > 4.6 {
-        return vec2(0.0, 0.0);
-    }
-    // Sharp initial electric crack (`0.04..0.35s`) + deep rolling stereo thunder rumble (`0.25..4.6s`)!
+    if dt < 0.04 || dt > 4.6 { return vec2(0.0, 0.0); }
     let crack = exp(-max(dt - 0.05, 0.0) * 14.0) * 0.42;
     let roll = smoothstep(0.04, 0.32, dt) * exp(-dt * 0.92) * (0.72 + 0.28 * sin(dt * 5.2 + float(bolt_seed)));
     let n_l = soft_noise(t * 52.0, 911 + bolt_seed) * 0.65 + soft_noise(t * 140.0, 919) * 0.35;
@@ -102,31 +86,7 @@ fn storm_thunder_lr(t: Float, bolt_t: Float, bolt_seed: Int) -> Vec2 {
 fn canyon_wind_chan(t: Float, seed_off: Int, alt_gain: Float) -> Float {
     let swell = 0.58 + 0.42 * soft_noise(t * 0.35, 311 + seed_off);
     let low_rush = soft_noise(t * 88.0, 331 + seed_off) * 0.48 + soft_noise(t * 185.0, 347 + seed_off) * 0.26;
-    let air_whistle = soft_noise(t * 460.0, 359 + seed_off) * 0.14;
-    return (low_rush + air_whistle) * swell * alt_gain * 0.26;
-}
-
-fn doppler_flyby(t: Float, lane_seed: Int, slot_dur: Float) -> Vec2 {
-    let slot = floor(t / slot_dur);
-    let u = (t - slot * slot_dur) / slot_dur;
-    let s_id = int(slot) * 37 + lane_seed;
-    let h1 = hash1(s_id + 1, 509);
-    let h2 = hash1(s_id + 2, 509);
-    let h3 = hash1(s_id + 3, 509);
-    if h1 < 0.38 {
-        return vec2(0.0, 0.0);
-    }
-    let d_mid = (u - 0.5) * 2.0;
-    let env = exp(-d_mid * d_mid * 7.5);
-    let f_hi = 380.0 + h2 * 260.0;
-    let f_lo = f_hi * 0.58;
-    let ph = glide_cycles(f_hi, f_lo, slot_dur, false, u * slot_dur);
-    let turbine = cycle(ph) * 0.42 + cycle(ph * 2.01) * 0.22;
-    let jet_whoosh = soft_noise(t * (680.0 + (1.0 - u) * 520.0), 521 + lane_seed) * 0.52;
-    let sig = (turbine * 0.35 + jet_whoosh * 0.65) * env * (0.12 + 0.12 * h3);
-    let dir_s = if (s_id & 1) == 0 { 1.0 } else { -1.0 };
-    let pan = clamp(d_mid * dir_s * 0.82, -0.82, 0.82);
-    return vec2(sig * (0.55 - 0.45 * pan), sig * (0.55 + 0.45 * pan));
+    return low_rush * swell * alt_gain * 0.20;
 }
 
 kernel megacity.soundscape@1 {
@@ -137,13 +97,16 @@ kernel megacity.soundscape@1 {
     input sound_state: Rows<SoundState>;
     input mode_in: Rows<SceneMode>;
     input hero_in: Rows<HeroFlightState>;
+    input game_in: Rows<GameState>;
+    input destruct_fb: Rows<DestructFeedback>;
     param sound_volume: Float = 0.78;
     output result: Rows<Vec2>;
 
     compute {
         let block_len = at(samples, 0);
         let st = at(sound_state, 0);
-        if st.muted != 0 || sound_volume <= 0.001 || block_len <= 0.0 {
+        let gs = at(game_in, 0);
+        if st.muted != 0 || gs.opt_audio == 3 || sound_volume <= 0.001 || block_len <= 0.0 {
             return vec2(0.0, 0.0);
         }
 
@@ -157,58 +120,110 @@ kernel megacity.soundscape@1 {
         let l = at(lens_in, 0);
         let sm = at(mode_in, 0);
         let hero = at(hero_in, 0);
-        let alt_gain = 0.55 + 0.75 * smoothstep(-60.0, 210.0, l.eye.y);
-        let in_canyon = clamp(1.0 - min(abs(l.eye.x), abs(l.eye.z)) / 85.0, 0.25, 1.0);
+        let dfb = at(destruct_fb, 0);
 
+        let master_mul = if gs.opt_audio == 2 { 0.40 } else { 1.0 };
+        let music_mul = if gs.opt_audio == 1 { 0.0 } else if gs.phase == 4 { 0.35 } else { 1.0 };
+
+        let alt_gain = 0.45 + 0.65 * smoothstep(0.0, 180.0, l.eye.y);
         let wind_lr = vec2(canyon_wind_chan(t, 0, alt_gain), canyon_wind_chan(t, 43, alt_gain));
-        let fly_lr = (doppler_flyby(t, 11, 2.55) + doppler_flyby(t + 1.15, 79, 3.40)) * in_canyon;
-        let score_lr = cinema_score_lr(t, hero.boost, hero.graze, hero.pilot_on);
+        let score_lr = cinema_score_lr(t, hero.boost, hero.drift_amt, gs.phase == 3) * music_mul;
         let thunder_lr = storm_thunder_lr(t, sm.bolt_t, sm.bolt_seed);
 
-        // Hero Cyber-Beast Turbine Afterburner + Supersonic Nitro Sonic Boom + Sky-Gate Harmonic Chime + Laser Hum!
-        let turb_f = 92.0 + hero.speed * 2.6 + hero.boost * 135.0;
-        let turb = (sin(tau() * fract(turb_f * t)) * 0.5 + soft_noise(t * 360.0, 967) * 0.5) * (0.04 + hero.boost * 0.18 + hero.graze * 0.10);
+        // 1. NEED-FOR-SPEED CYBER-V10 ENGINE + TURBO WHINE + UPSHIFT EXHAUST BACKFIRE POP!
+        let active_eng = gs.phase == 2 || gs.phase == 3;
+        let eng_f = 58.0 + hero.rpm * 195.0 + float(hero.gear) * 14.0 + hero.boost * 55.0;
+        let eng_growl = sin(tau() * fract(eng_f * t)) * 0.42
+            + sin(tau() * fract(eng_f * 2.0 * t)) * 0.28
+            + sin(tau() * fract(eng_f * 3.01 * t)) * 0.16
+            + sin(tau() * fract(eng_f * 0.5 * t)) * 0.24;
+        let turbo_whine = sin(tau() * fract((420.0 + hero.rpm * 640.0 + hero.boost * 420.0) * t)) * (0.04 + hero.boost * 0.08);
+        let eng_vol = if active_eng { 0.11 + hero.rpm * 0.12 + hero.boost * 0.09 } else { 0.025 };
+        let engine_s = (eng_growl + turbo_whine) * eng_vol;
+
+        let dt_sh = t - hero.shift_t;
+        let shift_pop = if hero.shift_t >= 0.0 && dt_sh >= 0.0 && dt_sh < 0.16 {
+            (soft_noise(t * 320.0, 811) * 0.65 + sin(tau() * fract(95.0 * t)) * 0.35) * exp(-dt_sh * 24.0) * 0.35
+        } else {
+            0.0
+        };
+
+        // 2. NEED-FOR-SPEED AERIAL DRIFT PLASMA THRUSTER SCREAM!
+        let tire_s = if gs.phase == 3 && hero.drift_amt > 0.14 {
+            let squeal = sin(tau() * fract((620.0 + hero.drift_amt * 180.0 + sin(t * 22.0) * 32.0) * t)) * 0.34
+                + sin(tau() * fract((940.0 + cos(t * 17.0) * 42.0) * t)) * 0.24
+                + soft_noise(t * 1650.0, 853) * 0.45;
+            squeal * hero.drift_amt * 0.16
+        } else {
+            0.0
+        };
+
+        // 3. DESTRUCTION SMASH CRUNCH & PATROL TAKEDOWN EXPLOSION!
+        let dt_sm = t - dfb.last_smash_t;
+        let smash_s = if dfb.last_smash_t >= 0.0 && dt_sm >= 0.0 && dt_sm < 0.72 {
+            let env_s = exp(-dt_sm * 6.5);
+            let crunch = soft_noise(t * 1650.0, 941) * 0.55 + soft_noise(t * 420.0, 953) * 0.45;
+            let thud = sin(tau() * fract((86.0 - dt_sm * 48.0) * t)) * 0.65;
+            (crunch + thud) * env_s * 0.42
+        } else {
+            0.0
+        };
+        let dt_td = t - dfb.last_takedown_t;
+        let takedown_s = if dfb.last_takedown_t >= 0.0 && dt_td >= 0.0 && dt_td < 1.15 {
+            let env_t = exp(-dt_td * 3.4);
+            let boom = sin(tau() * fract((62.0 - dt_td * 28.0) * t)) * 0.70 + soft_noise(t * 280.0, 971) * 0.50;
+            let chime = (sin(tau() * fract(523.25 * t)) + sin(tau() * fract(783.99 * t))) * 0.20;
+            (boom + chime) * env_t * 0.46
+        } else {
+            0.0
+        };
+
+        // 4. NITRO IGNITION BOOM + GATE CHIME + QUANTUM BREACH + LASER + UI/COUNTDOWN BEEPS!
+        let dt_n = t - hero.nitro_t;
+        let nitro_boom = if hero.nitro_t >= 0.0 && dt_n >= 0.0 && dt_n < 0.72 {
+            (sin(tau() * fract((78.0 - dt_n * 42.0) * t)) * 0.55 + soft_noise(t * 240.0, 977) * 0.45) * exp(-dt_n * 6.5) * 0.30
+        } else {
+            0.0
+        };
+        let dt_g = t - hero.gate_flash_t;
+        let gate_chime = if hero.gate_flash_t >= 0.0 && dt_g >= 0.0 && dt_g < 1.25 {
+            let env_g = exp(-dt_g * 4.0);
+            (sin(tau() * fract(587.33 * t)) * 0.35 + sin(tau() * fract(880.0 * t)) * 0.28 + sin(tau() * fract(1174.66 * t)) * 0.20) * env_g * 0.25
+        } else {
+            0.0
+        };
+        let dt_br = t - hero.breach_t;
+        let phase_shatter = if hero.breach_t >= 0.0 && dt_br >= 0.0 && dt_br < 1.10 {
+            let env_b = exp(-dt_br * 4.2);
+            let crystal = sin(tau() * fract(1046.5 * t)) * 0.28 + soft_noise(t * 1850.0, 991) * 0.35;
+            let warp_sub = sin(tau() * fract((92.0 - dt_br * 48.0) * t)) * 0.48;
+            (crystal + warp_sub) * env_b * 0.26
+        } else {
+            0.0
+        };
         let las_hum = if hero.fire_beam > 0.02 {
             (sin(tau() * fract(220.0 * t)) * 0.042 + sin(tau() * fract(441.5 * t)) * 0.022) * hero.fire_beam
         } else {
             0.0
         };
-        // Crystalline harmonic chord chime + sub-drop when flying through a Holo-Boost Sky-Gate!
-        let dt_g = t - hero.gate_flash_t;
-        let gate_chime = if hero.gate_flash_t >= 0.0 && dt_g >= 0.0 && dt_g < 1.35 {
-            let env_g = exp(-dt_g * 3.8);
-            (sin(tau() * fract(587.33 * t)) * 0.35 + sin(tau() * fract(880.0 * t)) * 0.28 + sin(tau() * fract(1174.66 * t)) * 0.20 + sin(tau() * fract(55.0 * t)) * 0.45) * env_g * 0.28
+
+        // Crisp cyber UI click + countdown 3-2-1-GO! electronic beeps
+        let dt_ui = t - gs.ui_click_t;
+        let ui_beep = if gs.ui_click_t >= 0.0 && dt_ui >= 0.0 && dt_ui < 0.09 {
+            sin(tau() * fract(920.0 * t)) * exp(-dt_ui * 42.0) * 0.18
         } else {
             0.0
         };
-        // Deep supersonic ignition boom when triggering Shift Nitro Neon!
-        let dt_n = t - hero.nitro_t;
-        let nitro_boom = if hero.nitro_t >= 0.0 && dt_n >= 0.0 && dt_n < 0.75 {
-            (sin(tau() * fract((75.0 - dt_n * 42.0) * t)) * 0.55 + soft_noise(t * 240.0, 977) * 0.45) * exp(-dt_n * 6.5) * 0.32
-        } else {
-            0.0
-        };
-        // Crystalline Quantum Phase-Breach Voxel Disintegration Shimmer & Sub-Bass Phase Warp when slicing through a wall!
-        let phase_hum = if hero.breach > 0.04 {
-            let shim = sin(tau() * fract((320.0 + hero.breach * 420.0) * t)) * 0.32
-                + sin(tau() * fract((642.0 + sin(t * 14.0) * 60.0) * t)) * 0.24
-                + soft_noise(t * 1180.0, 983) * 0.22;
-            shim * hero.breach * 0.14
-        } else {
-            0.0
-        };
-        let dt_br = t - hero.breach_t;
-        let phase_shatter = if hero.breach_t >= 0.0 && dt_br >= 0.0 && dt_br < 1.15 {
-            let env_b = exp(-dt_br * 4.2);
-            let crystal = sin(tau() * fract(1046.5 * t)) * 0.28 + sin(tau() * fract(1567.98 * t)) * 0.22 + soft_noise(t * 1850.0, 991) * 0.35;
-            let warp_sub = sin(tau() * fract((92.0 - dt_br * 48.0) * t)) * 0.50;
-            (crystal + warp_sub) * env_b * 0.28
+        let cd_beep = if gs.phase == 2 {
+            let frac_cd = fract(gs.countdown_t);
+            let pulse_c = if frac_cd > 0.82 { exp(-(1.0 - frac_cd) * 28.0) } else { 0.0 };
+            sin(tau() * fract(660.0 * t)) * pulse_c * 0.20
         } else {
             0.0
         };
 
-        let sfx = turb + las_hum + gate_chime + nitro_boom + phase_hum + phase_shatter;
-        let mix_lr = (wind_lr + fly_lr + score_lr + thunder_lr + vec2(sfx, sfx)) * sound_volume;
+        let sfx = engine_s + shift_pop + tire_s + smash_s + takedown_s + nitro_boom + gate_chime + phase_shatter + las_hum + ui_beep + cd_beep;
+        let mix_lr = (wind_lr + score_lr + thunder_lr + vec2(sfx, sfx)) * (sound_volume * master_mul);
         return vec2(
             mix_lr.x / (1.0 + abs(mix_lr.x)),
             mix_lr.y / (1.0 + abs(mix_lr.y))

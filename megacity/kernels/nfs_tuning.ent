@@ -1,0 +1,291 @@
+//! Differentiable Need-for-Speed Vehicle Dynamics & Live GPU Adjoint Auto-Tuner.
+//!
+//! Exercises Entelechy's native Differentiable World IR (`node tune_grads: grad`
+//! + `stop_grad` + `neural.entpkg` online `NeuralAdam`):
+//!   - Zero hand-written derivatives: `scene.esn` synthesizes the reverse-mode
+//!     GPU VJP through a 12-step nonlinear slip-angle drift rollout automatically.
+//!   - 6 live handling parameters optimized at 60+ FPS on GPU:
+//!       0: grip_lat    (lateral grip stiffness in normal cornering, ~7.5..14.5)
+//!       1: drift_lat   (lateral slide damping during handbrake drift, ~1.4..4.2)
+//!       2: steer_gain  (steering yaw authority, ~1.8..3.4)
+//!       3: drift_yaw   (extra yaw kick on drift entry, ~1.1..2.6)
+//!       4: nitro_push  (NOS forward acceleration thrust, ~34.0..58.0)
+//!       5: drag_k      (aerodynamic quadratic drag coefficient, ~0.004..0.014)
+//!   - Also exports `megacity.bptt_init@1` / `megacity.bptt_step@1` for direct
+//!     Creation Protocol `op: "grad"` and multi-frame $O(\sqrt{T})$ checkpointed
+//!     BPTT `op: "solve"` demonstrations.
+use "neural.entpkg";
+
+struct TuneLossStat {
+    sum: Float;
+    count: Int;
+}
+
+/// Decoded physical NFS handling profile consumed directly by `hero_step@1`.
+struct NfsTuneProfile {
+    grip_lat: Float;
+    drift_lat: Float;
+    steer_gain: Float;
+    drift_yaw: Float;
+    nitro_push: Float;
+    drag_k: Float;
+    loss: Float;
+}
+
+/// Compact 2D vehicle state for pure differentiable drift rollout & BPTT.
+struct DiffCarState {
+    x: Float;
+    z: Float;
+    vx: Float;
+    vz: Float;
+    yaw: Float;
+    yaw_rate: Float;
+}
+
+fn sigmoid_t(x: Float) -> Float {
+    return 1.0 / (1.0 + exp(-clamp(x, -12.0, 12.0)));
+}
+
+fn decode_tune_params(p0: Float, p1: Float, p2: Float, p3: Float, p4: Float, p5: Float) -> NfsTuneProfile {
+    return NfsTuneProfile {
+        grip_lat:   mix(6.5,  15.5, sigmoid_t(p0)),
+        drift_lat:  mix(1.2,   4.8, sigmoid_t(p1)),
+        steer_gain: mix(1.6,   3.6, sigmoid_t(p2)),
+        drift_yaw:  mix(0.9,   2.8, sigmoid_t(p3)),
+        nitro_push: mix(30.0, 62.0, sigmoid_t(p4)),
+        drag_k:     mix(0.003, 0.016, sigmoid_t(p5)),
+        loss: 0.0,
+    };
+}
+
+/// Pure differentiable 1-step NFS arcade slip-angle vehicle physics (`dt = 1/30 s`).
+/// Uses `stop_grad` on the speed-dependent stability floor so reverse mode stays
+/// clean and well-conditioned even near zero velocity.
+fn diff_car_step(
+    s: DiffCarState,
+    steer: Float,
+    throttle: Float,
+    handbrake: Float,
+    nitro: Float,
+    tp: NfsTuneProfile,
+    dt: Float
+) -> DiffCarState {
+    // 1. Update heading angle first so prior world velocity naturally projects into lateral slip!
+    let spd_mag = sqrt(s.vx * s.vx + s.vz * s.vz + 0.25);
+    let speed_factor = clamp(stop_grad(spd_mag) / 14.0, 0.15, 1.0);
+
+    let target_yaw_rate = -steer * (tp.steer_gain + handbrake * tp.drift_yaw) * speed_factor;
+    let yaw_damp = mix(8.5, 4.8, handbrake);
+    let next_yr = s.yaw_rate + (target_yaw_rate - s.yaw_rate) * clamp(yaw_damp * dt, 0.0, 1.0);
+    let next_yaw = s.yaw + next_yr * dt;
+
+    // 2. Project world velocity `(s.vx, s.vz)` onto the NEW chassis basis `(nfx, nfz) / (nrx, nrz)`!
+    let nfx = -sin(next_yaw);
+    let nfz = -cos(next_yaw);
+    let nrx = cos(next_yaw);
+    let nrz = -sin(next_yaw);
+    let v_fwd = s.vx * nfx + s.vz * nfz;
+    let v_lat = s.vx * nrx + s.vz * nrz;
+
+    // 3. Longitudinal drive + NOS thrust - aerodynamic drag.
+    let drive_a = throttle * 30.0 + nitro * tp.nitro_push - tp.drag_k * v_fwd * abs(v_fwd) - 0.14 * v_fwd;
+    let next_vfwd = v_fwd + drive_a * dt;
+
+    // 4. Lateral tire friction: high in grip (snaps straight), low in drift (holds buttery slip angle!).
+    let lat_k = mix(tp.grip_lat, tp.drift_lat, handbrake);
+    let next_vlat = v_lat * exp(-lat_k * dt);
+
+    let nvx = nfx * next_vfwd + nrx * next_vlat;
+    let nvz = nfz * next_vfwd + nrz * next_vlat;
+
+    return DiffCarState {
+        x: s.x + nvx * dt,
+        z: s.z + nvz * dt,
+        vx: nvx,
+        vz: nvz,
+        yaw: next_yaw,
+        yaw_rate: next_yr,
+    };
+}
+
+/// Scrambled initial logits for the 6 tunable NFS dynamics parameters so
+/// live GPU gradient descent visibly converges on startup and on style switches.
+kernel megacity.tune_init_params@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let init = [ -0.65, 0.85, -0.55, -0.70, -0.60, 0.75 ];
+        return init[clamp(i, 0, 5)];
+    }
+}
+
+/// Evaluates a 4-scenario differentiable handling benchmark (12 steps each)
+/// matching the player's selected handling style target (`style`: 0=NFS Drift, 1=Grip Pro, 2=AD-Tuned):
+///   Scenario 0: High-speed handbrake hairpin drift (target slip angle ~28..35 deg + sustained speed)
+///   Scenario 1: Grip chicane weave (minimal slip, crisp yaw response)
+///   Scenario 2: NOS straight-line drag sprint (target terminal speed ~76..86 m/s)
+///   Scenario 3: Drift-exit recovery stability (rapid lateral kill on counter-steer)
+kernel megacity.tune_loss@1 {
+    requires { field.read; field.write; }
+    input params: Rows<Float>;
+    input style_in: Rows<Int>;
+    output result: TuneLossStat;
+    compute over style_in {
+        let style = clamp(at(style_in, 0), 0, 2);
+        let tp = decode_tune_params(
+            at(params, 0), at(params, 1), at(params, 2),
+            at(params, 3), at(params, 4), at(params, 5)
+        );
+        let dt = 1.0 / 30.0;
+
+        // Style targets: 0=NFS Drift (flamboyant slip), 1=Grip Pro (razor grip), 2=AD-Tuned (balanced hyper-fast)
+        let tgt_drift_slip = if style == 1 { 0.34 } else if style == 2 { 0.56 } else { 0.62 };
+        let tgt_drift_spd  = if style == 1 { 34.0 } else if style == 2 { 40.5 } else { 38.0 };
+        let tgt_grip_yaw   = if style == 1 { -1.15 } else if style == 2 { -1.08 } else { -0.98 };
+        let tgt_grip_slip  = if style == 1 { 0.04 } else { 0.07 };
+        let tgt_nos_spd    = if style == 1 { 64.0 } else if style == 2 { 74.0 } else { 70.0 };
+
+        // Scenario A: Handbrake drift entry & sustained slide (12 steps = 0.40s)
+        let s0_a = DiffCarState { x: 0.0, z: 0.0, vx: 0.0, vz: -38.0, yaw: 0.0, yaw_rate: 0.0 };
+        let end_a = loop 12 with st = s0_a {
+            diff_car_step(st, 0.90, 0.95, 1.0, 0.0, tp, dt)
+        };
+        let fa_x = -sin(end_a.yaw);
+        let fa_z = -cos(end_a.yaw);
+        let ra_x = cos(end_a.yaw);
+        let ra_z = -sin(end_a.yaw);
+        let vf_a = end_a.vx * fa_x + end_a.vz * fa_z;
+        let vl_a = end_a.vx * ra_x + end_a.vz * ra_z;
+        let slip_a = abs(vl_a) / max(abs(vf_a) + 4.0, 4.0);
+        let err_a1 = (slip_a - tgt_drift_slip) * 4.2;
+        let err_a2 = (vf_a - tgt_drift_spd) * 0.09;
+
+        // Scenario B: Crisp grip turn-in (12 steps = 0.40s)
+        let s0_b = DiffCarState { x: 0.0, z: 0.0, vx: 0.0, vz: -42.0, yaw: 0.0, yaw_rate: 0.0 };
+        let end_b = loop 12 with st = s0_b {
+            diff_car_step(st, 0.85, 0.80, 0.0, 0.0, tp, dt)
+        };
+        let fb_x = -sin(end_b.yaw);
+        let fb_z = -cos(end_b.yaw);
+        let rb_x = cos(end_b.yaw);
+        let rb_z = -sin(end_b.yaw);
+        let vf_b = end_b.vx * fb_x + end_b.vz * fb_z;
+        let vl_b = end_b.vx * rb_x + end_b.vz * rb_z;
+        let slip_b = abs(vl_b) / max(abs(vf_b) + 4.0, 4.0);
+        let err_b1 = (end_b.yaw - tgt_grip_yaw) * 2.2;
+        let err_b2 = (slip_b - tgt_grip_slip) * 5.0;
+
+        // Scenario C: Full-throttle NOS sprint (16 steps = 0.53s)
+        let s0_c = DiffCarState { x: 0.0, z: 0.0, vx: 0.0, vz: -36.0, yaw: 0.0, yaw_rate: 0.0 };
+        let end_c = loop 16 with st = s0_c {
+            diff_car_step(st, 0.0, 1.0, 0.0, 1.0, tp, dt)
+        };
+        let spd_c = sqrt(end_c.vx * end_c.vx + end_c.vz * end_c.vz + 0.01);
+        let err_c = (spd_c - tgt_nos_spd) * 0.085;
+
+        // Mild regularization on drag & drift_yaw so all 6 parameters have unique smooth minima
+        let reg_drag = (tp.drag_k - 0.0068) * 90.0;
+        let reg_yaw  = (tp.drift_yaw - (if style == 1 { 1.35 } else if style == 2 { 2.05 } else { 2.25 })) * 1.1;
+
+        let total = err_a1 * err_a1 + err_a2 * err_a2 + err_b1 * err_b1 + err_b2 * err_b2
+            + err_c * err_c + reg_drag * reg_drag + reg_yaw * reg_yaw;
+        return TuneLossStat { sum: total, count: 1 };
+    }
+    merge(a, b) {
+        return TuneLossStat { sum: a.sum + b.sum, count: a.count + b.count };
+    }
+}
+
+/// Decodes the live Adam weights + current loss into a ready-to-use `NfsTuneProfile`.
+kernel megacity.tune_decode@1 {
+    requires { field.read; field.write; }
+    input params: Rows<Float>;
+    input loss_in: Rows<TuneLossStat>;
+    output result: Rows<NfsTuneProfile>;
+    compute {
+        let tp = decode_tune_params(
+            at(params, 0), at(params, 1), at(params, 2),
+            at(params, 3), at(params, 4), at(params, 5)
+        );
+        return NfsTuneProfile {
+            grip_lat: tp.grip_lat,
+            drift_lat: tp.drift_lat,
+            steer_gain: tp.steer_gain,
+            drift_yaw: tp.drift_yaw,
+            nitro_push: tp.nitro_push,
+            drag_k: tp.drag_k,
+            loss: at(loss_in, 0).sum,
+        };
+    }
+}
+
+/// 48-frame live loss sparkline history for the AD-Tune HUD panel.
+kernel megacity.tune_hist_init@1 {
+    requires { field.write; }
+    output result: Rows<Float>;
+    compute { return 2.5; }
+}
+
+kernel megacity.tune_hist_step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<Float>;
+    input loss_in: Rows<TuneLossStat>;
+    output result: Rows<Float>;
+    compute {
+        let i = element();
+        let n = count(prev);
+        return if i + 1 < n { at(prev, i + 1) } else { at(loss_in, 0).sum };
+    }
+}
+
+/// Dedicated pure `<~` trajectory probe for external Creation Protocol
+/// `op: "grad"` and multi-frame $O(\sqrt{T})$ checkpointed BPTT `op: "solve"`!
+/// Solves exact cornering steer/throttle/drift parameters across T frames
+/// to hit any target `(x, z)` apex on the Grand Plaza street circuit.
+kernel megacity.bptt_init@1 {
+    requires { field.write; }
+    param launch_spd: Float = 36.0;
+    param launch_yaw: Float = 0.0;
+    output state: Rows<DiffCarState>;
+    compute {
+        return DiffCarState {
+            x: -44.0,
+            z: 88.0,
+            vx: -sin(launch_yaw) * launch_spd,
+            vz: -cos(launch_yaw) * launch_spd,
+            yaw: launch_yaw,
+            yaw_rate: 0.0,
+        };
+    }
+}
+
+kernel megacity.bptt_step@1 {
+    requires { field.read; field.write; }
+    input prev: Rows<DiffCarState>;
+    param bptt_steer: Float = 0.35;
+    param bptt_throttle: Float = 0.90;
+    param bptt_handbrake: Float = 0.65;
+    param bptt_nitro: Float = 0.25;
+    output state: Rows<DiffCarState>;
+    compute {
+        let tp = NfsTuneProfile {
+            grip_lat: 11.2,
+            drift_lat: 2.35,
+            steer_gain: 2.55,
+            drift_yaw: 1.95,
+            nitro_push: 46.0,
+            drag_k: 0.0068,
+            loss: 0.0,
+        };
+        return diff_car_step(
+            sample(prev),
+            bptt_steer,
+            bptt_throttle,
+            bptt_handbrake,
+            bptt_nitro,
+            tp,
+            1.0 / 30.0
+        );
+    }
+}

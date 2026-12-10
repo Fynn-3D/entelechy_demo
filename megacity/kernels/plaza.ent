@@ -123,7 +123,7 @@ fn plaza_box_spec(si: Int) -> BoxSpec {
 fn build_grand_plaza(si: Int) -> Quad {
     let sc = central_spire_xz();
     // 0 .. 1023: 32 x 32 Subdivided Outer Wet Basalt & Travertine Civic Plaza Floor (`768m x 768m`, `24m` tiles)
-    //            Skips inner central basin/plaza box `x in [-96, 96], z in [-120, 72]` which uses ultra-fine 6m tiles below!
+    //            Skips inner central basin/plaza & street-circuit box `x in [-96, 96], z in [-144, 120]` which uses ultra-fine tiles below!
     if si < 1024 {
         let tx = si % 32;
         let tz = si / 32;
@@ -132,7 +132,7 @@ fn build_grand_plaza(si: Int) -> Quad {
         let z0 = (float(tz) - 16.0) * tile_sz;
         let x1 = x0 + tile_sz;
         let z1 = z0 + tile_sz;
-        if x0 >= -96.0 && x1 <= 96.0 && z0 >= -120.0 && z1 <= 72.0 {
+        if x0 >= -96.0 && x1 <= 96.0 && z0 >= -144.0 && z1 <= 120.0 {
             return empty_quad();
         }
         let n = vec3(0.0, 1.0, 0.0);
@@ -164,23 +164,24 @@ fn build_grand_plaza(si: Int) -> Quad {
         };
         return oriented_box_face(pos, t_d, vec3(0.0, 1.0, 0.0), r_d, vec3(w_m, h_m * 0.5, d_m), face, tag);
     }
-    // 10000 .. 11023: Ultra-Fine 32 x 32 (`6m x 6m`) Reflecting Basin & Inner Ceremonial Plaza Tiles!
-    //                 Eliminates ANY near-plane clipping even for 5m low-angle water-level cameras!
+    // 10000 .. 11023: Ultra-Fine 32 x 32 (`6m x 8.25m`) Reflecting Basin & Full Street-Circuit Plaza Tiles!
+    //                 Covers `x in [-96, 96], z in [-144, 120]` -> ZERO near-plane ground clipping at 1.3m street camera height!
     if si >= 10000 && si < 11024 {
         let fi = si - 10000;
         let tx = fi % 32;
         let tz = fi / 32;
-        let tile_sz = 6.0;
-        let x0 = -96.0 + float(tx) * tile_sz;
-        let z0 = -120.0 + float(tz) * tile_sz;
-        let x1 = x0 + tile_sz;
-        let z1 = z0 + tile_sz;
+        let tile_x = 6.0;
+        let tile_z = 8.25;
+        let x0 = -96.0 + float(tx) * tile_x;
+        let z0 = -144.0 + float(tz) * tile_z;
+        let x1 = x0 + tile_x;
+        let z1 = z0 + tile_z;
         let n = vec3(0.0, 1.0, 0.0);
         return make_smooth_quad(
             vec3(x0, 0.0, z1), vec3(x1, 0.0, z1), vec3(x1, 0.0, z0), vec3(x0, 0.0, z0),
             n, n, n, n,
             vec2(x0, z1), vec2(x1, z1), vec2(x1, z0), vec2(x0, z0),
-            QuadTag { mat: mat_plaza_stone(), seed: 17001 + fi, tint: 0.5, extra: tile_sz }
+            QuadTag { mat: mat_plaza_stone(), seed: 17001 + fi, tint: 0.5, extra: tile_x }
         );
     }
     return emit_box_spec(plaza_box_spec(si), (si - 1600) % 6);

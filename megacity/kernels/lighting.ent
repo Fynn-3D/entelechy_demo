@@ -66,8 +66,8 @@ kernel megacity.project_shadow@1 {
         let c_idx = v_id % 4;
         let q = fetch_city_quad(q_id, city_q, traffic_q);
         let m = q.tag.mat;
-        // Skip empty quads, Nitro plumes & holographic gates from casting opaque black shadows!
-        if m == 0 || m == mat_craft_trail() || m == mat_aero_trail() || m == mat_vapor_trail() || m == mat_gate_active() || m == mat_gate_idle() {
+        // Skip empty quads, Nitro plumes, drift sparks & holographic gates from casting opaque black shadows!
+        if m == 0 || m == mat_craft_trail() || m == mat_aero_trail() || m == mat_vapor_trail() || m == mat_gate_active() || m == mat_gate_idle() || m == mat_drift_spark() {
             return skipped_corner();
         }
         let l = at(lens_in, 0);

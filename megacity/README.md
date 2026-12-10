@@ -1,12 +1,23 @@
-# Megacity — Zero-Asset Pure-Code Hardware Ray-Traced Edition
+# Megacity Overdrive — Zero-Asset Pure-Code Hardware Ray-Traced Aerial NFS Edition
 
-A 100% pure-Entelechy real-time futuristic metropolis (`349,312` procedural raster triangles + `244,608` Multi-Mesh Hardware RT triangles, `129` Kernels, `69` graph nodes, **~366 KB total source, zero external textures, meshes, or audio files**), built on [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg) and [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg):
+A 100% pure-Entelechy real-time cyberpunk **aerial street-racing & quantum-breach** metropolis (`349,312` procedural raster triangles + `244,608` Multi-Mesh Hardware RT triangles, `201` Kernels, `97` graph nodes, **zero external textures, meshes, or audio files**), built on [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg) and [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg):
 
-- **Default Frame-1 Playable *Cyber-Beast v4* Flight (`controls.entpkg` + `orbit_camera.entpkg`)**: Immediate third-person aerial piloting through a 420m cyberpunk citadel with bank-turns, water wake ripples, and 8 glowing Holo-Boost Sky-Gates.
-- **4 Shared Multi-Mesh Instanced Hardware Ray Tracing Passes (`native.trace@2`)**: Shares one 3-instance TLAS across the static city (`240,000` tris), live Hero *Cyber-Beast v4* (`4,096` tris), and 68m Sky-Barge (`512` tris) with GPU indirect ray compaction and capped half-res `rt_cinema.rt_dims@1` for live RT shadows, 1:1 mirror/glass reflections, 8-ray physics probes, and a 4th see-through breach portal pass.
-- **Real-Time 3D Procedural Quantum Phase-Breach Wall Disintegration**: Fly straight through any skyscraper as brutalist concrete/glass locally decomposes into a 4-scale 3D voxel grain field, opens a Hardware-RT see-through portal into an internal Quantum Matrix, and erupts into 420+160 tumbling 3D micro-voxel cubes.
-- **Zero-Asset 16× Anisotropic Auto-Mipmap Procedural PBR (`rt_cinema.entpkg`)**: Seven `1024×1024` seamless Board-Formed Concrete, Riveted Battleship Steel, Honed Dark Basalt, and Cold-Rolled Stainless maps generated ONCE on GPU Frame 0 (`0 bytes` of texture assets on disk).
-- **Native `SHADER_F16` + HiDPI `scale()`-Adaptive Pipeline**: `rt_cinema.entpkg/graphs/gtao.esn`, zero-flicker `rt_cinema.taa_resolve@1` with instant lighting-cut history reset, capped `640×400` 18-step volumetric god rays & bloom, 6-layer volumetric storm clouds & forked lightning, twin-stage Mach shock-diamond Nitro plasma jets, anti-aliased Diegetic Aerospace Flight HUD, and a 48 kHz real-time procedural cinema synth score.
+- **Complete Arcade Game Loop & Zero-Loop WebGPU UI (`kernels/game_loop.ent`, `kernels/ui_menu.ent`, `kernels/font_atlas.ent`)**:
+  - **TITLE Menu** over the high-altitude hovering *Cyber-Beast v4* overlooking the 420m Citadel & Mirror Basin (`SKY CIRCUIT (2 LAPS)`, `DESTRUCTION RUSH (60S)`, `FREE FLIGHT`, `OPTIONS`)
+  - **Live OPTIONS Menu** with 7 real-time settings: Handling (`NFS DRIFT` / `GRIP PRO` / `AD-TUNED (IR)`), Flight (`AERO NFS DRIFT` / `AERO CRUISE`), Weather (`IMAX DAYLIGHT` / `GOLDEN DUSK` / `STORM NIGHT`), Camera (`DYNAMIC NFS` / `CLOSE` / `WIDE`), Destruction FX (`NORMAL` / `HIGH` / `EXTREME`), Audio (`FULL` / `SFX ONLY` / `LOW` / `MUTED`), and `AD LIVE TUNE (ON / OFF)`
+  - **3-2-1-GO! Launch Countdown**, **PAUSED Menu (`Esc` / `P`)**, **RESULTS Grade Screen (`S / A / B / C` + Best Records)**, and an O(1) zero-loop single-lookup UI shader for fast WebGPU startup
+- **True Need-for-Speed Aerial 3D Drift Flight (`kernels/hero_flight.ent`, `kernels/camera.ent`)**:
+  - Decoupled 3D nose orientation and world velocity vector for high-altitude inertia slip-angle drifting (`Space` aerial drift thruster or brake-tap turn entry + Drift-Exit Turbo Surge)
+  - Smooth `Q`/`E` dive & climb, 6-speed pulse gearbox with live RPM redline tachometer & upshift backfire plumes, and a NOS tank recharged by drifting, smashing aerial targets, clearing Holo-Boost Sky-Gates, and Quantum Wall-Breaches
+  - Dynamic velocity-blended 3D NFS chase camera with lateral drift swing-out, NOS FOV stretch, damped impact shake, and 3 presets (`C`)
+- **3D Aerial Physical Destruction System (`kernels/destruction.ent`)**:
+  - 32 floating destructible targets along the 3D Sky-Gate circuit (`y = 16m..52m`): Aerial Laser Roadblocks, Floating Cyber Energy Cores, Hovering Aero Buoy Arrays, Giant Sky Holo-Billboards, and 8 flying Sky-Patrol Interceptor Cruisers for **TAKEDOWN!** bonuses
+  - 512 ballistic tumbling 3D debris shards raining down the skyline canyon, 128 rear-pod aerial drift sparks, and 4 shared Multi-Mesh Hardware RT passes (`native.trace@2`) with **Quantum Phase-Breach** skyscraper wall disintegration & Tactical Railgun Laser crater ablation
+- **Native Differentiable World IR (`kernels/nfs_tuning.ent`)**:
+  - Live GPU reverse-mode `node tune_grads: grad` + `neural.adam_step@1` auto-tuning 6 NFS handling physics parameters at 60+ FPS with zero hand-written derivatives (plus a live 48-frame `AD-IR LOSS` HUD sparkline)
+  - Dedicated `bptt_car` `<~` trajectory probe supporting Creation Protocol `op: "grad"` and $O(\sqrt{T})$ checkpointed multi-frame BPTT `op: "solve"`
+- **Zero-Asset 16× Anisotropic Procedural PBR & 48 kHz Audio**:
+  - Seven `1024×1024` seamless procedural PBR maps generated once on GPU Frame 0 (`rt_cinema.entpkg`), Halton 8-sample TAA, GTAO, volumetric storm clouds & forked lightning, and a 48 kHz real-time procedural NFS turbine/drift/smash/cinema audio synth
 
 ## Launch
 
@@ -16,22 +27,37 @@ Ensure [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg) and [`or
 entelechy-player megacity/scene.esn --backend gpu --window 1280x720
 ```
 
-Verify deterministically:
+Export a self-contained single-file WebGPU HTML5 build:
+
+```sh
+entelechy-export megacity/scene.esn --out megacity.html --name "Megacity Overdrive"
+```
+
+## Controls
+
+- **Menus**: `W/S` or `Up/Down` navigate · `A/D` or `Left/Right` change option · `Enter` / `Space` / **Mouse Click** confirm · `Esc` / `P` back or pause
+- **Aerial Flight (`AERO NFS DRIFT` default)**:
+  - `W/S` or `Up/Down`: Throttle / Air-Brake & Reverse (rev during `3-2-1` countdown for Launch Boost)
+  - `A/D` or `Left/Right`: Speed-sensitive banked yaw steering
+  - `Q/E`: Dive / Climb through high-altitude sky corridors
+  - `Space`: **Need-for-Speed Aerial Drift Thruster** (3D slip-angle slide, sparks, combo multiplier & NOS recharge)
+  - `Shift`: **Supersonic NOS Boost** (380+ KM/H + Mach shock-diamond plumes + Quantum Wall-Breach through any skyscraper)
+  - `Left-Click` / `B`: **Hardware-RT Volumetric Tactical Railgun Laser** (blasts aerial targets, Patrol Interceptors & carves glowing craters into skyscrapers)
+  - `V`: Toggle between **Aero NFS Drift** and **Aero Cruise**
+  - `C` / `L` / `X` / `H` / `M` / `R`: Cycle Chase Camera / Weather & Time-of-Day / Forked Lightning Strike / Toggle HUD / Mute 48 kHz Audio / Restart Run
+  - `1`–`5` / `6` / `F`: 6 Pure-Cinema Director Cameras & return to flight
+
+## Verification & Differentiable IR Protocol Probe
+
+Verify deterministically on GPU:
 
 ```sh
 entelechy check megacity/scene.esn
 entelechy replay --backend gpu megacity/tests/megacity.replay
 ```
 
-## Controls (Live Playable on Frame 1!)
+Multi-frame $O(\sqrt{T})$ checkpointed BPTT trajectory solve over the Creation Protocol (`entelechy serve megacity/scene.esn`):
 
-- **Fly Straight Into ANY Building (`WASD` + `Shift`)**: **Quantum Phase-Breach Wall Disintegration** — slice right through the 420m Citadel or any skyscraper with local 3D voxel disintegration, a 4th Hardware-RT see-through portal, tumbling 3D cubes, and crystalline phase-shatter audio.
-- **`WASD` / Arrows + `Q`/`E`**: Fly the Hero *Cyber-Beast v4* immediately on launch (bank-turns, throttle, dive/climb & live water wake ripples).
-- **`Shift`**: **Supersonic Nitro Neon Boost** (twin-stage cyan + magenta Mach shock-diamond plasma jets, expanded Quantum Breach field, sonic shockwave ring, radial zoom-blur, FOV kick & 48 kHz sonic boom).
-- **`Space` / Left-Click / `B`**: Fire **100%-Straight Hardware-RT Volumetric Tactical Railgun Laser** — carves a live glowing see-through **Quantum Voxel Ablation Crater** + 160 flying 3D micro-cubes into any distant skyscraper facade.
-- **Holo-Boost Sky-Gates**: Fly through the glowing 16-sided cyan-gold active Sky-Gate for instant 1.4s Overdrive Nitro, shockwave ripple & harmonic arpeggio chime.
-- **`X`**: Trigger **Live Forked Storm Lightning Strike** (illuminates 3D volumetric storm clouds, wet city & obsidian water pool + rolling 48 kHz thunderclap).
-- **`L`**: Cycle live weather & time-of-day (**IMAX Daylight → Molten Golden Dusk → Electric Lightning Storm Night**).
-- **`1`–`5` / `6`**: 6 Pure-Cinema Director Cameras & continuous flythrough (auto-hides HUD & Sky-Gates for architectural shots).
-- **`F` / `H` / `R`**: Toggle Live Pilot Flight / Toggle Diegetic Flight HUD / Respawn at Gate-0 Opening Run.
-- **`M` / `T`**: Mute 48 kHz Cinema Score / Toggle Halton 8-Sample TAA.
+```json
+{"op":"solve","constraints":["output(bptt_car.x) == -54.0","output(bptt_car.z) == 48.0"],"free":["bptt_steer","bptt_throttle"],"bounds":{"bptt_steer":[-1.0,1.0],"bptt_throttle":[0.0,1.0]},"steps":30,"from_initial":true,"max_iters":25,"tolerance":0.001}
+```
