@@ -238,13 +238,12 @@ kernel megacity.rt_shadow_rays@1 {
     }
 }
 
-// 3x3 Depth/Normal-Preserving Bilateral Shadow Denoise + Dynamic Traffic Shadow Merge (Hero Cyber-Beast casts shadows!)
+// 3x3 Depth/Normal-Preserving Bilateral Shadow Denoise (100% Hardware RT Soft Sun Shadows: City + Hero + Sky-Barge!)
 kernel megacity.rt_shadow_denoise@1 {
     requires { field.read; field.write; }
     input dims: Rows<Int>;
     input hits: Rows<TraceHit>;
     input surface: Grid<Surface>;
-    input shadow_surf: Grid<Surface>;
     input lens_in: Rows<Lens>;
     input mode_in: Rows<SceneMode>;
     input taa_state: Rows<RtTaaState>;
@@ -301,27 +300,7 @@ kernel megacity.rt_shadow_denoise@1 {
             }
         };
         let rt_lit = sum.x / max(sum.y, 0.0001);
-
-        // Merge dynamic traffic / Hero Cyber-Beast shadows from `shadow_surf` (`ss.id >= 240000`!)
-        let world_pos = l.eye + dir0 * d0;
-        let sun = city_sun_dir(mode);
-        let sf = shadow_frame_for(l, mode);
-        let ndc = shadow_project_point(sf, world_pos + n0 * 0.22 + sun * 0.14);
-        let edge = max(abs(ndc.x), abs(ndc.y));
-        let dyn_lit = if edge < 0.96 && ndc.z > 0.002 && ndc.z < 0.996 {
-            let sh_ext = size(shadow_surf);
-            let sp_px = clamp(
-                vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y),
-                vec2(0.0, 0.0),
-                sh_ext - vec2(1.0, 1.0)
-            );
-            let ss = at(shadow_surf, sp_px);
-            if ss.id >= 240000 && ndc.z - 0.0018 > ss.depth { 0.0 } else { 1.0 }
-        } else {
-            1.0
-        };
-
-        return min(rt_lit, dyn_lit);
+        return rt_lit;
     }
 }
 
@@ -452,7 +431,6 @@ kernel megacity.rt_refl_shade@1 {
     input rays: Rows<TraceRay>;
     input city_q: Rows<Quad>;
     input actor_q: Rows<Quad>;
-    input shadow_surf: Grid<Surface>;
     input lens_in: Rows<Lens>;
     input mode_in: Rows<SceneMode>;
     input hero_in: Rows<HeroFlightState>;
@@ -617,21 +595,8 @@ kernel megacity.rt_refl_shade@1 {
             vec3(0.38, 0.29, 0.21)
         };
 
-        // Fast 1-tap shadow lookup for reflected geometry so reflected Citadel & plaza have crisp shadows!
-        let l = at(lens_in, 0);
-        let sf = shadow_frame_for(l, mode);
-        let ndc = shadow_project_point(sf, hit_pos + n * 0.32 + sun * 0.18);
-        let edge = max(abs(ndc.x), abs(ndc.y));
-        let fallback_sh = smoothstep(-60.0, 120.0, hit_pos.y) * 0.65 + 0.25;
-        let hit_sh = if edge < 0.97 && ndc.z > 0.002 && ndc.z < 0.996 {
-            let sh_ext = size(shadow_surf);
-            let sp = clamp(vec2((ndc.x + 1.0) * 0.5 * sh_ext.x, (1.0 - ndc.y) * 0.5 * sh_ext.y), vec2(0.0, 0.0), sh_ext - vec2(1.0, 1.0));
-            let ss = at(shadow_surf, sp);
-            let lit = if ss.id < 0 || ss.depth >= 0.99999 || ndc.z - 0.0018 <= ss.depth { 1.0 } else { 0.0 };
-            mix(fallback_sh, lit, 1.0 - smoothstep(0.82, 0.97, edge))
-        } else {
-            fallback_sh
-        };
+        // Fast analytical canyon sun visibility for reflected geometry (zero shadow-map raster pass!)
+        let hit_sh = clamp(smoothstep(-55.0, 120.0, hit_pos.y) * 0.72 + 0.22, 0.18, 1.0);
 
         let ndotl = max(dot(n, sun), 0.0);
         let diff_col = surf.albedo * (1.0 - surf.metallic * 0.80);

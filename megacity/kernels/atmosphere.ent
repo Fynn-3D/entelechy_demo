@@ -141,7 +141,6 @@ struct VolAcc {
 kernel megacity.volumetric@1 {
     requires { field.read; field.write; time.read; }
     input surface: Grid<Surface>;
-    input shadow_surf: Grid<Surface>;
     input lens_in: Rows<Lens>;
     input mode_in: Rows<SceneMode>;
     input hero_in: Rows<HeroFlightState>;
@@ -172,7 +171,6 @@ kernel megacity.volumetric@1 {
 
         let t = time();
         let sun = city_sun_dir(mode);
-        let sf = shadow_frame_for(l, mode);
         let cos_sun = dot(dir, sun);
         let phase_sun = hg_phase(cos_sun, 0.66) * 1.65 + hg_phase(cos_sun, 0.20) * 0.42;
         let t_max = min(scene_dist, if mode == 2 { 360.0 } else { 290.0 });
@@ -211,9 +209,9 @@ kernel megacity.volumetric@1 {
             vec3(0.82, 0.92, 1.08)
         };
 
-        let res = loop 18 with acc = VolAcc { scatter: vec3(0.0, 0.0, 0.0), trans: 1.0, prev_d: 1.5 } {
+        let res = loop 12 with acc = VolAcc { scatter: vec3(0.0, 0.0, 0.0), trans: 1.0, prev_d: 1.5 } {
             let k = index();
-            let u = (float(k) + jitter) / 18.0;
+            let u = (float(k) + jitter) / 12.0;
             let d = mix(1.5, t_max, u * u);
             let step_dt = max(d - acc.prev_d, 0.1);
             let p = l.eye + dir * d;
@@ -226,7 +224,9 @@ kernel megacity.volumetric@1 {
             let emit = if mode == 2 {
                 (eval_night_volumetric(p, t, r_brg.origin, r_brg.dir, barge_len) * wisp * god_rays) * step_dt
             } else {
-                let sh = sample_vol_shadow(p, sf, shadow_surf);
+                // Fast analytical canyon sun-shaft visibility (zero shadow-map rasterization!)
+                let canyon_shaft = 0.55 + 0.45 * sin((p.x - p.y * sun.x / max(sun.y, 0.15)) * 0.065) * cos((p.z - p.y * sun.z / max(sun.y, 0.15)) * 0.055);
+                let sh = clamp((smoothstep(-60.0, 120.0, p.y) * 0.72 + 0.18) * canyon_shaft, 0.08, 1.0);
                 (sun_tint * (sh * phase_sun * 1.55) + amb_tint * (0.014 + 0.06 * abyss_rho * 350.0)) * (rho * step_dt)
             };
             let next_trans = acc.trans * exp(-rho * step_dt * (if mode == 2 { 0.16 } else { 0.30 }));

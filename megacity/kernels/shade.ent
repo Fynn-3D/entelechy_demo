@@ -82,7 +82,10 @@ fn sample_rt_reflection_bilateral(
                 let rnn = safe_norm(sn.normal, vec3(0.0, 1.0, 0.0));
                 let nn = if dot(rnn, -ndir) >= 0.0 { rnn } else { -rnn };
                 let dd = abs(dn - d0) * inv_sig;
-                let nw = safe_pow(max(dot(n0, nn), 0.0), 8.0);
+                let nw1 = max(dot(n0, nn), 0.0);
+                let nw2 = nw1 * nw1;
+                let nw4 = nw2 * nw2;
+                let nw = nw4 * nw4;
                 let bx = if ox > 0.5 { frac.x } else { 1.0 - frac.x };
                 let by = if oy > 0.5 { frac.y } else { 1.0 - frac.y };
                 let wt = max(bx * by, 0.02) * nw * exp(-dd * dd * 3.0);
@@ -137,6 +140,7 @@ kernel megacity.shade_main@1 {
     input hero_in: Rows<HeroFlightState>;
     input hero_rays: Rows<TraceRay>;
     input hero_hits: Rows<TraceHit>;
+    input rt_dims: Rows<Int>;
     input breach_rays: Rows<TraceRay>;
     input breach_hits: Rows<TraceHit>;
     input taa_state: Rows<RtTaaState>;
@@ -273,7 +277,11 @@ kernel megacity.shade_main@1 {
             zero_quantum_field()
         };
         if qf.dissolve > 0.5 {
-            let pix_idx = clamp(int(q.y) * max(int(ext.x), 1) + int(q.x), 0, count(breach_hits) - 1);
+            let bw = max(at(rt_dims, 1), 1);
+            let bh = max(at(rt_dims, 2), 1);
+            let bx = clamp(int(floor((q.x + 0.5) / ext.x * float(bw))), 0, bw - 1);
+            let by = clamp(int(floor((q.y + 0.5) / ext.y * float(bh))), 0, bh - 1);
+            let pix_idx = clamp(by * bw + bx, 0, count(breach_hits) - 1);
             let br_ray = at(breach_rays, pix_idx);
             let br_hit = at(breach_hits, pix_idx);
             let through_c = shade_breach_portal_hit(
@@ -507,11 +515,13 @@ kernel megacity.shade_main@1 {
             vec3(0.0, 0.0, 0.0)
         };
 
-        // Hardware Ray-Traced Reflection Composite (4-tap depth/normal bilateral upsample!)
+        // Hardware Ray-Traced Reflection Composite (4-tap bilateral on mirrors/glass/hero, fast hardware linear on semi-rough!)
         let refl_dir = reflect(dir, n);
         let env_sky = city_sky_fast(refl_dir, mode, t, sm.flash_pow, sm.bolt_seed) * mix(0.92, 0.14, surf.roughness);
-        let rt_sample = if surf.roughness < 0.44 {
+        let rt_sample = if surf.roughness < 0.28 {
             sample_rt_reflection_bilateral(q, ext, dist, n_geom, rt_refl, surface, l, near, far)
+        } else if surf.roughness < 0.44 {
+            at_linear(rt_refl, (q + 0.5) / ext * size(rt_refl))
         } else {
             vec4(0.0, 0.0, 0.0, 0.0)
         };

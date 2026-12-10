@@ -241,15 +241,16 @@ kernel megacity.grade@1 {
 
         let c_sharp = if nitro_blur > 0.025 {
             let radial_step = ndc * (nitro_blur * 10.5);
-            let sum_b = loop 5 with acc = vec3(0.0, 0.0, 0.0) {
+            let bn = interleaved_noise(q + vec2(fract(t * 7.3) * 19.0, fract(t * 11.7) * 13.0));
+            let sum_b = loop 3 with acc = vec3(0.0, 0.0, 0.0) {
                 let k = index();
-                let u = float(k) / 4.0;
+                let u = (float(k) + bn) / 3.0;
                 let pq = clamp(q_warp - radial_step * u, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
                 let qr = clamp(pq + ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
                 let qb = clamp(pq - ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
                 acc + vec3(clean_vec4(at(hdr, qr)).x, clean_vec4(at(hdr, pq)).y, clean_vec4(at(hdr, qb)).z)
             };
-            sum_b * 0.20
+            sum_b * 0.333333
         } else {
             let c_g = clean_vec4(at(hdr, q_warp)).xyz;
             let q_r = clamp(q_warp + ca_px, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
@@ -269,11 +270,11 @@ kernel megacity.grade@1 {
         let g_raw = clean_vec4(at_linear(bloom, uv_ghost)).xyz;
         let ghost_flare = g_raw * vec3(0.45, 0.72, 1.15) * (smoothstep(1.2, 4.0, max(max(g_raw.x, g_raw.y), g_raw.z)) * 0.08);
 
-        // 3. Silky Horizontal Anamorphic Optical Streak ONLY on ultra-high-energy sources
-        let anam = loop 15 with acc = vec3(0.0, 0.0, 0.0) {
-            let k = index() - 7;
-            let off_x = float(k) * 5.0;
-            let w = exp(-abs(float(k)) * 0.26);
+        // 3. Silky Horizontal Anamorphic Optical Streak ONLY on ultra-high-energy sources (7 taps on quarter-res bloom)
+        let anam = loop 7 with acc = vec3(0.0, 0.0, 0.0) {
+            let k = index() - 3;
+            let off_x = float(k) * 5.5;
+            let w = exp(-abs(float(k)) * 0.52);
             let sp = clamp(uv_b + vec2(off_x, 0.0), vec2(0.0, 0.0), b_sz - vec2(1.0, 1.0));
             let s_val = clean_vec4(at_linear(bloom, sp)).xyz;
             let peak = max(max(s_val.x, s_val.y), s_val.z);
@@ -281,7 +282,7 @@ kernel megacity.grade@1 {
             acc + s_val * (w * gate)
         };
         let flare_tint = mix(vec3(0.82, 0.88, 1.08), vec3(1.42, 0.78, 0.36), saturate(anam.x / max(anam.z + 0.25, 0.25)));
-        let anam_power = if mode == 2 { 0.11 } else if mode == 1 { 0.09 } else { 0.06 };
+        let anam_power = if mode == 2 { 0.16 } else if mode == 1 { 0.13 } else { 0.09 };
         let lens_streak = anam * flare_tint * anam_power;
 
         // 4. Subtle Photoreal Optical Nitro Edge Glow & Refractive Sonic Shockwave Ring (ZERO cartoon anime stripes!)

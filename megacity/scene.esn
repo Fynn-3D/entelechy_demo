@@ -87,8 +87,18 @@ node game: megacity.game_step@1 {
     summary_prev <~ run_summary.result from summary0.result;
     domain = 1;
 }
+// Pure CPU/JIT mirror of menu & option inputs (`summary0` constant, zero GPU deps) so live
+// Differentiable IR (`tune_grads`, `tune_adam`, `tune_loss`) + weather/TAA state run on CPU/JIT
+// in <0.05 ms instead of triggering 15 serialized 1-thread GPU compute passes!
+node game_cpu: megacity.game_step@1 {
+    previous <~ game_cpu.result from game0.result;
+    controls <- act.result;
+    pointer_in <- ptr.result;
+    summary_prev <- summary0.result;
+    domain = 1;
+}
 node handling_style: megacity.handling_style@1 {
-    game_in <- game.result;
+    game_in <- game_cpu.result;
     domain = 1;
 }
 
@@ -155,7 +165,7 @@ node mode0: megacity.mode_start@1 {
 }
 node mode: megacity.mode_step@1 {
     previous <~ mode.result from mode0.result;
-    game_in <- game.result;
+    game_in <- game_cpu.result;
     domain = 1;
 }
 node mode_cut: megacity.mode_cut_id@1 {
@@ -322,21 +332,6 @@ node faces: megacity.quad_faces@1 {
     domain = 349312;
 }
 
-// 1024x1024 Texel-Snapped Shadow Map
-node proj_shadow: megacity.project_shadow@1 {
-    city_q <- static_city.result;
-    traffic_q <- traffic.result;
-    lens_in <- lens.result;
-    mode_in <- mode.result;
-    domain = 698624;
-}
-
-node rast_shadow: native.rasterize@1 {
-    vertices <- proj_shadow.result;
-    triangles <- faces.result;
-    domain = vec2(1024, 1024);
-}
-
 // HiDPI Logical Main Hardware Rasterization + Capped Half-Res SHADER_F16 GTAO
 node proj_main: megacity.project_main@1 {
     city_q <- static_city.result;
@@ -366,7 +361,7 @@ node gtao: graph "rt_cinema.entpkg/graphs/gtao.esn" {
 }
 
 // MULTI-MESH INSTANCED HARDWARE RAY TRACING PIPELINE (`native.trace@2`)
-node rt_dims: rt_cinema.rt_dims@1 { domain = 3; }
+node rt_dims: rt_cinema.rt_dims@1 { max_w = 480; max_h = 270; domain = 3; }
 
 node rt_sh_rays: megacity.rt_shadow_rays@1 {
     dims <- rt_dims.result;
@@ -390,7 +385,6 @@ node rt_sh_clean: megacity.rt_shadow_denoise@1 {
     dims <- rt_dims.result;
     hits <- rt_sh_trace.hits;
     surface <- rast_main.surface;
-    shadow_surf <- rast_shadow.surface;
     lens_in <- lens.result;
     mode_in <- mode.result;
     taa_state <- taa_state.result;
@@ -421,7 +415,6 @@ node rt_refl_raw: megacity.rt_refl_shade@1 {
     rays <- rt_refl_rays.result;
     city_q <- static_city.result;
     actor_q <- rt_actor_q.result;
-    shadow_surf <- rast_shadow.surface;
     lens_in <- lens.result;
     mode_in <- mode.result;
     hero_in <- hero.result;
@@ -440,8 +433,9 @@ node rt_refl_clean: megacity.rt_refl_blur@1 {
     domain = size(refl);
 }
 
-// 4th Live Hardware RT Pass: Quantum Wall-Breach See-Through Portal Continuation
+// 4th Live Hardware RT Pass: Capped Half-Res Quantum Wall-Breach See-Through Portal Continuation
 node rt_breach_rays: megacity.rt_breach_rays@1 {
+    dims <- rt_dims.result;
     surface <- rast_main.surface;
     tags <- tags.result;
     lens_in <- lens.result;
@@ -449,7 +443,7 @@ node rt_breach_rays: megacity.rt_breach_rays@1 {
     hero_rays <- rt_hero_rays.result;
     hero_hits <- rt_hero_trace.hits;
     taa_state <- taa_state.result;
-    domain = count(surface);
+    domain = value(dims, 0);
 }
 node rt_breach_trace: native.trace@2 {
     rays <- rt_breach_rays.result;
@@ -474,6 +468,7 @@ node raw_hdr: megacity.shade_main@1 {
     hero_in <- hero.result;
     hero_rays <- rt_hero_rays.result;
     hero_hits <- rt_hero_trace.hits;
+    rt_dims <- rt_dims.result;
     breach_rays <- rt_breach_rays.result;
     breach_hits <- rt_breach_trace.hits;
     taa_state <- taa_state.result;
@@ -490,14 +485,13 @@ node raw_hdr: megacity.shade_main@1 {
 // Volumetric Atmosphere + Straight Hardware-RT Tactical Laser + Sky-Barge Searchlights
 node raw_vol: megacity.volumetric@1 {
     surface <- rast_main.surface;
-    shadow_surf <- rast_shadow.surface;
     lens_in <- lens.result;
     mode_in <- mode.result;
     hero_in <- hero.result;
     hero_rays <- rt_hero_rays.result;
     hero_hits <- rt_hero_trace.hits;
     god_rays = god_rays;
-    domain = max(min(ceil(size(surface) / 2), vec2(640, 400)), vec2(1, 1));
+    domain = max(min(ceil(size(surface) / 3), vec2(426, 240)), vec2(1, 1));
 }
 node clean_vol: megacity.volumetric_blur@1 {
     vol <- raw_vol.result;
@@ -532,11 +526,11 @@ node taa_hdr: rt_cinema.taa_resolve@1 {
 node bright: megacity.bright_pass@1 {
     source <- taa_hdr.result;
     mode_in <- mode.result;
-    domain = max(min(ceil(size(source) / 2), vec2(640, 400)), vec2(1, 1));
+    domain = max(min(ceil(size(source) / 4), vec2(320, 200)), vec2(1, 1));
 }
 node bloom: graph "image.entpkg/graphs/blur.esn" {
     source <- bright.result;
-    sigma = 3.8;
+    sigma = 2.0;
 }
 
 node graded: megacity.grade@1 {

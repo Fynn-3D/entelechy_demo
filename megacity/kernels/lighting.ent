@@ -25,7 +25,7 @@ fn shadow_frame_for(l: Lens, light_mode: Int) -> ShadowFrame {
 
     let half_ext = 128.0;
     let z_half = 320.0;
-    let shadow_res = 1024.0;
+    let shadow_res = 512.0;
     let texel = (2.0 * half_ext) / shadow_res;
 
     let raw_center = l.eye + l.ahead * 55.0;
@@ -64,6 +64,10 @@ kernel megacity.project_shadow@1 {
         let v_id = element();
         let q_id = v_id / 4;
         let c_idx = v_id % 4;
+        // Skip sub-pixel high-sky airborne darts and tiny shatter shards in the 512x512 sun shadow map.
+        if q_id >= count(city_q) + 24288 {
+            return skipped_corner();
+        }
         let q = fetch_city_quad(q_id, city_q, traffic_q);
         let m = q.tag.mat;
         // Skip empty quads, Nitro plumes, drift sparks & holographic gates from casting opaque black shadows!

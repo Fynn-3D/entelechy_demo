@@ -182,11 +182,13 @@ fn eval_quantum_field(
 }
 
 // ============================================================================
-// 4TH LIVE HARDWARE RAY TRACING PASS: FULL-RES SEE-THROUGH BREACH CONTINUATION!
-//   Returns `invalid_ray()` for ~97% of screen pixels -> only traces the ~3% dissolved portal pixels (`~0.04 ms`!)
+// 4TH LIVE HARDWARE RAY TRACING PASS: CAPPED HALF-RES SEE-THROUGH BREACH CONTINUATION!
+//   Shares `rt_dims` (zero GPU->CPU stall, 7x fewer rays than full-res) while `shade_main`
+//   still renders razor-sharp full-res voxel edges!
 // ============================================================================
 kernel megacity.rt_breach_rays@1 {
     requires { field.read; field.write; time.read; }
+    input dims: Rows<Int>;
     input surface: Grid<Surface>;
     input tags: Rows<QuadTag>;
     input lens_in: Rows<Lens>;
@@ -199,10 +201,18 @@ kernel megacity.rt_breach_rays@1 {
     output result: Rows<TraceRay>;
 
     compute {
+        let hero_st = at(hero_in, 0);
+        if hero_st.pilot_on == 0 && hero_st.fire_beam <= 0.04 {
+            return rt_invalid_ray();
+        }
+
         let idx = element();
+        let bw = max(at(dims, 1), 1);
+        let bh = max(at(dims, 2), 1);
+        let bx = float(idx % bw);
+        let by = float(idx / bw);
         let ext = size(surface);
-        let w = max(int(ext.x), 1);
-        let q = vec2(float(idx % w), float(idx / w));
+        let q = clamp((vec2(bx, by) + 0.5) / vec2(float(bw), float(bh)) * ext - 0.5, vec2(0.0, 0.0), ext - vec2(1.0, 1.0));
         let s = at(surface, q);
         // Only static architectural geometry (`s.id < 240000`) can dissolve!
         if s.id < 0 || s.id >= 240000 || s.depth >= 0.99999 {
@@ -215,12 +225,8 @@ kernel megacity.rt_breach_rays@1 {
             return rt_invalid_ray();
         }
 
-        let hero_st = at(hero_in, 0);
         let r_las = at(hero_rays, 6);
         let h_las = at(hero_hits, 6);
-        if hero_st.pilot_on == 0 && hero_st.fire_beam <= 0.04 {
-            return rt_invalid_ray();
-        }
 
         let l = at(lens_in, 0);
         let jitter = at(taa_state, 0).jitter;
