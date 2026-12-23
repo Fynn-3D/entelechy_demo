@@ -1,0 +1,140 @@
+// 03 Neon Cyber Pong: Left player vs Right AI paddle, spin physics, ball trail.
+
+struct State {
+    py: Float; ay: Float;
+    bx: Float; by: Float;
+    vx: Float; vy: Float;
+    tx1: Float; ty1: Float;
+    tx2: Float; ty2: Float;
+    p_score: Int; a_score: Int;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+kernel pong.init@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            py: 90.0, ay: 90.0, bx: 160.0, by: 90.0, vx: 135.0, vy: 58.0,
+            tx1: 160.0, ty1: 90.0, tx2: 160.0, ty2: 90.0,
+            p_score: 0, a_score: 0, last_t: 0.0,
+        };
+    }
+}
+
+kernel pong.step@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let over = s.p_score >= 7 || s.a_score >= 7;
+        if key(82) || (over && (key(32) || pointer_down())) {
+            return State {
+                py: 90.0, ay: 90.0, bx: 160.0, by: 90.0, vx: 135.0, vy: 58.0,
+                tx1: 160.0, ty1: 90.0, tx2: 160.0, ty2: 90.0,
+                p_score: 0, a_score: 0, last_t: now,
+            };
+        }
+        let ku = if key(38) || key(87) { 1.0 } else { 0.0 };
+        let kd = if key(40) || key(83) { 1.0 } else { 0.0 };
+        let p = pointer();
+        let py_raw = if ku > 0.0 || kd > 0.0 {
+            s.py + (kd - ku) * 185.0 * dt_s
+        } else if p.y > 1.0 && p.y < 179.0 {
+            mix(s.py, p.y, min(dt_s * 16.0, 1.0))
+        } else {
+            s.py
+        };
+        let py = clamp(py_raw, 22.0, 158.0);
+        // Fair adaptive AI
+        let ai_target = if s.vx > 0.0 { s.by + sin(now * 2.7) * 9.0 } else { 90.0 };
+        let ay = clamp(s.ay + clamp(ai_target - s.ay, -125.0 * dt_s, 125.0 * dt_s), 22.0, 158.0);
+        if over {
+            return State { ..s, py: py, ay: ay, last_t: now };
+        }
+
+        let bx0 = s.bx + s.vx * dt_s;
+        let by0 = s.by + s.vy * dt_s;
+        let vy1 = if by0 < 8.0 { abs(s.vy) } else if by0 > 172.0 { -abs(s.vy) } else { s.vy };
+        let by1 = clamp(by0, 8.0, 172.0);
+
+        let hit_p = s.vx < 0.0 && bx0 <= 22.0 && bx0 >= 12.0 && abs(by1 - py) <= 22.0;
+        let hit_a = s.vx > 0.0 && bx0 >= 298.0 && bx0 <= 308.0 && abs(by1 - ay) <= 22.0;
+        let vx2 = if hit_p { min(abs(s.vx) + 12.0, 260.0) }
+            else if hit_a { -min(abs(s.vx) + 12.0, 260.0) }
+            else { s.vx };
+        let vy2 = if hit_p { clamp(vy1 + (by1 - py) * 5.2, -190.0, 190.0) }
+            else if hit_a { clamp(vy1 + (by1 - ay) * 5.2, -190.0, 190.0) }
+            else { vy1 };
+
+        if bx0 < 2.0 {
+            return State {
+                py: py, ay: ay, bx: 160.0, by: 90.0, vx: 135.0, vy: if (s.a_score % 2) == 0 { 55.0 } else { -55.0 },
+                tx1: 160.0, ty1: 90.0, tx2: 160.0, ty2: 90.0,
+                p_score: s.p_score, a_score: s.a_score + 1, last_t: now,
+            };
+        }
+        if bx0 > 318.0 {
+            return State {
+                py: py, ay: ay, bx: 160.0, by: 90.0, vx: -135.0, vy: if (s.p_score % 2) == 0 { -55.0 } else { 55.0 },
+                tx1: 160.0, ty1: 90.0, tx2: 160.0, ty2: 90.0,
+                p_score: s.p_score + 1, a_score: s.a_score, last_t: now,
+            };
+        }
+        return State {
+            py: py, ay: ay, bx: bx0, by: by1, vx: vx2, vy: vy2,
+            tx1: s.bx, ty1: s.by, tx2: s.tx1, ty2: s.ty1,
+            p_score: s.p_score, a_score: s.a_score, last_t: now,
+        };
+    }
+}
+
+kernel pong.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let s = at(state, 0);
+        let p = vec2(float(px), float(py));
+
+        // Subtle cyber court grid
+        let bg = vec3(0.03, 0.02, 0.08) + if (px % 20 == 0 || py % 20 == 0) { vec3(0.02, 0.02, 0.05) } else { vec3(0.0, 0.0, 0.0) };
+        let net = (px >= 159 && px <= 160 && (py % 12) < 6);
+        let border = py < 3 || py >= 177;
+
+        // Big 2x pixel scores
+        let sp = digit3x5(s.p_score % 10, (px - 132) / 3, (py - 12) / 3);
+        let sa = digit3x5(s.a_score % 10, (px - 180) / 3, (py - 12) / 3);
+        if sp { return vec4(0.18, 0.92, 1.0, 1.0); }
+        if sa { return vec4(1.0, 0.25, 0.72, 1.0); }
+
+        // Left cyan paddle & Right magenta paddle
+        if px >= 12 && px < 18 && abs(float(py) - s.py) <= 19.0 { return vec4(0.18, 0.95, 1.0, 1.0); }
+        if px >= 302 && px < 308 && abs(float(py) - s.ay) <= 19.0 { return vec4(1.0, 0.24, 0.72, 1.0); }
+
+        // Ball + motion trail glow
+        let d0 = length(p - vec2(s.bx, s.by));
+        let d1 = length(p - vec2(s.tx1, s.ty1));
+        let d2 = length(p - vec2(s.tx2, s.ty2));
+        if d0 < 4.0 { return vec4(1.0, 1.0, 0.96, 1.0); }
+        let trail = exp(-d0 * 0.18) * vec3(0.85, 0.92, 1.0)
+            + exp(-d1 * 0.25) * vec3(0.25, 0.80, 1.0) * 0.55
+            + exp(-d2 * 0.30) * vec3(0.90, 0.25, 0.75) * 0.35;
+        let line_c = if border { vec3(0.32, 0.22, 0.60) } else if net { vec3(0.25, 0.28, 0.45) } else { vec3(0.0, 0.0, 0.0) };
+        return vec4(saturate(bg + line_c + trail), 1.0);
+    }
+}

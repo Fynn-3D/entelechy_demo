@@ -1,0 +1,16 @@
+// 26 Mini-Golf Putting — 5-Hole Physics Course (Drag back & release to putt, or Space, R reset)
+use "kernels/";
+
+node init_state: golf.init_state@1 { domain = 1; }
+
+node state: golf.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+}
+
+node render: golf.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+}
+
+output result <- render.result;

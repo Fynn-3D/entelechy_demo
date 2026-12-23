@@ -1,0 +1,198 @@
+// 18 Memory Flip: 4x4 card matching game with 8 distinct colored pixel icons, mismatch delay, move count.
+
+struct Card { sym: Int; matched: Bool; }
+struct State {
+    pick1: Int; pick2: Int;
+    hold_t: Float;
+    match_pair_a: Int; match_pair_b: Int;
+    moves: Int; pairs: Int;
+    reset: Bool;
+    prev_down: Bool;
+    seed: Int;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+// Deterministic bijective shuffle of 8 pairs across 16 slots using coprime stride (5, 7, 11)
+fn card_sym(i: Int, seed: Int) -> Int {
+    let p = (i * 5 + seed * 3) % 16;
+    return p / 2;
+}
+
+kernel mem.init_cards@1 {
+    requires { field.write; }
+    output result: Rows<Card>;
+    compute { return Card { sym: card_sym(element(), 1), matched: false }; }
+}
+
+kernel mem.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            pick1: -1, pick2: -1, hold_t: 0.0,
+            match_pair_a: -1, match_pair_b: -1,
+            moves: 0, pairs: 0, reset: true, prev_down: false, seed: 1, last_t: 0.0,
+        };
+    }
+}
+
+kernel mem.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_cards: Rows<Card>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let down = pointer_down();
+        let edge = down && !s.prev_down;
+        if key(82) || (s.pairs >= 8 && (key(32) || edge)) {
+            return State {
+                pick1: -1, pick2: -1, hold_t: 0.0,
+                match_pair_a: -1, match_pair_b: -1,
+                moves: 0, pairs: 0, reset: true, prev_down: down, seed: s.seed + 1, last_t: now,
+            };
+        }
+        // Waiting on mismatched pair to flip back
+        if s.hold_t > 0.0 {
+            let nh = max(s.hold_t - dt_s, 0.0);
+            if nh <= 0.0 {
+                return State {
+                    ..s, pick1: -1, pick2: -1, hold_t: 0.0,
+                    match_pair_a: -1, match_pair_b: -1, reset: false, prev_down: down, last_t: now,
+                };
+            }
+            return State { ..s, hold_t: nh, match_pair_a: -1, match_pair_b: -1, reset: false, prev_down: down, last_t: now };
+        }
+
+        let p = pointer();
+        let gx = int(floor((p.x - 84.0) / 38.0));
+        let gy = int(floor((p.y - 14.0) / 38.0));
+        let in_b = gx >= 0 && gx < 4 && gy >= 0 && gy < 4;
+        if edge && in_b {
+            let idx = gy * 4 + gx;
+            let c = at(prev_cards, idx);
+            if !c.matched && idx != s.pick1 {
+                if s.pick1 < 0 {
+                    return State { ..s, pick1: idx, match_pair_a: -1, match_pair_b: -1, reset: false, prev_down: down, last_t: now };
+                }
+                let c1 = at(prev_cards, s.pick1);
+                if c1.sym == c.sym {
+                    return State {
+                        pick1: -1, pick2: -1, hold_t: 0.0,
+                        match_pair_a: s.pick1, match_pair_b: idx,
+                        moves: s.moves + 1, pairs: s.pairs + 1,
+                        reset: false, prev_down: down, seed: s.seed, last_t: now,
+                    };
+                }
+                return State {
+                    pick1: s.pick1, pick2: idx, hold_t: 0.72,
+                    match_pair_a: -1, match_pair_b: -1,
+                    moves: s.moves + 1, pairs: s.pairs,
+                    reset: false, prev_down: down, seed: s.seed, last_t: now,
+                };
+            }
+        }
+        return State { ..s, match_pair_a: -1, match_pair_b: -1, reset: false, prev_down: down, last_t: now };
+    }
+}
+
+kernel mem.step_cards@1 {
+    requires { field.read; field.write; }
+    input prev_cards: Rows<Card>;
+    input next_state: Rows<State>;
+    output result: Rows<Card>;
+    compute {
+        let s = at(next_state, 0);
+        let i = element();
+        if s.reset { return Card { sym: card_sym(i, s.seed), matched: false }; }
+        let c = sample(prev_cards);
+        if i == s.match_pair_a || i == s.match_pair_b { return Card { ..c, matched: true }; }
+        return c;
+    }
+}
+
+fn sym_color(sym: Int) -> Vec3 {
+    return if sym == 0 { vec3(0.96, 0.24, 0.34) }
+        else if sym == 1 { vec3(1.0, 0.76, 0.16) }
+        else if sym == 2 { vec3(0.22, 0.74, 0.98) }
+        else if sym == 3 { vec3(0.24, 0.86, 0.44) }
+        else if sym == 4 { vec3(0.84, 0.30, 0.96) }
+        else if sym == 5 { vec3(1.0, 0.48, 0.18) }
+        else if sym == 6 { vec3(0.24, 0.94, 0.84) }
+        else { vec3(0.98, 0.44, 0.78) };
+}
+
+fn sym_shape(sym: Int, rel: Vec2) -> Bool {
+    return if sym == 0 { length(rel) < 8.0 }
+        else if sym == 1 { abs(rel.x) + abs(rel.y) < 9.5 }
+        else if sym == 2 { max(abs(rel.x), abs(rel.y)) < 7.2 }
+        else if sym == 3 { (abs(rel.x) < 2.8 && abs(rel.y) < 8.5) || (abs(rel.y) < 2.8 && abs(rel.x) < 8.5) }
+        else if sym == 4 { abs(length(rel) - 6.2) < 2.2 }
+        else if sym == 5 { abs(rel.x - rel.y) < 2.5 && max(abs(rel.x), abs(rel.y)) < 7.5 || abs(rel.x + rel.y) < 2.5 && max(abs(rel.x), abs(rel.y)) < 7.5 }
+        else if sym == 6 { rel.y > -7.0 && rel.y < 7.0 && abs(rel.x) < (7.0 - rel.y) * 0.6 }
+        else { max(abs(rel.x), abs(rel.y)) < 7.5 && length(rel) > 3.5 };
+}
+
+kernel mem.draw@1 {
+    requires { field.read; field.write; }
+    input cards: Rows<Card>;
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let s = at(state, 0);
+
+        // Cozy emerald felt table
+        let bg = vec3(0.06, 0.24, 0.16);
+        if draw_num(px, py, 256, 20, s.moves) { return vec4(1.0, 0.92, 0.60, 1.0); }
+        if draw_num(px, py, 256, 40, s.pairs) { return vec4(0.42, 1.0, 0.65, 1.0); }
+
+        let gx = (px - 84) / 38;
+        let gy = (py - 14) / 38;
+        if px >= 84 && px < 236 && py >= 14 && py < 166 && gx >= 0 && gx < 4 && gy >= 0 && gy < 4 {
+            let lx = (px - 84) % 38;
+            let ly = (py - 14) % 38;
+            if lx >= 2 && lx < 34 && ly >= 2 && ly < 34 {
+                let idx = gy * 4 + gx;
+                let c = at(cards, idx);
+                let face_up = c.matched || idx == s.pick1 || idx == s.pick2;
+                if face_up {
+                    let rel = vec2(float(lx) - 17.5, float(ly) - 17.5);
+                    if sym_shape(c.sym, rel) { return vec4(sym_color(c.sym), 1.0); }
+                    return vec4(if c.matched { vec3(0.88, 0.96, 0.88) } else { vec3(0.98, 0.97, 0.94) }, 1.0);
+                }
+                // Classic patterned card back
+                let pat = ((lx + ly) / 4) % 2 == 0;
+                let rim = lx < 4 || lx >= 32 || ly < 4 || ly >= 32;
+                if rim { return vec4(0.95, 0.92, 0.84, 1.0); }
+                return vec4(if pat { vec3(0.16, 0.30, 0.62) } else { vec3(0.22, 0.40, 0.76) }, 1.0);
+            }
+        }
+        return vec4(bg, 1.0);
+    }
+}

@@ -1,0 +1,191 @@
+// 09 Fruit Slice: Tossed fruits + bombs + blade drag trail on dojo wood wall.
+
+struct Item { x: Float; y: Float; vx: Float; vy: Float; kind: Int; sliced: Bool; }
+struct State {
+    mx: Float; my: Float; pmx: Float; pmy: Float; cutting: Bool;
+    score: Int; lives: Int;
+    reset: Bool;
+    seed: Int;
+    last_t: Float;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+fn sd_seg(p: Vec2, a: Vec2, b: Vec2) -> Float {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+fn launch_item(i: Int, seed: Int) -> Item {
+    let r = rng(seed + i * 313 + 7);
+    let x = 50.0 + float(r % 220);
+    let vx = (160.0 - x) * 0.45 + float((r >>> 4) % 40) - 20.0;
+    let vy = -175.0 - float((r >>> 8) % 65);
+    let kind = if i == 5 && ((r % 3) == 0) { 4 } else { (r >>> 2) % 4 };
+    return Item { x: x, y: 185.0 + float(i) * 14.0, vx: vx, vy: vy, kind: kind, sliced: false };
+}
+
+kernel frt.init_items@1 {
+    requires { field.write; }
+    output result: Rows<Item>;
+    compute { return launch_item(element(), 909); }
+}
+
+kernel frt.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            mx: 160.0, my: 90.0, pmx: 160.0, pmy: 90.0, cutting: false,
+            score: 0, lives: 3, reset: true, seed: 909, last_t: 0.0,
+        };
+    }
+}
+
+kernel frt.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_items: Rows<Item>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let p = pointer();
+        let down = pointer_down() || key(32);
+        if key(82) || (s.lives <= 0 && down && !s.cutting) {
+            return State {
+                mx: p.x, my: p.y, pmx: p.x, pmy: p.y, cutting: down,
+                score: 0, lives: 3, reset: true, seed: rng(s.seed + 91), last_t: now,
+            };
+        }
+        if s.lives <= 0 {
+            return State { ..s, cutting: down, reset: false, last_t: now };
+        }
+        // Count newly sliced fruits & bomb hits along blade segment
+        let delta = loop 6 with acc = ivec2(0, 0) {
+            let it = at(prev_items, index());
+            let hit = down && !it.sliced && sd_seg(vec2(it.x, it.y), vec2(s.mx, s.my), p) < 13.0;
+            if !hit { acc }
+            else if it.kind == 4 { ivec2(acc.x, acc.y + 1) }
+            else { ivec2(acc.x + 10, acc.y) }
+        };
+        return State {
+            mx: p.x, my: p.y, pmx: s.mx, pmy: s.my, cutting: down,
+            score: s.score + delta.x,
+            lives: max(s.lives - delta.y, 0),
+            reset: false, seed: rng(s.seed + 17), last_t: now,
+        };
+    }
+}
+
+kernel frt.step_items@1 {
+    requires { field.read; field.write; }
+    input prev_items: Rows<Item>;
+    input next_state: Rows<State>;
+    output result: Rows<Item>;
+    compute {
+        let s = at(next_state, 0);
+        let i = element();
+        if s.reset { return launch_item(i, s.seed); }
+        let it = sample(prev_items);
+        let dt_s = 0.016;
+        let hit = s.cutting && !it.sliced && sd_seg(vec2(it.x, it.y), vec2(s.pmx, s.pmy), vec2(s.mx, s.my)) < 13.0;
+        let sliced = it.sliced || hit;
+        let ny = it.y + it.vy * dt_s;
+        let nvy = it.vy + 210.0 * dt_s;
+        let nx = it.x + it.vx * dt_s;
+        if ny > 205.0 && nvy > 0.0 {
+            return launch_item(i, s.seed + i * 73);
+        }
+        return Item { x: nx, y: ny, vx: it.vx, vy: nvy, kind: it.kind, sliced: sliced };
+    }
+}
+
+kernel frt.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input items: Rows<Item>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let p = vec2(float(px), float(py));
+        let s = at(state, 0);
+
+        // Warm wooden dojo planks
+        let plank = (py / 22) % 2;
+        let seam = (py % 22) == 0;
+        let grain = 0.03 * sin(float(px) * 0.12 + float(py / 22) * 3.1);
+        let bg = if seam { vec3(0.16, 0.09, 0.05) }
+            else { vec3(0.32 + float(plank) * 0.03 + grain, 0.19 + float(plank) * 0.02 + grain, 0.10) };
+
+        if draw_num(px, py, 294, 6, s.score) { return vec4(1.0, 0.92, 0.45, 1.0); }
+        let lslot = (px - 10) / 10;
+        if lslot >= 0 && lslot < s.lives && ((px - 10) % 10) < 6 && py >= 6 && py < 12 {
+            return vec4(0.98, 0.25, 0.30, 1.0);
+        }
+
+        // Draw 6 flying fruits / bombs (sliced splits into 2 halves!)
+        let fcol = loop 6 with best = vec4(0.0, 0.0, 0.0, 0.0) {
+            let it = at(items, index());
+            let rel = p - vec2(it.x, it.y);
+            let d = if it.sliced {
+                min(length(rel - vec2(-6.0, 2.0)), length(rel - vec2(6.0, -2.0)))
+            } else {
+                length(rel)
+            };
+            let rad = if it.sliced { 6.5 } else { 10.5 };
+            if d > rad { best }
+            else if it.kind == 4 {
+                if d < 3.0 && rel.y < -4.0 { vec4(1.0, 0.55, 0.12, 1.0) }
+                else { vec4(0.10, 0.10, 0.13, 1.0) }
+            } else {
+                let outer = if it.kind == 0 { vec3(0.16, 0.68, 0.24) }
+                    else if it.kind == 1 { vec3(1.0, 0.58, 0.10) }
+                    else if it.kind == 2 { vec3(0.95, 0.20, 0.24) }
+                    else { vec3(0.98, 0.88, 0.18) };
+                let inner = if it.kind == 0 { vec3(0.96, 0.22, 0.32) }
+                    else if it.kind == 1 { vec3(1.0, 0.80, 0.25) }
+                    else if it.kind == 2 { vec3(0.98, 0.94, 0.82) }
+                    else { vec3(1.0, 0.98, 0.72) };
+                vec4(if d < rad - 2.4 { inner } else { outer }, 1.0)
+            }
+        };
+        if fcol.w > 0.5 { return fcol; }
+
+        // Katana blade slash glow
+        if s.cutting {
+            let bd = sd_seg(p, vec2(s.pmx, s.pmy), vec2(s.mx, s.my));
+            if bd < 2.2 { return vec4(1.0, 1.0, 1.0, 1.0); }
+            if bd < 5.5 { return vec4(0.55, 0.92, 1.0, 1.0); }
+        }
+        return vec4(bg, 1.0);
+    }
+}

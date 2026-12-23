@@ -1,0 +1,45 @@
+// 19 Vampire Survivors Mini — Horde Auto-Shooter (WASD/Arrows or hold mouse to move, R restart)
+use "kernels/";
+
+node init_hero: surv.init_hero@1 { domain = 1; }
+node init_enemies: surv.init_enemies@1 { domain = 16; }
+node init_bolts: surv.init_bolts@1 { domain = 10; }
+node init_gems: surv.init_gems@1 { domain = 12; }
+
+node hero: surv.step_hero@1 {
+    domain = 1;
+    prev_hero <~ hero.result from init_hero.result;
+    prev_enemies <~ enemies.result from init_enemies.result;
+    prev_gems <~ gems.result from init_gems.result;
+}
+
+node bolts: surv.step_bolts@1 {
+    domain = 10;
+    prev_bolts <~ bolts.result from init_bolts.result;
+    prev_enemies <~ enemies.result from init_enemies.result;
+    hero <- hero.result;
+}
+
+node enemies: surv.step_enemies@1 {
+    domain = 16;
+    prev_enemies <~ enemies.result from init_enemies.result;
+    prev_bolts <~ bolts.result from init_bolts.result;
+    hero <- hero.result;
+}
+
+node gems: surv.step_gems@1 {
+    domain = 12;
+    prev_gems <~ gems.result from init_gems.result;
+    enemies <- enemies.result;
+    hero <- hero.result;
+}
+
+node render: surv.draw@1 {
+    domain = vec2(320, 180);
+    hero <- hero.result;
+    enemies <- enemies.result;
+    bolts <- bolts.result;
+    gems <- gems.result;
+}
+
+output result <- render.result;

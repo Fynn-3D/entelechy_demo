@@ -1,0 +1,154 @@
+// 10 Whack-a-Mole: 3x3 meadow holes, popping normal & golden moles, 30s countdown, click or 1-9 keys.
+
+struct State {
+    active_hole: Int;
+    golden: Bool;
+    pop_timer: Float;
+    whack_flash: Float;
+    whack_hole: Int;
+    score: Int;
+    time_left: Float;
+    prev_down: Bool;
+    seed: Int;
+    last_t: Float;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+fn hole_center(idx: Int) -> Vec2 {
+    let col = idx % 3;
+    let row = idx / 3;
+    return vec2(84.0 + float(col) * 76.0, 56.0 + float(row) * 46.0);
+}
+
+kernel wam.init@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            active_hole: 4, golden: false, pop_timer: 1.1,
+            whack_flash: 0.0, whack_hole: -1,
+            score: 0, time_left: 30.0, prev_down: false, seed: 1010, last_t: 0.0,
+        };
+    }
+}
+
+kernel wam.step@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let down = pointer_down();
+        let click_edge = down && !s.prev_down;
+        if key(82) || (s.time_left <= 0.0 && (key(32) || click_edge)) {
+            return State {
+                active_hole: 4, golden: false, pop_timer: 1.1,
+                whack_flash: 0.0, whack_hole: -1,
+                score: 0, time_left: 30.0, prev_down: down, seed: rng(s.seed + 59), last_t: now,
+            };
+        }
+        if s.time_left <= 0.0 {
+            return State { ..s, prev_down: down, whack_flash: max(s.whack_flash - dt_s, 0.0), last_t: now };
+        }
+        let p = pointer();
+        let click_hit = click_edge && length(p - hole_center(s.active_hole)) < 24.0;
+        let key_hit = key(49 + s.active_hole);
+        let hit = click_hit || key_hit;
+        let t_rem = max(s.time_left - dt_s, 0.0);
+        let p_rem = s.pop_timer - dt_s;
+        let need_new = hit || p_rem <= 0.0;
+        let r1 = rng(s.seed + 37);
+        let next_h = if need_new { (s.active_hole + 1 + (r1 % 8)) % 9 } else { s.active_hole };
+        let next_g = if need_new { (r1 % 5) == 0 } else { s.golden };
+        let dur = max(0.42, 1.05 - float(s.score) * 0.0025);
+        return State {
+            active_hole: next_h,
+            golden: next_g,
+            pop_timer: if need_new { dur } else { p_rem },
+            whack_flash: if hit { 0.25 } else { max(s.whack_flash - dt_s, 0.0) },
+            whack_hole: if hit { s.active_hole } else { s.whack_hole },
+            score: s.score + if hit { if s.golden { 30 } else { 10 } } else { 0 },
+            time_left: t_rem,
+            prev_down: down,
+            seed: r1,
+            last_t: now,
+        };
+    }
+}
+
+kernel wam.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let p = vec2(float(px), float(py));
+        let s = at(state, 0);
+
+        // Top sky & scoreboard
+        if py < 22 {
+            if draw_num(px, py, 290, 8, s.score) { return vec4(1.0, 0.96, 0.42, 1.0); }
+            if draw_num(px, py, 14, 8, int(ceil(s.time_left))) { return vec4(1.0, 1.0, 1.0, 1.0); }
+            return vec4(0.28, 0.68, 0.94, 1.0);
+        }
+
+        // Sunny meadow grass
+        let stripe = ((py - 22) / 16) % 2;
+        let bg = if stripe == 0 { vec3(0.32, 0.74, 0.30) } else { vec3(0.28, 0.68, 0.27) };
+
+        // Draw 9 holes + active popping mole + whack star burst
+        let hcol = loop 9 with col = vec4(0.0, 0.0, 0.0, 0.0) {
+            let hc = hole_center(index());
+            let rel = p - hc;
+            let hole_d = length(vec2(rel.x * 0.55, (rel.y - 6.0) * 1.45));
+            let is_mole = index() == s.active_hole && s.time_left > 0.0;
+            let is_burst = index() == s.whack_hole && s.whack_flash > 0.0;
+            let in_mole = is_mole && rel.y < 8.0 && length(vec2(rel.x * 0.85, (rel.y + 3.0) * 0.75)) < 11.0;
+            if is_burst && abs(length(rel) - (14.0 - s.whack_flash * 30.0)) < 2.5 {
+                vec4(1.0, 0.95, 0.32, 1.0)
+            } else if in_mole {
+                let eye = (abs(rel.x - 3.5) < 1.5 || abs(rel.x + 3.5) < 1.5) && abs(rel.y + 6.0) < 1.5;
+                let nose = length(vec2(rel.x, rel.y + 2.0)) < 2.5;
+                if eye { vec4(0.06, 0.05, 0.05, 1.0) }
+                else if nose { vec4(0.98, 0.45, 0.52, 1.0) }
+                else if s.golden { vec4(1.0, 0.84, 0.20, 1.0) }
+                else { vec4(0.56, 0.36, 0.20, 1.0) }
+            } else if hole_d < 13.0 {
+                vec4(if hole_d < 10.5 { vec3(0.14, 0.09, 0.05) } else { vec3(0.42, 0.28, 0.14) }, 1.0)
+            } else {
+                col
+            }
+        };
+        if hcol.w > 0.5 { return hcol; }
+        return vec4(bg, 1.0);
+    }
+}

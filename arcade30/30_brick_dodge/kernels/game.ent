@@ -1,0 +1,290 @@
+// 30 Geometry Dash Pulse: Spinning neon geometric cube jumping over spikes & blocks on a synth grid.
+
+struct State {
+    dist: Float;      // horizontal scroll position in px (goal at 4000.0)
+    py: Float;        // height above floor (0.0 = on floor)
+    vy: Float;
+    rot: Float;       // cube rotation angle in radians
+    on_ground: Bool;
+    attempts: Int;
+    best_pct: Int;
+    alive: Bool;
+    won: Bool;
+    dead_t: Float;
+    anim_t: Float;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+// Deterministic level obstacle lookup per 18px tile index `ti`:
+// 0=empty, 1=single spike, 2=solid neon block (18px high), 3=spike on block, 4=tall platform (36px)
+fn level_tile(ti: Int) -> Int {
+    if ti < 10 || ti > 215 { return 0; }
+    let m = ti % 16;
+    let sec = (ti / 16) % 4;
+    if sec == 0 {
+        if m == 0 || m == 6 || m == 12 { return 1; }
+        if m == 7 { return 1; }
+        return 0;
+    } else if sec == 1 {
+        if m == 0 || m == 1 { return 2; }
+        if m == 5 { return 1; }
+        if m == 8 || m == 9 { return 2; }
+        if m == 10 { return 1; }
+        if m == 13 { return 3; }
+        return 0;
+    } else if sec == 2 {
+        if m == 0 { return 2; }
+        if m == 3 || m == 4 { return 4; }
+        if m == 7 { return 1; }
+        if m == 10 { return 2; }
+        if m == 13 || m == 14 { return 1; }
+        return 0;
+    }
+    if m == 0 || m == 4 || m == 9 || m == 13 { return 1; }
+    if m == 5 || m == 6 { return 2; }
+    if m == 10 { return 3; }
+    return 0;
+}
+
+fn block_height(kind: Int) -> Float {
+    if kind == 2 || kind == 3 { return 18.0; }
+    if kind == 4 { return 34.0; }
+    return 0.0;
+}
+
+kernel gdash.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            dist: 0.0, py: 0.0, vy: 0.0, rot: 0.0, on_ground: true,
+            attempts: 1, best_pct: 0, alive: true, won: false,
+            dead_t: 0.0, anim_t: 0.0, last_t: 0.0
+        };
+    }
+}
+
+kernel gdash.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let jump_in = key(32) || key(38) || key(87) || pointer_down();
+
+        if key(82) {
+            return State {
+                dist: 0.0, py: 0.0, vy: 0.0, rot: 0.0, on_ground: true,
+                attempts: 1, best_pct: s.best_pct, alive: true, won: false,
+                dead_t: 0.0, anim_t: 0.0, last_t: now
+            };
+        }
+
+        // Auto-respawn quickly on death (classic Geometry Dash instant retry!)
+        if !s.alive {
+            let dt_rem = s.dead_t - dt;
+            if dt_rem <= 0.0 || jump_in {
+                return State {
+                    dist: 0.0, py: 0.0, vy: 0.0, rot: 0.0, on_ground: true,
+                    attempts: s.attempts + 1, best_pct: s.best_pct, alive: true, won: false,
+                    dead_t: 0.0, anim_t: s.anim_t + dt, last_t: now
+                };
+            }
+            return State { ..s, dead_t: dt_rem, anim_t: s.anim_t + dt, last_t: now };
+        }
+        if s.won {
+            if jump_in {
+                return State {
+                    dist: 0.0, py: 0.0, vy: 0.0, rot: 0.0, on_ground: true,
+                    attempts: 1, best_pct: 100, alive: true, won: false,
+                    dead_t: 0.0, anim_t: s.anim_t + dt, last_t: now
+                };
+            }
+            return State { ..s, anim_t: s.anim_t + dt, last_t: now };
+        }
+
+        let speed = 152.0;
+        let ndist = s.dist + speed * dt;
+        let pct = clamp(int((ndist / 3900.0) * 100.0), 0, 100);
+        let nbest = max(s.best_pct, pct);
+
+        if ndist >= 3900.0 {
+            return State { ..s, dist: 3900.0, best_pct: 100, won: true, anim_t: s.anim_t + dt, last_t: now };
+        }
+
+        // Jump impulse & snappy arcade gravity
+        let vy0 = if jump_in && s.on_ground { 275.0 } else { s.vy };
+        let vy1 = vy0 - 940.0 * dt;
+        let py1 = s.py + vy1 * dt;
+
+        // Check tiles overlapping the cube's world x-span [ndist + 70 .. ndist + 84]
+        let wx_left = ndist + 70.0;
+        let wx_right = ndist + 82.0;
+        let t_l = int(floor(wx_left / 18.0));
+        let t_r = int(floor(wx_right / 18.0));
+        let k_l = level_tile(t_l);
+        let k_r = level_tile(t_r);
+        let h_l = block_height(k_l);
+        let h_r = block_height(k_r);
+        let floor_h = max(h_l, h_r);
+
+        // Side-wall crash into solid block if arriving below its top lip
+        let hit_side = (h_r > 0.0 && s.py < h_r - 5.0 && py1 < h_r - 3.0)
+            || (h_l > 0.0 && s.py < h_l - 5.0 && py1 < h_l - 3.0);
+
+        // Spike collision check (forgiving inner triangle hitbox)
+        let wx_mid = ndist + 76.0;
+        let tm = int(floor(wx_mid / 18.0));
+        let km = level_tile(tm);
+        let hit_spike = (km == 1 && py1 < 12.0) || (km == 3 && py1 >= 16.0 && py1 < 30.0);
+
+        if hit_side || hit_spike {
+            return State {
+                ..s, dist: ndist, py: max(0.0, py1), vy: 0.0,
+                best_pct: nbest, alive: false, dead_t: 0.65,
+                anim_t: s.anim_t + dt, last_t: now
+            };
+        }
+
+        let landed = py1 <= floor_h && vy1 <= 0.0;
+        let py2 = if landed { floor_h } else { py1 };
+        let vy2 = if landed { 0.0 } else { vy1 };
+        // Smooth 90-degree spin mid-air, snapping crisp to right angle on landing
+        let rot_raw = s.rot + dt * 5.8;
+        let snapped_rot = floor(s.rot / 1.5707963 + 0.5) * 1.5707963;
+        let nrot = if landed { snapped_rot } else { rot_raw };
+
+        return State {
+            dist: ndist, py: py2, vy: vy2, rot: nrot, on_ground: landed,
+            attempts: s.attempts, best_pct: nbest, alive: true, won: false,
+            dead_t: 0.0, anim_t: s.anim_t + dt, last_t: now
+        };
+    }
+}
+
+kernel gdash.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let s = at(state, 0);
+
+        let floor_y = 144.0;
+        let pulse = 0.5 + 0.5 * sin(s.anim_t * 9.5);
+
+        // Pulsing synthwave neon grid sky & glowing checkered floor
+        let col0 = if fy < floor_y {
+            let bg_x = int(fx + s.dist * 0.35);
+            let bg_y = py;
+            let grid = (bg_x % 24 == 0) || (bg_y % 24 == 0);
+            let grad = fy / floor_y;
+            let base = mix(vec3(0.06, 0.05, 0.24), vec3(0.22, 0.06, 0.38), grad);
+            if grid { base + vec3(0.10, 0.14, 0.24) * (0.5 + 0.5 * pulse) } else { base }
+        } else if abs(fy - floor_y) < 1.5 {
+            vec3(0.32, 0.96, 1.0)
+        } else {
+            let fg_x = int(fx + s.dist);
+            let check = (((fg_x / 18) + (int(fy - floor_y) / 18)) & 1) == 0;
+            if check { vec3(0.08, 0.12, 0.32) } else { vec3(0.05, 0.08, 0.22) }
+        };
+
+        // Render level obstacles (blocks & neon spikes)
+        let wx = fx + s.dist;
+        let ti = int(floor(wx / 18.0));
+        let lx = wx - float(ti) * 18.0; // 0..18 within tile
+        let h_above = floor_y - fy;
+        let tk = level_tile(ti);
+        let bh = block_height(tk);
+
+        let in_block = bh > 0.0 && h_above >= 0.0 && h_above <= bh;
+        let block_edge = lx < 1.8 || lx > 16.2 || h_above < 1.8 || h_above > bh - 1.8;
+
+        let spike_base = if tk == 3 { 18.0 } else { 0.0 };
+        let sh = h_above - spike_base;
+        let has_spike = tk == 1 || tk == 3;
+        let half_span = (1.0 - clamp(sh / 16.0, 0.0, 1.0)) * 8.2;
+        let in_spike = has_spike && sh >= 0.0 && sh <= 16.0 && abs(lx - 9.0) <= half_span;
+        let spike_edge = in_spike && (abs(abs(lx - 9.0) - half_span) < 1.5 || sh < 1.5);
+
+        let col1 = if in_block {
+            if block_edge { vec3(0.24, 0.94, 1.0) } else { vec3(0.10, 0.16, 0.36) }
+        } else if in_spike {
+            if spike_edge { vec3(1.0, 0.22, 0.52) } else { vec3(0.14, 0.04, 0.14) }
+        } else { col0 };
+
+        // Glowing neon cube hero at screen x = 76, rotated by `s.rot`
+        let cx = 76.0;
+        let cy = floor_y - s.py - 8.5;
+        let dx = fx - cx;
+        let dy = fy - cy;
+        let cr = cos(s.rot);
+        let sr = sin(s.rot);
+        let rlx = dx * cr + dy * sr;
+        let rly = -dx * sr + dy * cr;
+        let in_cube = s.alive && abs(rlx) < 8.0 && abs(rly) < 8.0;
+        let cube_rim = abs(rlx) > 6.2 || abs(rly) > 6.2;
+        let cube_eye = (abs(rlx + 2.8) < 1.6 || abs(rlx - 2.8) < 1.6) && abs(rly + 2.0) < 1.6;
+        let cube_mouth = abs(rlx) < 4.5 && abs(rly - 2.6) < 1.2;
+
+        // Motion trail streak behind hero
+        let in_trail = s.alive && fx < cx - 8.0 && fx > cx - 34.0 && abs(fy - cy) < 4.5;
+        let trail_a = clamp((fx - (cx - 34.0)) / 26.0, 0.0, 1.0);
+
+        // Shatter burst on death
+        let d_hero = length(vec2(dx, dy));
+        let shatter = !s.alive && d_hero < (0.65 - s.dead_t) * 60.0 + 4.0 && d_hero > (0.65 - s.dead_t) * 35.0;
+
+        let col2 = if in_cube {
+            if cube_eye || cube_mouth { vec3(0.06, 0.10, 0.18) }
+            else if cube_rim { vec3(0.95, 1.0, 0.65) }
+            else { vec3(0.32, 0.98, 0.36) }
+        } else if shatter {
+            vec3(1.0, 0.88, 0.24)
+        } else if in_trail {
+            mix(col1, vec3(0.30, 0.96, 0.55), trail_a * 0.45)
+        } else { col1 };
+
+        // Top progress bar & attempt counter
+        let pct = clamp(int((s.dist / 3900.0) * 100.0), 0, 100);
+        let in_pbar = px >= 70 && px < 250 && py >= 6 && py < 12;
+        let p_on = (px - 70) < (pct * 180) / 100;
+        let pct_px = draw_num(px, py, 258, 7, pct, 3);
+        let att_px = draw_num(px, py, 14, 7, s.attempts, 3);
+        let col3 = if in_pbar {
+            if px == 70 || px == 249 || py == 6 || py == 11 { vec3(0.65, 0.72, 0.92) }
+            else if p_on { vec3(0.30, 0.98, 0.48) }
+            else { vec3(0.10, 0.12, 0.24) }
+        } else if pct_px { vec3(0.35, 0.98, 0.65) }
+        else if att_px { vec3(1.0, 0.90, 0.36) }
+        else { col2 };
+
+        return vec4(col3.x, col3.y, col3.z, 1.0);
+    }
+}

@@ -1,0 +1,6 @@
+// 07 Dino Runner — Desert Endless Runner (Space/Up/Click jump, Down duck, R restart)
+use "kernels/";
+node init: dino.init@1 { domain = 1; }
+node state: dino.step@1 { domain = 1; prev <~ state.result from init.result; }
+node render: dino.draw@1 { domain = vec2(320, 180); state <- state.result; }
+output result <- render.result;

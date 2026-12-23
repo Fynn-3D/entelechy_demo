@@ -1,0 +1,49 @@
+// 23 Top-Down Tank Battle — NES Battle City Style (WASD/Arrows drive, Space/Click fire, R restart)
+use "kernels/";
+
+node init_map: tank.init_map@1 { domain = vec2(16, 10); }
+node init_state: tank.init_state@1 { domain = 1; }
+node init_enemies: tank.init_enemies@1 { domain = 4; }
+node init_shells: tank.init_shells@1 { domain = 8; }
+
+node state: tank.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_map <~ map.result from init_map.result;
+    prev_shells <~ shells.result from init_shells.result;
+    prev_enemies <~ enemies.result from init_enemies.result;
+}
+
+node enemies: tank.step_enemies@1 {
+    domain = 4;
+    prev_enemies <~ enemies.result from init_enemies.result;
+    prev_map <~ map.result from init_map.result;
+    prev_shells <~ shells.result from init_shells.result;
+    state <- state.result;
+}
+
+node shells: tank.step_shells@1 {
+    domain = 8;
+    prev_shells <~ shells.result from init_shells.result;
+    prev_map <~ map.result from init_map.result;
+    prev_enemies <~ enemies.result from init_enemies.result;
+    state <- state.result;
+    enemies <- enemies.result;
+}
+
+node map: tank.step_map@1 {
+    domain = vec2(16, 10);
+    prev_map <~ map.result from init_map.result;
+    shells <- shells.result;
+    state <- state.result;
+}
+
+node render: tank.draw@1 {
+    domain = vec2(320, 180);
+    map <- map.result;
+    state <- state.result;
+    enemies <- enemies.result;
+    shells <- shells.result;
+}
+
+output result <- render.result;

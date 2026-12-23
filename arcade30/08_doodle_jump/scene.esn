@@ -1,0 +1,20 @@
+// 08 Doodle Jump — Graph-Paper Sky Climber (A/D or Mouse steer, Space/R restart)
+use "kernels/";
+node init_plats: ddj.init_plats@1 { domain = 10; }
+node init_state: ddj.init_state@1 { domain = 1; }
+node state: ddj.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_plats <~ plats.result from init_plats.result;
+}
+node plats: ddj.step_plats@1 {
+    domain = 10;
+    prev_plats <~ plats.result from init_plats.result;
+    next_state <- state.result;
+}
+node render: ddj.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    plats <- plats.result;
+}
+output result <- render.result;

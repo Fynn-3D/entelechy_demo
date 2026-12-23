@@ -13,6 +13,7 @@ Interactive showcase worlds, games, and real-time simulations built purely in **
 | **[Eden](./eden/README.md)** | `260m × 260m` hardware-RT living woodland creek & wildflower valley (`530,720` procedural triangles, 4-mood Genesis Bloom wavefront, forked lightning & thunder, ONCE-cached 16× aniso PBR, 48 kHz procedural nature audio, ~260 KB total, zero external assets) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`eden/scene.esn`](./eden/scene.esn) |
 | **[Nimbus](./nimbus/README.md)** | 5-Pillar SOTA closed-loop real-time volumetric cloudscape & alpine fjord (`64×64×24` live 3D JFA SDF + 3D multi-bounce radiance GI + incompressible 3D Navier-Stokes with rain/virga & shockwave carving, planar-mirrored ocean cloud reflections, Hillaire planetary atmosphere LUTs, 48 kHz spatial wind & thunder audio, zero external assets) | [`nimbus_clouds.entpkg`](https://github.com/entpkg/nimbus_clouds.entpkg), [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`nimbus/scene.esn`](./nimbus/scene.esn) |
 | **[Megacity](./megacity/README.md)** | Playable zero-asset hardware-RT aerial cyberpunk street-racing metropolis (**Megacity Overdrive**: complete Title/Options/Countdown/Pause/Results loop, aerial 3D Need-for-Speed drift flight with 6-speed gearbox & NOS, 32 destructible floating targets + 512 ballistic shards, native GPU Differentiable World IR `node tune_grads: grad` + `neural.adam_step@1` + 30-step BPTT probe, 4 shared RT passes with Quantum Phase-Breach wall disintegration, zero-loop WebGPU UI, 48 kHz procedural synth audio) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`megacity/scene.esn`](./megacity/scene.esn) |
+| **[Arcade 30](./arcade30/README.md)** | **30-Universe playable mini-game multiverse** across 5 genres (Snake, Breakout, Pong, Flappy, Invaders, Asteroids, Dino Run, Doodle Jump, Fruit Slice, Whack-a-Mole, Stack Tower, Knife Hit, 2048, Tetris, Minesweeper, Match-3, Lights Out, Memory Flip, Vampire Survivors, Danmaku Bullet Hell, Pac-Man, Tower Defense, Tank Battle, Roguelike Dungeon, OutRun Racer, Mini-Golf, Rhythm Beat, Gomoku AI, Stardew Fishing, Geometry Dash) — zero external assets, verified across JIT & Vulkan GPU, shipped with **30 ML-DSA-65 signed `.entc` capsules (366.8 KB total, 148 IR proofs)** | None (pure standalone `.ent`/`.esn`) | [`arcade30/capsules/`](./arcade30/capsules/) |
 
 ---
 
@@ -57,12 +58,13 @@ export ENTELECHY_PACKAGES="<path-to-entelechy>/packages:<path-to-entelechy-shelf
 entelechy-player eden/scene.esn --backend gpu --window 1280x720
 entelechy-player nimbus/scene.esn --backend gpu --window 1280x720 --memory 2048
 entelechy-player megacity/scene.esn --backend gpu --window 1280x720
+entelechy-player arcade30/capsules/*.entc
 ```
 
 ### 4. Verify Deterministically
 
 ```sh
-entelechy check eden/scene.esn nimbus/scene.esn megacity/scene.esn
+entelechy check eden/scene.esn nimbus/scene.esn megacity/scene.esn arcade30/*/scene.esn
 entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay megacity/tests/megacity.replay
 ```
 

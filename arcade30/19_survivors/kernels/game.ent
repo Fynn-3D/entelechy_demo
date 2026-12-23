@@ -1,0 +1,552 @@
+// 19 Vampire Survivors Mini: Kite monster horde with orbiting holy orbs, auto-bolts, and XP level-ups.
+
+struct Hero {
+    px: Float;
+    py: Float;
+    hp: Int;
+    max_hp: Int;
+    xp: Int;
+    level: Int;
+    orb_angle: Float;
+    fire_cd: Float;
+    fire_slot: Int;
+    fired: Bool;
+    aim_vx: Float;
+    aim_vy: Float;
+    invuln: Float;
+    kills: Int;
+    alive: Bool;
+    reset: Bool;
+    last_t: Float;
+    seed: Int;
+}
+
+struct Enemy {
+    x: Float;
+    y: Float;
+    hp: Int;
+    kind: Int;      // 0=bat, 1=skeleton, 2=golem
+    state: Int;     // 0=dead, 1=alive, 2=just_died
+    flash: Float;
+    seed: Int;
+}
+
+struct Bolt {
+    x: Float;
+    y: Float;
+    vx: Float;
+    vy: Float;
+    life: Float;
+}
+
+struct Gem {
+    x: Float;
+    y: Float;
+    val: Int;
+    active: Bool;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn rng_f(s: Int) -> Float {
+    return float(rng(s) & 65535) / 65535.0;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 3 { 1000 } else if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+fn spawn_edge_pos(seed: Int) -> Vec2 {
+    let s1 = rng(seed);
+    let s2 = rng(s1 + 97);
+    let side = s1 & 3;
+    let u = float(s2 & 65535) / 65535.0;
+    if side == 0 { return vec2(12.0 + u * 296.0, 14.0); }
+    if side == 1 { return vec2(12.0 + u * 296.0, 174.0); }
+    if side == 2 { return vec2(6.0, 20.0 + u * 150.0); }
+    return vec2(314.0, 20.0 + u * 150.0);
+}
+
+kernel surv.init_hero@1 {
+    requires { field.write; }
+    output result: Rows<Hero>;
+    compute {
+        return Hero {
+            px: 160.0, py: 95.0, hp: 100, max_hp: 100, xp: 0, level: 1,
+            orb_angle: 0.0, fire_cd: 0.35, fire_slot: 0, fired: false,
+            aim_vx: 150.0, aim_vy: 0.0, invuln: 0.0, kills: 0,
+            alive: true, reset: true, last_t: 0.0, seed: 19019
+        };
+    }
+}
+
+kernel surv.init_enemies@1 {
+    requires { field.write; }
+    output result: Rows<Enemy>;
+    compute {
+        let i = element();
+        let s = rng(add_wrap(mul_wrap(i + 1, 1337), 777));
+        let p = spawn_edge_pos(s);
+        let active = i < 8;
+        let kind = i % 3;
+        return Enemy {
+            x: p.x, y: p.y, hp: if kind == 2 { 4 } else if kind == 1 { 2 } else { 1 },
+            kind: kind, state: if active { 1 } else { 0 }, flash: 0.0, seed: s
+        };
+    }
+}
+
+kernel surv.init_bolts@1 {
+    requires { field.write; }
+    output result: Rows<Bolt>;
+    compute {
+        return Bolt { x: -50.0, y: -50.0, vx: 0.0, vy: 0.0, life: 0.0 };
+    }
+}
+
+kernel surv.init_gems@1 {
+    requires { field.write; }
+    output result: Rows<Gem>;
+    compute {
+        let i = element();
+        if i < 3 {
+            return Gem { x: 95.0 + float(i) * 65.0, y: 65.0 + float(i % 2) * 55.0, val: 2, active: true };
+        }
+        return Gem { x: -40.0, y: -40.0, val: 1, active: false };
+    }
+}
+
+kernel surv.step_hero@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_hero: Rows<Hero>;
+    input prev_enemies: Rows<Enemy>;
+    input prev_gems: Rows<Gem>;
+    output result: Rows<Hero>;
+    compute {
+        let h = at(prev_hero, 0);
+        let now = time();
+        let dt = if h.last_t <= 0.0 { 0.016 } else { clamp(now - h.last_t, 0.0, 0.04) };
+        let want_reset = key(82) || (!h.alive && (pointer_down() || key(32)));
+        if want_reset {
+            return Hero {
+                px: 160.0, py: 95.0, hp: 100, max_hp: 100, xp: 0, level: 1,
+                orb_angle: 0.0, fire_cd: 0.3, fire_slot: 0, fired: false,
+                aim_vx: 150.0, aim_vy: 0.0, invuln: 0.0, kills: 0,
+                alive: true, reset: true, last_t: now, seed: rng(add_wrap(h.seed, 91))
+            };
+        }
+        if !h.alive {
+            return Hero { ..h, fired: false, reset: false, last_t: now };
+        }
+
+        // Movement: WASD / Arrows or drag pointer
+        let kx = float(int(key(39) || key(68)) - int(key(37) || key(65)));
+        let ky = float(int(key(40) || key(83)) - int(key(38) || key(87)));
+        let ptr = pointer();
+        let use_ptr = pointer_down() && kx == 0.0 && ky == 0.0;
+        let raw_dx = if use_ptr { ptr.x - h.px } else { kx };
+        let raw_dy = if use_ptr { ptr.y - h.py } else { ky };
+        let mlen = sqrt(raw_dx * raw_dx + raw_dy * raw_dy);
+        let speed = 64.0 + float(min(h.level, 8)) * 2.5;
+        let vx = if mlen > 0.5 { (raw_dx / max(mlen, 0.0001)) * speed } else { 0.0 };
+        let vy = if mlen > 0.5 { (raw_dy / max(mlen, 0.0001)) * speed } else { 0.0 };
+        let nx = clamp(h.px + vx * dt, 10.0, 310.0);
+        let ny = clamp(h.py + vy * dt, 22.0, 170.0);
+
+        // Count kills, check contact damage, find nearest alive enemy
+        let scan = loop 16 with acc = vec4(99999.0, 1.0, 0.0, 0.0) {
+            // acc: (best_d2, aim_dx, aim_dy, packed_kills_and_hit)
+            let e = at(prev_enemies, index());
+            let k_add = if e.state == 2 { 1.0 } else { 0.0 };
+            if e.state == 1 {
+                let dx = e.x - nx;
+                let dy = e.y - ny;
+                let d2 = dx * dx + dy * dy;
+                let hit = if d2 < 81.0 { 100.0 } else { 0.0 };
+                let best_d2 = if d2 < acc.x { d2 } else { acc.x };
+                let bdx = if d2 < acc.x { dx } else { acc.y };
+                let bdy = if d2 < acc.x { dy } else { acc.z };
+                vec4(best_d2, bdx, bdy, acc.w + k_add + hit)
+            } else {
+                vec4(acc.x, acc.y, acc.z, acc.w + k_add)
+            }
+        };
+        let new_kills = int(scan.w) % 100;
+        let touched = int(scan.w) >= 100;
+        let inv1 = max(0.0, h.invuln - dt);
+        let take_dmg = touched && inv1 <= 0.0;
+        let nhp = max(0, h.hp - if take_dmg { 14 } else { 0 });
+        let inv2 = if take_dmg { 0.55 } else { inv1 };
+
+        // Collect nearby XP gems
+        let gain_xp = loop 12 with gacc = 0 {
+            let g = at(prev_gems, index());
+            if g.active {
+                let dx = g.x - nx;
+                let dy = g.y - ny;
+                if dx * dx + dy * dy < 169.0 { gacc + g.val } else { gacc }
+            } else {
+                gacc
+            }
+        };
+        let raw_xp = h.xp + gain_xp;
+        let need_xp = 8 + h.level * 5;
+        let leveled = raw_xp >= need_xp;
+        let nlevel = h.level + if leveled { 1 } else { 0 };
+        let nxp = if leveled { raw_xp - need_xp } else { raw_xp };
+        let nhp2 = if leveled { min(h.max_hp, nhp + 18) } else { nhp };
+
+        // Auto-fire magic bolt at nearest enemy
+        let cd1 = h.fire_cd - dt;
+        let do_fire = cd1 <= 0.0 && scan.x < 90000.0;
+        let fire_rate = max(0.18, 0.52 - float(min(nlevel, 8)) * 0.04);
+        let ncd = if do_fire { fire_rate } else { cd1 };
+        let nslot = if do_fire { (h.fire_slot + 1) % 10 } else { h.fire_slot };
+        let alen = sqrt(scan.y * scan.y + scan.z * scan.z);
+        let avx = if alen > 0.1 { (scan.y / max(alen, 0.0001)) * 185.0 } else { 185.0 };
+        let avy = if alen > 0.1 { (scan.z / max(alen, 0.0001)) * 185.0 } else { 0.0 };
+
+        return Hero {
+            px: nx, py: ny, hp: nhp2, max_hp: h.max_hp, xp: nxp, level: nlevel,
+            orb_angle: h.orb_angle + dt * (2.6 + float(min(nlevel, 6)) * 0.2),
+            fire_cd: ncd, fire_slot: nslot, fired: do_fire,
+            aim_vx: avx, aim_vy: avy, invuln: inv2,
+            kills: h.kills + new_kills, alive: nhp2 > 0, reset: false,
+            last_t: now, seed: rng(add_wrap(h.seed, 17))
+        };
+    }
+}
+
+kernel surv.step_bolts@1 {
+    requires { field.read; field.write; }
+    input prev_bolts: Rows<Bolt>;
+    input prev_enemies: Rows<Enemy>;
+    input hero: Rows<Hero>;
+    output result: Rows<Bolt>;
+    compute {
+        let i = element();
+        let h = at(hero, 0);
+        if h.reset {
+            return Bolt { x: -50.0, y: -50.0, vx: 0.0, vy: 0.0, life: 0.0 };
+        }
+        let b = at(prev_bolts, i);
+        if h.fired && i == h.fire_slot {
+            return Bolt { x: h.px, y: h.py, vx: h.aim_vx, vy: h.aim_vy, life: 1.4 };
+        }
+        if b.life <= 0.0 {
+            return b;
+        }
+        let dt = 0.016;
+        let nx = b.x + b.vx * dt;
+        let ny = b.y + b.vy * dt;
+        let hit = loop 16 with hit_any = 0 {
+            let e = at(prev_enemies, index());
+            if e.state == 1 {
+                let dx = e.x - nx;
+                let dy = e.y - ny;
+                if dx * dx + dy * dy < 64.0 { 1 } else { hit_any }
+            } else {
+                hit_any
+            }
+        };
+        if hit != 0 || nx < 0.0 || nx > 320.0 || ny < 16.0 || ny > 180.0 {
+            return Bolt { ..b, life: 0.0 };
+        }
+        return Bolt { ..b, x: nx, y: ny, life: b.life - dt };
+    }
+}
+
+kernel surv.step_enemies@1 {
+    requires { field.read; field.write; }
+    input prev_enemies: Rows<Enemy>;
+    input prev_bolts: Rows<Bolt>;
+    input hero: Rows<Hero>;
+    output result: Rows<Enemy>;
+    compute {
+        let i = element();
+        let h = at(hero, 0);
+        let e = at(prev_enemies, i);
+        if h.reset {
+            let s = rng(add_wrap(mul_wrap(i + 1, 1337), h.seed));
+            let p = spawn_edge_pos(s);
+            let kind = i % 3;
+            return Enemy {
+                x: p.x, y: p.y, hp: if kind == 2 { 4 } else if kind == 1 { 2 } else { 1 },
+                kind: kind, state: if i < 8 { 1 } else { 0 }, flash: 0.0, seed: s
+            };
+        }
+        if !h.alive { return e; }
+        let max_active = min(16, 7 + h.level * 2);
+        if e.state == 0 || e.state == 2 {
+            if i < max_active {
+                let s = rng(add_wrap(e.seed, add_wrap(mul_wrap(i + 3, 251), h.kills * 13)));
+                let p = spawn_edge_pos(s);
+                let kind = (s >>> 4) % 3;
+                let base_hp = if kind == 2 { 4 + h.level / 2 } else if kind == 1 { 2 + h.level / 3 } else { 1 };
+                return Enemy { x: p.x, y: p.y, hp: base_hp, kind: kind, state: 1, flash: 0.0, seed: s };
+            }
+            return Enemy { ..e, state: 0 };
+        }
+
+        // Move toward hero
+        let dx = h.px - e.x;
+        let dy = h.py - e.y;
+        let d = sqrt(dx * dx + dy * dy);
+        let spd = (if e.kind == 0 { 36.0 } else if e.kind == 1 { 25.0 } else { 18.0 }) + float(min(h.level, 8)) * 1.6;
+        let dt = 0.016;
+        let nx = e.x + (dx / max(d, 0.0001)) * spd * dt;
+        let ny = e.y + (dy / max(d, 0.0001)) * spd * dt;
+
+        // Check damage from bolts
+        let bolt_dmg = loop 10 with bd = 0 {
+            let b = at(prev_bolts, index());
+            if b.life > 0.0 {
+                let bdx = b.x - nx;
+                let bdy = b.y - ny;
+                if bdx * bdx + bdy * bdy < 72.0 { bd + 1 } else { bd }
+            } else {
+                bd
+            }
+        };
+
+        // Check damage from orbiting holy orbs (2 + min(level/2, 3) orbs)
+        let n_orbs = min(5, 2 + h.level / 2);
+        let orb_r = 26.0;
+        let orb_hit = loop 5 with oh = 0 {
+            let oi = index();
+            if oi < n_orbs {
+                let ang = h.orb_angle + float(oi) * (6.2831853 / float(max(n_orbs, 1)));
+                let ox = h.px + cos(ang) * orb_r;
+                let oy = h.py + sin(ang) * orb_r;
+                let odx = ox - nx;
+                let ody = oy - ny;
+                if odx * odx + ody * ody < 81.0 { 1 } else { oh }
+            } else {
+                oh
+            }
+        };
+        let orb_dmg = if orb_hit != 0 && e.flash <= 0.0 { 1 } else { 0 };
+        let total_dmg = bolt_dmg + orb_dmg;
+        let nhp = e.hp - total_dmg;
+        if nhp <= 0 {
+            return Enemy { ..e, x: nx, y: ny, hp: 0, state: 2, flash: 0.2 };
+        }
+        // Knockback gently on hit
+        let kb = if total_dmg > 0 { -6.5 } else { 0.0 };
+        let kx = nx + (dx / max(d, 0.0001)) * kb;
+        let ky = ny + (dy / max(d, 0.0001)) * kb;
+        return Enemy {
+            ..e, x: clamp(kx, 4.0, 316.0), y: clamp(ky, 18.0, 176.0),
+            hp: nhp, flash: if total_dmg > 0 { 0.22 } else { max(0.0, e.flash - dt) }
+        };
+    }
+}
+
+kernel surv.step_gems@1 {
+    requires { field.read; field.write; }
+    input prev_gems: Rows<Gem>;
+    input enemies: Rows<Enemy>;
+    input hero: Rows<Hero>;
+    output result: Rows<Gem>;
+    compute {
+        let i = element();
+        let h = at(hero, 0);
+        if h.reset {
+            if i < 3 {
+                return Gem { x: 95.0 + float(i) * 65.0, y: 65.0 + float(i % 2) * 55.0, val: 2, active: true };
+            }
+            return Gem { x: -40.0, y: -40.0, val: 1, active: false };
+        }
+        let g = at(prev_gems, i);
+        if g.active {
+            let dx = h.px - g.x;
+            let dy = h.py - g.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 < 169.0 {
+                return Gem { ..g, active: false };
+            }
+            // Magnetic pull within 44 px
+            if d2 < 1936.0 {
+                let d = sqrt(d2);
+                return Gem { ..g, x: g.x + (dx / max(d, 0.0001)) * 1.9, y: g.y + (dy / max(d, 0.0001)) * 1.9 };
+            }
+            return g;
+        }
+        // Spawn gem if enemy `i` or `i + 12` just died
+        let e0 = at(enemies, i);
+        if e0.state == 2 {
+            return Gem { x: e0.x, y: e0.y, val: e0.kind + 2, active: true };
+        }
+        if i + 12 < 16 {
+            let e1 = at(enemies, i + 12);
+            if e1.state == 2 {
+                return Gem { x: e1.x, y: e1.y, val: e1.kind + 2, active: true };
+            }
+        }
+        return g;
+    }
+}
+
+kernel surv.draw@1 {
+    requires { field.read; field.write; }
+    input hero: Rows<Hero>;
+    input enemies: Rows<Enemy>;
+    input bolts: Rows<Bolt>;
+    input gems: Rows<Gem>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let h = at(hero, 0);
+
+        // Twilight gothic meadow background with subtle stone tiles & grass speckles
+        let tx = px / 16;
+        let ty = py / 16;
+        let th = rng(add_wrap(mul_wrap(tx, 73856093), mul_wrap(ty, 19349663)));
+        let checker = ((tx + ty) & 1) == 0;
+        let bg0 = if checker { vec3(0.08, 0.13, 0.10) } else { vec3(0.07, 0.115, 0.09) };
+        let tuft = ((px % 16 == (th & 7) + 4) && (py % 16 == ((th >>> 3) & 7) + 4));
+        let col0 = if tuft { bg0 + vec3(0.03, 0.06, 0.03) } else { bg0 };
+
+        // Subtle gothic arena border & radial aura around hero
+        let hdx = fx - h.px;
+        let hdy = fy - h.py;
+        let hd2 = hdx * hdx + hdy * hdy;
+        let aura = exp(-hd2 / 1400.0) * 0.11;
+        let col1 = col0 + vec3(0.04, 0.09, 0.14) * aura;
+
+        // Draw orbiting ring guide
+        let hd = sqrt(hd2);
+        let ring = abs(hd - 26.0) < 0.7;
+        let col2 = if ring && py >= 16 { mix(col1, vec3(0.95, 0.80, 0.30), 0.18) } else { col1 };
+
+        // Draw XP gems (emerald diamonds)
+        let col3 = loop 12 with c = col2 {
+            let g = at(gems, index());
+            if g.active {
+                let d = abs(fx - g.x) + abs(fy - g.y);
+                if d < 3.4 {
+                    if d < 1.5 { vec3(0.75, 1.0, 0.85) } else { vec3(0.15, 0.90, 0.45) }
+                } else { c }
+            } else { c }
+        };
+
+        // Draw magic bolts (cyan glowing streaks)
+        let col4 = loop 10 with c = col3 {
+            let b = at(bolts, index());
+            if b.life > 0.0 {
+                let dx = fx - b.x;
+                let dy = fy - b.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 12.0 {
+                    if d2 < 4.0 { vec3(0.92, 1.0, 1.0) } else { vec3(0.20, 0.82, 1.0) }
+                } else { c }
+            } else { c }
+        };
+
+        // Draw enemies (bat=purple wings, skeleton=ivory skull, golem=crimson brute)
+        let col5 = loop 16 with c = col4 {
+            let e = at(enemies, index());
+            if e.state == 1 {
+                let dx = fx - e.x;
+                let dy = fy - e.y;
+                let adx = abs(dx);
+                let ady = abs(dy);
+                if adx < 7.0 && ady < 7.0 {
+                    let r = if e.kind == 2 { 6.2 } else if e.kind == 1 { 4.8 } else { 4.2 };
+                    let d2 = dx * dx + dy * dy;
+                    let wing = e.kind == 0 && ady < 2.2 && adx < 6.5;
+                    if d2 < r * r || wing {
+                        let eye = (abs(adx - 1.8) < 0.9 && abs(dy + 1.0) < 0.9);
+                        if e.flash > 0.08 { vec3(1.0, 0.96, 0.92) }
+                        else if eye { vec3(1.0, 0.25, 0.20) }
+                        else if e.kind == 0 { vec3(0.62, 0.28, 0.85) }
+                        else if e.kind == 1 { vec3(0.86, 0.86, 0.80) }
+                        else { vec3(0.82, 0.22, 0.28) }
+                    } else { c }
+                } else { c }
+            } else { c }
+        };
+
+        // Draw orbiting Holy Orbs (golden fire spheres)
+        let n_orbs = min(5, 2 + h.level / 2);
+        let col6 = loop 5 with c = col5 {
+            let oi = index();
+            if oi < n_orbs {
+                let ang = h.orb_angle + float(oi) * (6.2831853 / float(max(n_orbs, 1)));
+                let ox = h.px + cos(ang) * 26.0;
+                let oy = h.py + sin(ang) * 26.0;
+                let dx = fx - ox;
+                let dy = fy - oy;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 22.0 {
+                    if d2 < 7.0 { vec3(1.0, 0.98, 0.80) } else { vec3(1.0, 0.70, 0.16) }
+                } else { c }
+            } else { c }
+        };
+
+        // Draw Hero (armored knight with sapphire cloak & golden crest)
+        let col7 = if hd2 < 32.0 {
+            let blink = h.invuln > 0.0 && (int(h.invuln * 24.0) & 1) == 0;
+            if blink { vec3(1.0, 0.45, 0.45) }
+            else if hd2 < 10.0 && hdy < 0.5 { vec3(0.98, 0.88, 0.72) }
+            else if abs(hdx) < 2.2 && abs(hdy + 1.0) < 1.2 { vec3(0.15, 0.95, 1.0) }
+            else if hd2 < 22.0 { vec3(0.24, 0.56, 0.96) }
+            else { vec3(0.95, 0.82, 0.30) }
+        } else { col6 };
+
+        // Top HUD bar (py < 15): HP bar, XP bar, Level & Kills
+        let col8 = if py < 15 {
+            let bar_bg = vec3(0.05, 0.06, 0.09);
+            // HP bar: x in [8..88], y in [4..10]
+            let in_hp = px >= 8 && px < 88 && py >= 4 && py < 10;
+            let hp_fill = px - 8 < (h.hp * 80) / max(h.max_hp, 1);
+            // XP bar: x in [96..206], y in [4..10]
+            let need_xp = 8 + h.level * 5;
+            let in_xp = px >= 96 && px < 206 && py >= 4 && py < 10;
+            let xp_fill = px - 96 < (h.xp * 110) / max(need_xp, 1);
+            // Level & kills digits
+            let lv_px = draw_num(px, py, 218, 5, h.level, 2);
+            let kl_px = draw_num(px, py, 276, 5, h.kills, 4);
+            if py == 14 { vec3(0.28, 0.34, 0.44) }
+            else if in_hp { if hp_fill { vec3(0.92, 0.22, 0.28) } else { vec3(0.25, 0.10, 0.12) } }
+            else if in_xp { if xp_fill { vec3(0.20, 0.85, 0.98) } else { vec3(0.10, 0.20, 0.26) } }
+            else if lv_px { vec3(1.0, 0.86, 0.30) }
+            else if kl_px { vec3(0.95, 0.96, 0.98) }
+            else { bar_bg }
+        } else { col7 };
+
+        // Game Over banner overlay
+        let col9 = if !h.alive && px >= 92 && px < 228 && py >= 74 && py < 106 {
+            let border = px == 92 || px == 227 || py == 74 || py == 105;
+            let num_px = draw_num(px, py, 146, 88, h.kills, 4);
+            if border { vec3(0.98, 0.30, 0.32) }
+            else if num_px { vec3(1.0, 0.86, 0.32) }
+            else { vec3(0.10, 0.04, 0.06) }
+        } else { col8 };
+
+        return vec4(col9.x, col9.y, col9.z, 1.0);
+    }
+}

@@ -1,0 +1,25 @@
+// 25 OutRun Synthwave Racer — Pseudo-3D Sunset Highway (A/D or Left/Right steer, W/Up boost, R restart)
+use "kernels/";
+
+node init_state: racer.init_state@1 { domain = 1; }
+node init_cars: racer.init_cars@1 { domain = 5; }
+
+node state: racer.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_cars <~ cars.result from init_cars.result;
+}
+
+node cars: racer.step_cars@1 {
+    domain = 5;
+    prev_cars <~ cars.result from init_cars.result;
+    state <- state.result;
+}
+
+node render: racer.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    cars <- cars.result;
+}
+
+output result <- render.result;

@@ -1,0 +1,16 @@
+// 29 Stardew Fishing Bar — Cozy Lakeside Catcher (Hold Space/Up/Click to raise green bar, R reset)
+use "kernels/";
+
+node init_state: fish.init_state@1 { domain = 1; }
+
+node state: fish.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+}
+
+node render: fish.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+}
+
+output result <- render.result;

@@ -1,0 +1,284 @@
+// 28 Gomoku 5-in-a-Row: Warm Japanese hinoki wood board (11x11) vs smart heuristic White AI.
+
+struct Meta {
+    px: Int;        // player stone placed this tick (-1 none)
+    py: Int;
+    ax: Int;        // AI stone placed this tick (-1 none)
+    ay: Int;
+    last_x: Int;
+    last_y: Int;
+    winner: Int;    // 0=playing, 1=black(player), 2=white(AI), 3=draw
+    moves: Int;
+    prev_down: Bool;
+    reset: Bool;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+fn cell_with_move(board: Grid<Int>, x: Int, y: Int, mx: Int, my: Int, mv: Int) -> Int {
+    if x < 0 || x >= 11 || y < 0 || y >= 11 { return -1; }
+    if x == mx && y == my { return mv; }
+    return at(board, vec2(float(x), float(y)));
+}
+
+// Count contiguous stones of `who` in direction (dx, dy) starting from (x+dx, y+dy)
+fn count_ray(board: Grid<Int>, x: Int, y: Int, dx: Int, dy: Int, who: Int, mx: Int, my: Int, mv: Int) -> Int {
+    let res = loop 4 with acc = ivec2(0, 1) {
+        // acc.x = count, acc.y = still_matching (1/0)
+        let k = index() + 1;
+        if acc.y != 0 {
+            let v = cell_with_move(board, x + dx * k, y + dy * k, mx, my, mv);
+            if v == who { ivec2(acc.x + 1, 1) } else { ivec2(acc.x, 0) }
+        } else { acc }
+    };
+    return res.x;
+}
+
+fn max_line(board: Grid<Int>, x: Int, y: Int, who: Int, mx: Int, my: Int, mv: Int) -> Int {
+    let l0 = 1 + count_ray(board, x, y, 1, 0, who, mx, my, mv) + count_ray(board, x, y, -1, 0, who, mx, my, mv);
+    let l1 = 1 + count_ray(board, x, y, 0, 1, who, mx, my, mv) + count_ray(board, x, y, 0, -1, who, mx, my, mv);
+    let l2 = 1 + count_ray(board, x, y, 1, 1, who, mx, my, mv) + count_ray(board, x, y, -1, -1, who, mx, my, mv);
+    let l3 = 1 + count_ray(board, x, y, 1, -1, who, mx, my, mv) + count_ray(board, x, y, -1, 1, who, mx, my, mv);
+    return max(max(l0, l1), max(l2, l3));
+}
+
+fn score_line_len(len: Int, is_ai: Bool) -> Int {
+    if len >= 5 { return if is_ai { 100000 } else { 85000 }; }
+    if len == 4 { return if is_ai { 12000 } else { 9500 }; }
+    if len == 3 { return if is_ai { 1400 } else { 1100 }; }
+    if len == 2 { return if is_ai { 180 } else { 130 }; }
+    return 10;
+}
+
+kernel gomoku.init_board@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        // Start with classic 2 opening stones near tengen so the board looks immediately alive
+        if x == 5 && y == 5 { return 1; }
+        if x == 6 && y == 5 { return 2; }
+        return 0;
+    }
+}
+
+kernel gomoku.init_meta@1 {
+    requires { field.write; }
+    output result: Rows<Meta>;
+    compute {
+        return Meta {
+            px: -1, py: -1, ax: -1, ay: -1, last_x: 6, last_y: 5,
+            winner: 0, moves: 2, prev_down: false, reset: true, seed: 28028
+        };
+    }
+}
+
+kernel gomoku.step_meta@1 {
+    requires { field.read; field.write; input.read; }
+    input prev_meta: Rows<Meta>;
+    input prev_board: Grid<Int>;
+    output result: Rows<Meta>;
+    compute {
+        let m = at(prev_meta, 0);
+        let down = pointer_down();
+        let clicked = down && !m.prev_down;
+        if key(82) || (m.winner != 0 && (clicked || key(32))) {
+            return Meta {
+                px: -1, py: -1, ax: -1, ay: -1, last_x: 6, last_y: 5,
+                winner: 0, moves: 2, prev_down: down, reset: true, seed: rng(add_wrap(m.seed, 37))
+            };
+        }
+        if !clicked || m.winner != 0 {
+            return Meta { ..m, px: -1, py: -1, ax: -1, ay: -1, prev_down: down, reset: false };
+        }
+
+        // Board grid centered: 11x11 intersections spaced 14px, origin (90, 20)
+        let ptr = pointer();
+        let gx = int(floor((ptr.x - 90.0) / 14.0 + 0.5));
+        let gy = int(floor((ptr.y - 20.0) / 14.0 + 0.5));
+        if gx < 0 || gx >= 11 || gy < 0 || gy >= 11 {
+            return Meta { ..m, px: -1, py: -1, ax: -1, ay: -1, prev_down: down, reset: false };
+        }
+        if at(prev_board, vec2(float(gx), float(gy))) != 0 {
+            return Meta { ..m, px: -1, py: -1, ax: -1, ay: -1, prev_down: down, reset: false };
+        }
+
+        // Check if player's move wins immediately
+        let plen = max_line(prev_board, gx, gy, 1, gx, gy, 1);
+        if plen >= 5 {
+            return Meta {
+                px: gx, py: gy, ax: -1, ay: -1, last_x: gx, last_y: gy,
+                winner: 1, moves: m.moves + 1, prev_down: down, reset: false, seed: m.seed
+            };
+        }
+        if m.moves + 1 >= 121 {
+            return Meta {
+                px: gx, py: gy, ax: -1, ay: -1, last_x: gx, last_y: gy,
+                winner: 3, moves: m.moves + 1, prev_down: down, reset: false, seed: m.seed
+            };
+        }
+
+        // Tactical White AI scans all 121 intersections for highest offensive/defensive value
+        let best = loop 121 with acc = ivec3(-1, -1, -1) {
+            // acc: (best_score, best_x, best_y)
+            let idx = index();
+            let cx = idx % 11;
+            let cy = idx / 11;
+            let occupied = (cx == gx && cy == gy) || at(prev_board, vec2(float(cx), float(cy))) != 0;
+            if !occupied {
+                let ai_l = max_line(prev_board, cx, cy, 2, gx, gy, 1);
+                let pl_l = max_line(prev_board, cx, cy, 1, gx, gy, 1);
+                let center_b = 20 - abs(cx - 5) - abs(cy - 5);
+                let tie = rng(add_wrap(m.seed, mul_wrap(idx + 1, 73))) & 7;
+                let sc = score_line_len(ai_l, true) + score_line_len(pl_l, false) + center_b + tie;
+                if sc > acc.x { ivec3(sc, cx, cy) } else { acc }
+            } else { acc }
+        };
+
+        let ax = best.y;
+        let ay = best.z;
+        let ai_win = ax >= 0 && max_line(prev_board, ax, ay, 2, gx, gy, 1) >= 5;
+        let nwin = if ai_win { 2 } else if m.moves + 2 >= 121 { 3 } else { 0 };
+
+        return Meta {
+            px: gx, py: gy, ax: ax, ay: ay,
+            last_x: if ax >= 0 { ax } else { gx },
+            last_y: if ay >= 0 { ay } else { gy },
+            winner: nwin, moves: m.moves + (if ax >= 0 { 2 } else { 1 }),
+            prev_down: down, reset: false, seed: rng(add_wrap(m.seed, 19))
+        };
+    }
+}
+
+kernel gomoku.step_board@1 {
+    requires { field.read; field.write; }
+    input prev_board: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        let m = at(meta, 0);
+        if m.reset {
+            if x == 5 && y == 5 { return 1; }
+            if x == 6 && y == 5 { return 2; }
+            return 0;
+        }
+        if x == m.px && y == m.py { return 1; }
+        if x == m.ax && y == m.ay { return 2; }
+        return at(prev_board, vec2(float(x), float(y)));
+    }
+}
+
+kernel gomoku.draw@1 {
+    requires { field.read; field.write; input.read; }
+    input board: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let m = at(meta, 0);
+        let ptr = pointer();
+
+        // Warm tatami room surround + Japanese hinoki wood goban (x in [78..242], y in [8..172])
+        let in_board = px >= 78 && px <= 242 && py >= 8 && py <= 172;
+        let grain = sin(fy * 0.25 + sin(fx * 0.05) * 2.0) * 0.028;
+        let bg = if in_board {
+            let rim = px <= 80 || px >= 240 || py <= 10 || py >= 170;
+            if rim { vec3(0.56, 0.36, 0.18) }
+            else { vec3(0.84 + grain, 0.68 + grain * 0.8, 0.40 + grain * 0.5) }
+        } else {
+            let weave = (((px / 4) + (py / 8)) & 1) == 0;
+            if weave { vec3(0.14, 0.16, 0.14) } else { vec3(0.12, 0.14, 0.12) }
+        };
+
+        // Nearest 11x11 intersection at origin (90, 20), step 14
+        let gx = clamp(int(floor((fx - 90.0) / 14.0 + 0.5)), 0, 10);
+        let gy = clamp(int(floor((fy - 20.0) / 14.0 + 0.5)), 0, 10);
+        let ix = 90.0 + float(gx) * 14.0;
+        let iy = 20.0 + float(gy) * 14.0;
+        let in_lines = fx >= 89.5 && fx <= 230.5 && fy >= 19.5 && fy <= 160.5;
+        let on_line = in_lines && (abs(fx - ix) < 0.65 || abs(fy - iy) < 0.65);
+        let is_star = (gx == 5 && gy == 5) || ((gx == 2 || gx == 8) && (gy == 2 || gy == 8));
+        let d_int = length(vec2(fx - ix, fy - iy));
+        let col1 = if is_star && d_int < 2.2 { vec3(0.18, 0.12, 0.06) }
+            else if on_line { vec3(0.24, 0.16, 0.08) }
+            else { bg };
+
+        // Hover cursor ghost stone preview
+        let hgx = int(floor((ptr.x - 90.0) / 14.0 + 0.5));
+        let hgy = int(floor((ptr.y - 20.0) / 14.0 + 0.5));
+        let hover_here = m.winner == 0 && gx == hgx && gy == hgy && hgx >= 0 && hgx < 11 && hgy >= 0 && hgy < 11;
+
+        // Stones (1 = glossy black, 2 = ivory white) + gold last-move marker
+        let st = at(board, vec2(float(gx), float(gy)));
+        let d_shad = length(vec2(fx - (ix + 1.1), fy - (iy + 1.3)));
+        let is_last = gx == m.last_x && gy == m.last_y;
+        let col2 = if st == 1 {
+            if d_int < 5.7 {
+                let spec = length(vec2(fx - (ix - 1.8), fy - (iy - 1.8))) < 1.5;
+                if is_last && d_int < 1.6 { vec3(1.0, 0.84, 0.24) }
+                else if spec { vec3(0.45, 0.48, 0.54) }
+                else { vec3(0.08, 0.09, 0.11) }
+            } else if d_shad < 5.7 { col1 * 0.7 } else { col1 }
+        } else if st == 2 {
+            if d_int < 5.7 {
+                let spec = length(vec2(fx - (ix - 1.8), fy - (iy - 1.8))) < 1.6;
+                if is_last && d_int < 1.6 { vec3(0.95, 0.26, 0.22) }
+                else if spec { vec3(1.0, 1.0, 1.0) }
+                else { vec3(0.92, 0.90, 0.86) }
+            } else if d_shad < 5.7 { col1 * 0.7 } else { col1 }
+        } else if hover_here && d_int < 5.5 && d_int > 4.0 {
+            vec3(0.12, 0.12, 0.16)
+        } else { col1 };
+
+        // Left & Right wooden bowl side HUD (move count & stone turn emblem)
+        let mv_px = draw_num(px, py, 24, 84, m.moves, 3);
+        let black_bowl = length(vec2(fx - 38.0, fy - 48.0)) < 16.0;
+        let white_bowl = length(vec2(fx - 282.0, fy - 48.0)) < 16.0;
+        let col3 = if mv_px { vec3(0.96, 0.86, 0.45) }
+            else if black_bowl { if length(vec2(fx - 34.0, fy - 44.0)) < 4.0 { vec3(0.35, 0.38, 0.44) } else { vec3(0.08, 0.09, 0.11) } }
+            else if white_bowl { if length(vec2(fx - 278.0, fy - 44.0)) < 4.0 { vec3(1.0, 1.0, 1.0) } else { vec3(0.90, 0.88, 0.84) } }
+            else { col2 };
+
+        // Winner overlay banner
+        let col4 = if m.winner != 0 && px >= 104 && px < 216 && py >= 76 && py < 104 {
+            let border = px == 104 || px == 215 || py == 76 || py == 103;
+            let badge = length(vec2(fx - 160.0, fy - 90.0)) < 8.0;
+            if border { vec3(1.0, 0.84, 0.28) }
+            else if badge { if m.winner == 1 { vec3(0.10, 0.11, 0.14) } else { vec3(0.96, 0.95, 0.92) } }
+            else { vec3(0.16, 0.12, 0.08) }
+        } else { col3 };
+
+        return vec4(col4.x, col4.y, col4.z, 1.0);
+    }
+}

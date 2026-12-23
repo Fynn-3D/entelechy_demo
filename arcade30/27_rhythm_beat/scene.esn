@@ -1,0 +1,25 @@
+// 27 Neon Rhythm Beat — 4-Lane Music Tapper (D/F/J/K or 1/2/3/4 or Click lanes, R restart)
+use "kernels/";
+
+node init_state: beat.init_state@1 { domain = 1; }
+node init_notes: beat.init_notes@1 { domain = 16; }
+
+node state: beat.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_notes <~ notes.result from init_notes.result;
+}
+
+node notes: beat.step_notes@1 {
+    domain = 16;
+    prev_notes <~ notes.result from init_notes.result;
+    state <- state.result;
+}
+
+node render: beat.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    notes <- notes.result;
+}
+
+output result <- render.result;

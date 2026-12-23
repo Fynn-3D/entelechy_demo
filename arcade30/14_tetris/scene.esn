@@ -1,0 +1,20 @@
+// 14 Tetris Block Fall — Classic 10x18 Tetromino Well (A/D move, W/Space rotate, S drop, R restart)
+use "kernels/";
+node init_well: tet.init_well@1 { domain = vec2(10, 18); }
+node init_state: tet.init_state@1 { domain = 1; }
+node state: tet.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_well <~ well.result from init_well.result;
+}
+node well: tet.step_well@1 {
+    domain = vec2(10, 18);
+    prev_well <~ well.result from init_well.result;
+    next_state <- state.result;
+}
+node render: tet.draw@1 {
+    domain = vec2(320, 180);
+    well <- well.result;
+    state <- state.result;
+}
+output result <- render.result;

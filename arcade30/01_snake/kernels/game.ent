@@ -1,0 +1,245 @@
+// 01 Snake: Stateful Grid<Int> body age + Rows<Meta> head/food/dir/score.
+
+struct Meta {
+    hx: Int; hy: Int;
+    dx: Int; dy: Int;
+    fx: Int; fy: Int;
+    len: Int;
+    score: Int;
+    alive: Bool;
+    tick: Int;
+    last_t: Float;
+    accum: Float;
+    stepped: Bool;
+    ate: Bool;
+    restarted: Bool;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 }
+        else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 }
+        else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+kernel snake.init_board@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        if y == 7 && x == 10 { return 3; }
+        if y == 7 && x == 9 { return 2; }
+        if y == 7 && x == 8 { return 1; }
+        return 0;
+    }
+}
+
+kernel snake.init_meta@1 {
+    requires { field.write; }
+    output result: Rows<Meta>;
+    compute {
+        return Meta {
+            hx: 10, hy: 7, dx: 1, dy: 0,
+            fx: 17, fy: 7, len: 3, score: 0,
+            alive: true, tick: 0, last_t: 0.0, accum: 0.0,
+            stepped: false, ate: false, restarted: true, seed: 1337,
+        };
+    }
+}
+
+kernel snake.step_meta@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_meta: Rows<Meta>;
+    input prev_board: Grid<Int>;
+    output result: Rows<Meta>;
+    compute {
+        let m = at(prev_meta, 0);
+        let now = time();
+        let dt_s = if m.last_t <= 0.0 { 0.016 } else { clamp(now - m.last_t, 0.0, 0.05) };
+        let restart = key(82) || (!m.alive && (key(32) || pointer_down()));
+        if restart {
+            return Meta {
+                hx: 10, hy: 7, dx: 1, dy: 0,
+                fx: 17, fy: 7, len: 3, score: 0,
+                alive: true, tick: 0, last_t: now, accum: 0.0,
+                stepped: false, ate: false, restarted: true, seed: rng(m.seed + 7919),
+            };
+        }
+        // Steering: WASD + Arrows + click relative to snake head!
+        let left = key(37) || key(65);
+        let right = key(39) || key(68);
+        let up = key(38) || key(87);
+        let down = key(40) || key(83);
+        let mut_dx = if left && m.dx != 1 { -1 }
+            else if right && m.dx != -1 { 1 }
+            else if (up && m.dy != 1) || (down && m.dy != -1) { 0 }
+            else { m.dx };
+        let mut_dy = if (left && m.dx != 1) || (right && m.dx != -1) { 0 }
+            else if up && m.dy != 1 { -1 }
+            else if down && m.dy != -1 { 1 }
+            else { m.dy };
+
+        // Optional pointer steering when clicking inside arena.
+        let p = pointer();
+        let px_cell = int(floor((p.x - 16.0) / 12.0));
+        let py_cell = int(floor((p.y - 12.0) / 12.0));
+        let pdx = px_cell - m.hx;
+        let pdy = py_cell - m.hy;
+        let use_p = pointer_down() && !left && !right && !up && !down && (abs(pdx) + abs(pdy) > 0);
+        let ndx = if !use_p { mut_dx }
+            else if abs(pdx) >= abs(pdy) {
+                if pdx > 0 && m.dx != -1 { 1 } else if pdx < 0 && m.dx != 1 { -1 } else { mut_dx }
+            } else {
+                if (pdy > 0 && m.dy != -1) || (pdy < 0 && m.dy != 1) { 0 } else { mut_dx }
+            };
+        let ndy = if !use_p { mut_dy }
+            else if abs(pdy) > abs(pdx) {
+                if pdy > 0 && m.dy != -1 { 1 } else if pdy < 0 && m.dy != 1 { -1 } else { mut_dy }
+            } else {
+                if (pdx > 0 && m.dx != -1) || (pdx < 0 && m.dx != 1) { 0 } else { mut_dy }
+            };
+
+        if !m.alive {
+            return Meta { ..m, last_t: now, stepped: false, ate: false, restarted: false };
+        }
+        let interval = max(0.065, 0.145 - float(m.score) * 0.0025);
+        let acc = m.accum + dt_s;
+        if acc < interval {
+            return Meta { ..m, dx: ndx, dy: ndy, last_t: now, accum: acc, stepped: false, ate: false, restarted: false };
+        }
+        let nx = m.hx + ndx;
+        let ny = m.hy + ndy;
+        let hit_wall = nx < 0 || nx >= 24 || ny < 0 || ny >= 14;
+        let cell_v = if hit_wall { 99 } else { at(prev_board, vec2(float(nx), float(ny))) };
+        let hit_self = cell_v > 1;
+        if hit_wall || hit_self {
+            return Meta { ..m, dx: ndx, dy: ndy, alive: false, last_t: now, accum: 0.0, stepped: false, ate: false, restarted: false };
+        }
+        let ate = nx == m.fx && ny == m.fy;
+        let nlen = if ate { m.len + 1 } else { m.len };
+        let nscore = if ate { m.score + 10 } else { m.score };
+        let s1 = rng(m.seed + m.tick * 31 + nx * 7 + ny * 13 + 17);
+        let s2 = rng(s1 + 97);
+        let nfx = if ate { s1 % 24 } else { m.fx };
+        let nfy = if ate { s2 % 14 } else { m.fy };
+        return Meta {
+            hx: nx, hy: ny, dx: ndx, dy: ndy,
+            fx: nfx, fy: nfy, len: nlen, score: nscore,
+            alive: true, tick: m.tick + 1, last_t: now, accum: acc - interval,
+            stepped: true, ate: ate, restarted: false, seed: s2,
+        };
+    }
+}
+
+kernel snake.step_board@1 {
+    requires { field.read; field.write; }
+    input prev_board: Grid<Int>;
+    input prev_meta: Rows<Meta>;
+    input next_meta: Rows<Meta>;
+    output result: Grid<Int>;
+    compute {
+        let nm = at(next_meta, 0);
+        let x = int(coord().x);
+        let y = int(coord().y);
+        if nm.restarted {
+            if y == 7 && x == 10 { return 3; }
+            if y == 7 && x == 9 { return 2; }
+            if y == 7 && x == 8 { return 1; }
+            return 0;
+        }
+        let v = sample(prev_board);
+        if !nm.stepped { return v; }
+        if x == nm.hx && y == nm.hy { return nm.len; }
+        if v <= 0 { return 0; }
+        return if nm.ate { v } else { v - 1 };
+    }
+}
+
+kernel snake.draw@1 {
+    requires { field.read; field.write; time.read; }
+    input board: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let m = at(meta, 0);
+
+        // Top HUD bar (0..12)
+        if py < 12 {
+            let hud_bg = vec3(0.04, 0.08, 0.07);
+            if draw_num(px, py, 290, 3, m.score) { return vec4(0.35, 1.0, 0.62, 1.0); }
+            if py == 11 { return vec4(0.14, 0.48, 0.32, 1.0); }
+            // Title pills "SNAKE"
+            let pulse = 0.7 + 0.3 * sin(time() * 4.0);
+            if px >= 16 && px < 22 && py >= 3 && py < 9 { return vec4(0.25 * pulse, 0.95 * pulse, 0.55 * pulse, 1.0); }
+            return vec4(hud_bg, 1.0);
+        }
+
+        // Playfield centered: x in 16..304 (24 * 12 = 288), y in 12..180 (14 * 12 = 168)
+        let gx = (px - 16) / 12;
+        let gy = (py - 12) / 12;
+        if px < 16 || px >= 304 || gy < 0 || gy >= 14 {
+            return vec4(0.03, 0.06, 0.05, 1.0);
+        }
+        let lx = (px - 16) % 12;
+        let ly = (py - 12) % 12;
+        let checker = if (gx + gy) % 2 == 0 { vec3(0.05, 0.10, 0.08) } else { vec3(0.065, 0.125, 0.10) };
+
+        // Food apple with pulsing stem
+        if gx == m.fx && gy == m.fy {
+            let d = length(vec2(float(lx) - 5.5, float(ly) - 6.0));
+            if lx == 6 && ly >= 1 && ly <= 2 { return vec4(0.35, 0.95, 0.35, 1.0); }
+            if d < 4.2 {
+                let spec = lx == 4 && ly == 4;
+                return vec4(if spec { vec3(1.0, 0.92, 0.85) } else { vec3(0.98, 0.22, 0.28) }, 1.0);
+            }
+        }
+
+        let cell = at(board, vec2(float(gx), float(gy)));
+        if cell > 0 {
+            let is_head = gx == m.hx && gy == m.hy;
+            let margin = if is_head { 1 } else { 2 };
+            if lx >= margin && lx < 12 - margin && ly >= margin && ly < 12 - margin {
+                if is_head {
+                    let eye = (lx == 4 || lx == 7) && ly == 4;
+                    if eye { return vec4(0.05, 0.08, 0.06, 1.0); }
+                    return vec4(if m.alive { vec3(0.45, 1.0, 0.65) } else { vec3(1.0, 0.35, 0.35) }, 1.0);
+                }
+                let t = saturate(float(cell) / max(float(m.len), 1.0));
+                let col = mix(vec3(0.10, 0.52, 0.32), vec3(0.24, 0.88, 0.50), t);
+                return vec4(if m.alive { col } else { col * vec3(1.0, 0.4, 0.4) }, 1.0);
+            }
+        }
+
+        // Game Over red border flash
+        if !m.alive && (px < 20 || px >= 300 || py < 16 || py >= 176) {
+            return vec4(0.95, 0.22, 0.25, 1.0);
+        }
+        return vec4(checker, 1.0);
+    }
+}

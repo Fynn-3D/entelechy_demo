@@ -1,0 +1,16 @@
+// 30 Geometry Dash Pulse — Neon Rhythm Jumper (Space/Up/W/Click jump, R reset)
+use "kernels/";
+
+node init_state: gdash.init_state@1 { domain = 1; }
+
+node state: gdash.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+}
+
+node render: gdash.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+}
+
+output result <- render.result;

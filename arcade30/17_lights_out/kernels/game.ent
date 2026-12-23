@@ -1,0 +1,135 @@
+// 17 Lights Out: Guaranteed-solvable 5x5 toggle-cross puzzle with advancing levels & move counter.
+
+struct Meta {
+    cx: Int; cy: Int;
+    level: Int; moves: Int;
+    reset: Bool;
+    prev_down: Bool;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+// Guaranteed solvable board: apply (level + 2) deterministic cross-toggles from all-off!
+fn puzzle_cell(x: Int, y: Int, level: Int) -> Int {
+    let presses = min(level + 2, 9);
+    return loop 9 with v = 0 {
+        if index() >= presses { v }
+        else {
+            let px = (index() * 3 + level * 2 + 1) % 5;
+            let py = (index() * 2 + level + 2) % 5;
+            let hit = abs(x - px) + abs(y - py) <= 1;
+            if hit { 1 - v } else { v }
+        }
+    };
+}
+
+kernel lo.init_board@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute { return puzzle_cell(int(coord().x), int(coord().y), 1); }
+}
+
+kernel lo.init_meta@1 {
+    requires { field.write; }
+    output result: Rows<Meta>;
+    compute { return Meta { cx: -1, cy: -1, level: 1, moves: 0, reset: true, prev_down: false }; }
+}
+
+kernel lo.step_meta@1 {
+    requires { field.read; field.write; input.read; }
+    input prev_meta: Rows<Meta>;
+    input prev_board: Grid<Int>;
+    output result: Rows<Meta>;
+    compute {
+        let m = at(prev_meta, 0);
+        let down = pointer_down();
+        let edge = down && !m.prev_down;
+        if key(82) {
+            return Meta { cx: -1, cy: -1, level: 1, moves: 0, reset: true, prev_down: down };
+        }
+        let lit = loop 25 with sum = 0 {
+            sum + at(prev_board, vec2(float(index() % 5), float(index() / 5)))
+        };
+        if lit == 0 && !m.reset {
+            return Meta { cx: -1, cy: -1, level: m.level + 1, moves: 0, reset: true, prev_down: down };
+        }
+        let p = pointer();
+        let gx = int(floor((p.x - 90.0) / 28.0));
+        let gy = int(floor((p.y - 20.0) / 28.0));
+        if edge && gx >= 0 && gx < 5 && gy >= 0 && gy < 5 {
+            return Meta { cx: gx, cy: gy, level: m.level, moves: m.moves + 1, reset: false, prev_down: down };
+        }
+        return Meta { ..m, cx: -1, cy: -1, reset: false, prev_down: down };
+    }
+}
+
+kernel lo.step_board@1 {
+    requires { field.read; field.write; }
+    input prev_board: Grid<Int>;
+    input next_meta: Rows<Meta>;
+    output result: Grid<Int>;
+    compute {
+        let m = at(next_meta, 0);
+        let x = int(coord().x);
+        let y = int(coord().y);
+        if m.reset { return puzzle_cell(x, y, m.level); }
+        let v = sample(prev_board);
+        if m.cx >= 0 && (abs(x - m.cx) + abs(y - m.cy) <= 1) { return 1 - v; }
+        return v;
+    }
+}
+
+kernel lo.draw@1 {
+    requires { field.read; field.write; }
+    input board: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let m = at(meta, 0);
+
+        let bg = vec3(0.05, 0.06, 0.09);
+        if draw_num(px, py, 250, 24, m.level) { return vec4(1.0, 0.84, 0.28, 1.0); }
+        if draw_num(px, py, 250, 44, m.moves) { return vec4(0.55, 0.82, 0.95, 1.0); }
+
+        // 5x5 matrix at x=90..230 (140px), y=20..160 (140px), cell=28px
+        let gx = (px - 90) / 28;
+        let gy = (py - 20) / 28;
+        if px >= 90 && px < 230 && py >= 20 && py < 160 && gx >= 0 && gx < 5 && gy >= 0 && gy < 5 {
+            let lx = (px - 90) % 28;
+            let ly = (py - 20) % 28;
+            if lx >= 2 && lx < 26 && ly >= 2 && ly < 26 {
+                let on = at(board, vec2(float(gx), float(gy))) > 0;
+                let d = length(vec2(float(lx) - 13.5, float(ly) - 13.5));
+                if on {
+                    let c = mix(vec3(1.0, 0.95, 0.58), vec3(0.92, 0.64, 0.14), saturate(d / 14.0));
+                    return vec4(c, 1.0);
+                }
+                return vec4(vec3(0.11, 0.14, 0.20) + if lx == 2 || ly == 2 { vec3(0.04, 0.05, 0.07) } else { vec3(0.0, 0.0, 0.0) }, 1.0);
+            }
+            return vec4(0.03, 0.04, 0.06, 1.0);
+        }
+        return vec4(bg, 1.0);
+    }
+}

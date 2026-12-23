@@ -1,0 +1,285 @@
+// 27 Neon Rhythm Beat: 4-lane concert tapper with D/F/J/K (or 1/2/3/4 or click), combos & EQ bars.
+
+struct State {
+    score: Int;
+    combo: Int;
+    max_combo: Int;
+    judge: Int;       // 0=none, 1=perfect, 2=good, 3=miss
+    judge_t: Float;
+    prev_mask: Int;
+    press_mask: Int;  // newly pressed lanes this tick (bits 0..3)
+    held_mask: Int;   // currently held lanes (bits 0..3)
+    hit_note0: Int;   // note index hit on lane 0 (or -1)
+    hit_note1: Int;
+    hit_note2: Int;
+    hit_note3: Int;
+    beat_t: Float;
+    spawn_cd: Float;
+    spawn_slot: Int;
+    spawn_lane: Int;
+    spawn_now: Bool;
+    reset: Bool;
+    last_t: Float;
+    seed: Int;
+}
+
+struct Note {
+    lane: Int;        // 0..3
+    y: Float;         // 0.0 (top) .. 180.0 (bottom), hit line at 148.0
+    active: Bool;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 4 { 10000 } else if shift == 3 { 1000 } else if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+fn lane_color(l: Int) -> Vec3 {
+    if l == 0 { return vec3(0.18, 0.92, 1.0); }
+    if l == 1 { return vec3(1.0, 0.26, 0.72); }
+    if l == 2 { return vec3(1.0, 0.86, 0.20); }
+    return vec3(0.24, 0.96, 0.54);
+}
+
+// Find closest active note in a given lane within hit window [124..170]
+fn find_hit_in_lane(notes: Rows<Note>, lane: Int) -> IVec2 {
+    // returns ivec2(note_idx_or_neg1, min_abs_err_int)
+    return loop 16 with best = ivec2(-1, 999) {
+        let i = index();
+        let n = at(notes, i);
+        if n.active && n.lane == lane {
+            let err = int(abs(n.y - 148.0));
+            if err < 22 && err < best.y { ivec2(i, err) } else { best }
+        } else { best }
+    };
+}
+
+kernel beat.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            score: 0, combo: 0, max_combo: 0, judge: 0, judge_t: 0.0,
+            prev_mask: 0, press_mask: 0, held_mask: 0,
+            hit_note0: -1, hit_note1: -1, hit_note2: -1, hit_note3: -1,
+            beat_t: 0.0, spawn_cd: 0.22, spawn_slot: 6, spawn_lane: 0, spawn_now: false,
+            reset: true, last_t: 0.0, seed: 27027
+        };
+    }
+}
+
+kernel beat.init_notes@1 {
+    requires { field.write; }
+    output result: Rows<Note>;
+    compute {
+        let i = element();
+        if i < 6 {
+            return Note { lane: (i * 3 + 1) % 4, y: 18.0 + float(i) * 22.0, active: true };
+        }
+        return Note { lane: 0, y: -20.0, active: false };
+    }
+}
+
+kernel beat.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    input prev_notes: Rows<Note>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let ptr = pointer();
+        let p_lane = if pointer_down() && ptr.x >= 88.0 && ptr.x < 232.0 {
+            clamp(int((ptr.x - 88.0) / 36.0), 0, 3)
+        } else { -1 };
+        let l0 = key(68) || key(49) || p_lane == 0;
+        let l1 = key(70) || key(50) || p_lane == 1;
+        let l2 = key(74) || key(51) || p_lane == 2;
+        let l3 = key(75) || key(52) || p_lane == 3;
+        let held = int(l0) | (int(l1) << 1) | (int(l2) << 2) | (int(l3) << 3);
+
+        if key(82) {
+            return State {
+                score: 0, combo: 0, max_combo: 0, judge: 0, judge_t: 0.0,
+                prev_mask: held, press_mask: 0, held_mask: held,
+                hit_note0: -1, hit_note1: -1, hit_note2: -1, hit_note3: -1,
+                beat_t: 0.0, spawn_cd: 0.22, spawn_slot: 6, spawn_lane: 0, spawn_now: false,
+                reset: true, last_t: now, seed: rng(add_wrap(s.seed, 41))
+            };
+        }
+
+        let edge = held & (held ^ s.prev_mask);
+        let h0 = if (edge & 1) != 0 { find_hit_in_lane(prev_notes, 0) } else { ivec2(-1, 999) };
+        let h1 = if (edge & 2) != 0 { find_hit_in_lane(prev_notes, 1) } else { ivec2(-1, 999) };
+        let h2 = if (edge & 4) != 0 { find_hit_in_lane(prev_notes, 2) } else { ivec2(-1, 999) };
+        let h3 = if (edge & 8) != 0 { find_hit_in_lane(prev_notes, 3) } else { ivec2(-1, 999) };
+
+        let hits = int(h0.x >= 0) + int(h1.x >= 0) + int(h2.x >= 0) + int(h3.x >= 0);
+        let best_err = min(min(h0.y, h1.y), min(h2.y, h3.y));
+
+        // Count notes that slipped past y > 170 as misses
+        let missed = loop 16 with m = 0 {
+            let n = at(prev_notes, index());
+            if n.active && n.y > 168.0 { m + 1 } else { m }
+        };
+
+        let ncombo = if missed > 0 { 0 } else { s.combo + hits };
+        let mult = 1 + min(ncombo / 10, 4);
+        let pts = if hits > 0 { hits * (if best_err <= 8 { 100 } else { 50 }) * mult } else { 0 };
+        let njudge = if hits > 0 { if best_err <= 8 { 1 } else { 2 } }
+            else if missed > 0 { 3 }
+            else { s.judge };
+        let njt = if hits > 0 || missed > 0 { 0.45 } else { max(0.0, s.judge_t - dt) };
+
+        // Spawn rhythmic notes on a steady beat
+        let cd1 = s.spawn_cd - dt;
+        let do_spawn = cd1 <= 0.0;
+        let ns = rng(add_wrap(s.seed, 31));
+        let next_lane = if ((ns >>> 2) & 3) == s.spawn_lane { (s.spawn_lane + 1) % 4 } else { (ns >>> 2) & 3 };
+
+        return State {
+            score: s.score + pts, combo: ncombo, max_combo: max(s.max_combo, ncombo),
+            judge: njudge, judge_t: njt, prev_mask: held, press_mask: edge, held_mask: held,
+            hit_note0: h0.x, hit_note1: h1.x, hit_note2: h2.x, hit_note3: h3.x,
+            beat_t: s.beat_t + dt,
+            spawn_cd: if do_spawn { 0.28 } else { cd1 },
+            spawn_slot: if do_spawn { (s.spawn_slot + 1) % 16 } else { s.spawn_slot },
+            spawn_lane: if do_spawn { next_lane } else { s.spawn_lane },
+            spawn_now: do_spawn, reset: false, last_t: now, seed: ns
+        };
+    }
+}
+
+kernel beat.step_notes@1 {
+    requires { field.read; field.write; }
+    input prev_notes: Rows<Note>;
+    input state: Rows<State>;
+    output result: Rows<Note>;
+    compute {
+        let i = element();
+        let s = at(state, 0);
+        if s.reset {
+            if i < 6 { return Note { lane: (i * 3 + 1) % 4, y: 18.0 + float(i) * 22.0, active: true }; }
+            return Note { lane: 0, y: -20.0, active: false };
+        }
+        if s.spawn_now && i == s.spawn_slot {
+            return Note { lane: s.spawn_lane, y: 10.0, active: true };
+        }
+        let n = at(prev_notes, i);
+        if !n.active { return n; }
+        if i == s.hit_note0 || i == s.hit_note1 || i == s.hit_note2 || i == s.hit_note3 {
+            return Note { ..n, active: false };
+        }
+        let ny = n.y + 98.0 * 0.016;
+        if ny > 172.0 {
+            return Note { ..n, active: false };
+        }
+        return Note { ..n, y: ny };
+    }
+}
+
+kernel beat.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input notes: Rows<Note>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let s = at(state, 0);
+
+        // 4 lanes span x in [88 .. 232] (36px each)
+        let in_track = px >= 88 && px < 232;
+        let beat_pulse = 0.5 + 0.5 * sin(s.beat_t * 11.2);
+        let col0 = if in_track {
+            let lane = (px - 88) / 36;
+            let lx = (px - 88) % 36;
+            let lc = lane_color(lane);
+            let held = ((s.held_mask >>> lane) & 1) != 0;
+            let div = lx == 0 || px == 231;
+            let glow = if held { 0.24 } else { 0.05 };
+            let grid_y = ((py - int(s.beat_t * 98.0)) & 31) == 0;
+            if div { vec3(0.28, 0.30, 0.44) }
+            else if grid_y { vec3(0.14, 0.14, 0.24) + lc * glow }
+            else { vec3(0.05, 0.05, 0.11) + lc * glow }
+        } else {
+            // Side glowing audio equalizer bars
+            let side_x = if px < 88 { px } else { 319 - px };
+            let bar_idx = side_x / 10;
+            let bar_lx = side_x % 10;
+            let bar_h = 26.0 + abs(sin(s.beat_t * 4.5 + float(bar_idx) * 1.15)) * 78.0 * (0.65 + 0.35 * beat_pulse);
+            let in_eq = bar_lx < 7 && float(176 - py) < bar_h && py > 28;
+            if in_eq {
+                let t = clamp(float(176 - py) / 110.0, 0.0, 1.0);
+                mix(vec3(0.16, 0.45, 0.92), vec3(1.0, 0.24, 0.72), t) * 0.55
+            } else {
+                vec3(0.03, 0.025, 0.08)
+            }
+        };
+
+        // Hit judgment line & 4 glowing circular hit receptors at y = 148
+        let col1 = if in_track {
+            let lane = (px - 88) / 36;
+            let cx = 88.0 + float(lane) * 36.0 + 18.0;
+            let d = length(vec2(fx - cx, fy - 148.0));
+            let lc = lane_color(lane);
+            let held = ((s.held_mask >>> lane) & 1) != 0;
+            if abs(fy - 148.0) < 1.2 && d > 11.0 { vec3(0.55, 0.60, 0.78) }
+            else if d < 11.0 && d > 7.8 { if held { vec3(1.0, 1.0, 1.0) } else { lc } }
+            else if d <= 7.8 && held { lc * 0.85 }
+            else { col0 }
+        } else { col0 };
+
+        // Falling glowing neon note blocks
+        let col2 = loop 16 with c = col1 {
+            let n = at(notes, index());
+            if n.active {
+                let cx = 88.0 + float(n.lane) * 36.0 + 18.0;
+                let dx = abs(fx - cx);
+                let dy = abs(fy - n.y);
+                if dx < 13.0 && dy < 4.5 {
+                    let lc = lane_color(n.lane);
+                    if dx < 10.0 && dy < 2.2 { vec3(1.0, 1.0, 1.0) } else { lc }
+                } else { c }
+            } else { c }
+        };
+
+        // Judgment flash bar right above receptors + Score & Combo HUD
+        let j_bar = s.judge_t > 0.0 && px >= 120 && px < 200 && py >= 124 && py < 129;
+        let j_col = if s.judge == 1 { vec3(1.0, 0.90, 0.22) }
+            else if s.judge == 2 { vec3(0.24, 0.94, 1.0) }
+            else { vec3(1.0, 0.24, 0.30) };
+        let sc_px = draw_num(px, py, 10, 8, s.score, 5);
+        let cb_px = draw_num(px, py, 272, 8, s.combo, 3);
+        let col3 = if j_bar { j_col }
+            else if sc_px { vec3(1.0, 0.94, 0.45) }
+            else if cb_px { vec3(0.28, 0.96, 1.0) }
+            else { col2 };
+
+        return vec4(col3.x, col3.y, col3.z, 1.0);
+    }
+}

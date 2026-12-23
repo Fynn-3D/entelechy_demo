@@ -1,0 +1,26 @@
+// 01 Snake — Classic Neon Arcade Snake (WASD / Arrows / Click quadrants, R restart)
+use "kernels/";
+
+node init_board: snake.init_board@1 { domain = vec2(24, 14); }
+node init_meta: snake.init_meta@1 { domain = 1; }
+
+node meta: snake.step_meta@1 {
+    domain = 1;
+    prev_meta <~ meta.result from init_meta.result;
+    prev_board <~ board.result from init_board.result;
+}
+
+node board: snake.step_board@1 {
+    domain = vec2(24, 14);
+    prev_board <~ board.result from init_board.result;
+    prev_meta <~ meta.result from init_meta.result;
+    next_meta <- meta.result;
+}
+
+node render: snake.draw@1 {
+    domain = vec2(320, 180);
+    board <- board.result;
+    meta <- meta.result;
+}
+
+output result <- render.result;

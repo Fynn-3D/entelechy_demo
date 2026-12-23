@@ -1,0 +1,36 @@
+// 22 Mini Tower Defense — Winding S-Road Defense (Click pads to build/upgrade turrets, R restart)
+use "kernels/";
+
+node init_game: td.init_game@1 { domain = 1; }
+node init_towers: td.init_towers@1 { domain = 8; }
+node init_creeps: td.init_creeps@1 { domain = 12; }
+
+node game: td.step_game@1 {
+    domain = 1;
+    prev_game <~ game.result from init_game.result;
+    prev_towers <~ towers.result from init_towers.result;
+    prev_creeps <~ creeps.result from init_creeps.result;
+}
+
+node towers: td.step_towers@1 {
+    domain = 8;
+    prev_towers <~ towers.result from init_towers.result;
+    prev_creeps <~ creeps.result from init_creeps.result;
+    game <- game.result;
+}
+
+node creeps: td.step_creeps@1 {
+    domain = 12;
+    prev_creeps <~ creeps.result from init_creeps.result;
+    towers <- towers.result;
+    game <- game.result;
+}
+
+node render: td.draw@1 {
+    domain = vec2(320, 180);
+    game <- game.result;
+    towers <- towers.result;
+    creeps <- creeps.result;
+}
+
+output result <- render.result;

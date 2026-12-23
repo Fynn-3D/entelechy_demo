@@ -1,0 +1,35 @@
+// 24 Roguelike Dungeon Escape — Torchlit Crawl (WASD/Arrows move & bump-attack, R restart)
+use "kernels/";
+
+node init_map: dng.init_map@1 { domain = vec2(16, 10); }
+node init_hero: dng.init_hero@1 { domain = 1; }
+node init_mobs: dng.init_mobs@1 { domain = 6; }
+
+node hero: dng.step_hero@1 {
+    domain = 1;
+    prev_hero <~ hero.result from init_hero.result;
+    prev_map <~ map.result from init_map.result;
+    prev_mobs <~ mobs.result from init_mobs.result;
+}
+
+node mobs: dng.step_mobs@1 {
+    domain = 6;
+    prev_mobs <~ mobs.result from init_mobs.result;
+    prev_map <~ map.result from init_map.result;
+    hero <- hero.result;
+}
+
+node map: dng.step_map@1 {
+    domain = vec2(16, 10);
+    prev_map <~ map.result from init_map.result;
+    hero <- hero.result;
+}
+
+node render: dng.draw@1 {
+    domain = vec2(320, 180);
+    map <- map.result;
+    hero <- hero.result;
+    mobs <- mobs.result;
+}
+
+output result <- render.result;

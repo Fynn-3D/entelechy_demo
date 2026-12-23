@@ -1,0 +1,301 @@
+// 26 Mini-Golf Putting: Drag-back slingshot aim, wall & bumper ricochets, 5-hole progression.
+
+struct State {
+    bx: Float;
+    by: Float;
+    vx: Float;
+    vy: Float;
+    hole_num: Int;      // 1..5
+    strokes: Int;
+    total_strokes: Int;
+    aiming: Bool;
+    drag_x: Float;
+    drag_y: Float;
+    aim_ang: Float;     // keyboard fallback aim angle
+    prev_down: Bool;
+    prev_space: Bool;
+    sunk_t: Float;
+    anim_t: Float;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+fn tee_pos(hole: Int) -> Vec2 {
+    if hole == 1 { return vec2(58.0, 96.0); }
+    if hole == 2 { return vec2(54.0, 134.0); }
+    if hole == 3 { return vec2(56.0, 96.0); }
+    if hole == 4 { return vec2(54.0, 56.0); }
+    return vec2(52.0, 136.0);
+}
+
+fn cup_pos(hole: Int) -> Vec2 {
+    if hole == 1 { return vec2(262.0, 96.0); }
+    if hole == 2 { return vec2(264.0, 56.0); }
+    if hole == 3 { return vec2(264.0, 96.0); }
+    if hole == 4 { return vec2(262.0, 134.0); }
+    return vec2(266.0, 54.0);
+}
+
+// Each hole has 2 rectangular oak bumpers: vec4(x0, y0, x1, y1)
+fn bumper_a(hole: Int) -> Vec4 {
+    if hole == 1 { return vec4(150.0, 58.0, 168.0, 88.0); }
+    if hole == 2 { return vec4(122.0, 26.0, 140.0, 118.0); }
+    if hole == 3 { return vec4(120.0, 64.0, 136.0, 128.0); }
+    if hole == 4 { return vec4(110.0, 86.0, 198.0, 102.0); }
+    return vec4(104.0, 74.0, 122.0, 164.0);
+}
+
+fn bumper_b(hole: Int) -> Vec4 {
+    if hole == 1 { return vec4(150.0, 104.0, 168.0, 134.0); }
+    if hole == 2 { return vec4(188.0, 74.0, 206.0, 164.0); }
+    if hole == 3 { return vec4(186.0, 26.0, 202.0, 84.0); }
+    if hole == 4 { return vec4(198.0, 26.0, 214.0, 102.0); }
+    return vec4(194.0, 26.0, 212.0, 114.0);
+}
+
+fn bounce_box(pos: Vec2, vel: Vec2, box_r: Vec4) -> Vec4 {
+    let r = 4.2;
+    let cx = clamp(pos.x, box_r.x, box_r.z);
+    let cy = clamp(pos.y, box_r.y, box_r.w);
+    let dx = pos.x - cx;
+    let dy = pos.y - cy;
+    let d2 = dx * dx + dy * dy;
+    if d2 >= r * r || d2 < 0.0001 {
+        return vec4(pos.x, pos.y, vel.x, vel.y);
+    }
+    let d = sqrt(d2);
+    let nx = dx / max(d, 0.0001);
+    let ny = dy / max(d, 0.0001);
+    let push = r - d + 0.2;
+    let vn = vel.x * nx + vel.y * ny;
+    let rvx = if vn < 0.0 { (vel.x - 1.85 * vn * nx) } else { vel.x };
+    let rvy = if vn < 0.0 { (vel.y - 1.85 * vn * ny) } else { vel.y };
+    return vec4(pos.x + nx * push, pos.y + ny * push, rvx, rvy);
+}
+
+kernel golf.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        let t = tee_pos(1);
+        return State {
+            bx: t.x, by: t.y, vx: 0.0, vy: 0.0, hole_num: 1,
+            strokes: 0, total_strokes: 0, aiming: false,
+            drag_x: t.x, drag_y: t.y, aim_ang: 0.0,
+            prev_down: false, prev_space: false, sunk_t: 0.0, anim_t: 0.0, last_t: 0.0
+        };
+    }
+}
+
+kernel golf.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let down = pointer_down();
+        let sp = key(32);
+        let ptr = pointer();
+
+        if key(82) {
+            let t = tee_pos(1);
+            return State {
+                bx: t.x, by: t.y, vx: 0.0, vy: 0.0, hole_num: 1,
+                strokes: 0, total_strokes: 0, aiming: false,
+                drag_x: t.x, drag_y: t.y, aim_ang: 0.0,
+                prev_down: down, prev_space: sp, sunk_t: 0.0, anim_t: 0.0, last_t: now
+            };
+        }
+
+        // Advance to next hole after sunk celebration delay
+        if s.sunk_t > 0.0 {
+            let nt = s.sunk_t - dt;
+            if nt <= 0.0 {
+                let nh = if s.hole_num >= 5 { 1 } else { s.hole_num + 1 };
+                let t = tee_pos(nh);
+                return State {
+                    bx: t.x, by: t.y, vx: 0.0, vy: 0.0, hole_num: nh,
+                    strokes: 0, total_strokes: if nh == 1 { 0 } else { s.total_strokes },
+                    aiming: false, drag_x: t.x, drag_y: t.y, aim_ang: 0.0,
+                    prev_down: down, prev_space: sp, sunk_t: 0.0, anim_t: s.anim_t + dt, last_t: now
+                };
+            }
+            return State { ..s, sunk_t: nt, prev_down: down, prev_space: sp, anim_t: s.anim_t + dt, last_t: now };
+        }
+
+        let spd = sqrt(s.vx * s.vx + s.vy * s.vy);
+        let resting = spd < 4.0;
+        let rot = float(int(key(39) || key(68)) - int(key(37) || key(65)));
+        let nang = s.aim_ang + rot * 2.2 * dt;
+
+        // Slingshot aim & release when ball is resting
+        let start_aim = resting && down && !s.prev_down;
+        let keep_aim = s.aiming && down;
+        let release_mouse = s.aiming && !down;
+        let press_space = resting && sp && !s.prev_space;
+
+        let launch_vx = if release_mouse {
+            clamp((s.bx - s.drag_x) * 3.2, -230.0, 230.0)
+        } else if press_space {
+            cos(nang) * 165.0
+        } else { s.vx };
+        let launch_vy = if release_mouse {
+            clamp((s.by - s.drag_y) * 3.2, -230.0, 230.0)
+        } else if press_space {
+            sin(nang) * 165.0
+        } else { s.vy };
+        let did_putt = (release_mouse && (abs(launch_vx) > 8.0 || abs(launch_vy) > 8.0)) || press_space;
+        let nstrokes = s.strokes + (if did_putt { 1 } else { 0 });
+        let ntotal = s.total_strokes + (if did_putt { 1 } else { 0 });
+
+        // Integrate ball motion with 2 substeps for crisp corner bounces
+        let vx0 = if resting && !did_putt { 0.0 } else { launch_vx };
+        let vy0 = if resting && !did_putt { 0.0 } else { launch_vy };
+        let ba = bumper_a(s.hole_num);
+        let bb = bumper_b(s.hole_num);
+        let sub_dt = dt * 0.5;
+        let phys = loop 2 with st = vec4(s.bx, s.by, vx0, vy0) {
+            let x1 = st.x + st.z * sub_dt;
+            let y1 = st.y + st.w * sub_dt;
+            // Outer course rails: x in [24..296], y in [26..164]
+            let rx = if x1 < 28.0 { 28.0 } else if x1 > 292.0 { 292.0 } else { x1 };
+            let ry = if y1 < 30.0 { 30.0 } else if y1 > 160.0 { 160.0 } else { y1 };
+            let rvx = if x1 < 28.0 || x1 > 292.0 { -st.z * 0.82 } else { st.z };
+            let rvy = if y1 < 30.0 || y1 > 160.0 { -st.w * 0.82 } else { st.w };
+            let b1 = bounce_box(vec2(rx, ry), vec2(rvx, rvy), ba);
+            let b2 = bounce_box(vec2(b1.x, b1.y), vec2(b1.z, b1.w), bb);
+            let damp = 0.986;
+            vec4(b2.x, b2.y, b2.z * damp, b2.w * damp)
+        };
+
+        // Check if ball drops into the cup!
+        let cup = cup_pos(s.hole_num);
+        let d_cup = length(vec2(phys.x - cup.x, phys.y - cup.y));
+        let spd_end = sqrt(phys.z * phys.z + phys.w * phys.w);
+        let sunk = d_cup < 7.2 && spd_end < 155.0;
+
+        return State {
+            bx: if sunk { cup.x } else { phys.x },
+            by: if sunk { cup.y } else { phys.y },
+            vx: if sunk { 0.0 } else { phys.z },
+            vy: if sunk { 0.0 } else { phys.w },
+            hole_num: s.hole_num, strokes: nstrokes, total_strokes: ntotal,
+            aiming: start_aim || keep_aim,
+            drag_x: if start_aim || keep_aim { ptr.x } else { s.drag_x },
+            drag_y: if start_aim || keep_aim { ptr.y } else { s.drag_y },
+            aim_ang: nang, prev_down: down, prev_space: sp,
+            sunk_t: if sunk { 0.95 } else { 0.0 },
+            anim_t: s.anim_t + dt, last_t: now
+        };
+    }
+}
+
+kernel golf.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let p = vec2(float(px) + 0.5, float(py) + 0.5);
+        let s = at(state, 0);
+
+        // Course wooden border & manicured striped emerald putting green
+        let in_green = px >= 24 && px < 296 && py >= 26 && py < 164;
+        let in_rail = px >= 18 && px < 302 && py >= 20 && py < 170;
+        let stripe = ((px / 18) & 1) == 0;
+        let bg = if in_green {
+            if stripe { vec3(0.18, 0.56, 0.28) } else { vec3(0.15, 0.50, 0.24) }
+        } else if in_rail {
+            let bevel = px == 18 || px == 301 || py == 20 || py == 169;
+            if bevel { vec3(0.62, 0.42, 0.22) } else { vec3(0.46, 0.28, 0.14) }
+        } else {
+            vec3(0.08, 0.18, 0.12)
+        };
+
+        // Two oak obstacle bumpers
+        let ba = bumper_a(s.hole_num);
+        let bb = bumper_b(s.hole_num);
+        let in_ba = p.x >= ba.x && p.x <= ba.z && p.y >= ba.y && p.y <= ba.w;
+        let in_bb = p.x >= bb.x && p.x <= bb.z && p.y >= bb.y && p.y <= bb.w;
+        let col1 = if in_ba || in_bb {
+            let b = if in_ba { ba } else { bb };
+            let edge = p.x < b.x + 2.0 || p.x > b.z - 2.0 || p.y < b.y + 2.0 || p.y > b.w - 2.0;
+            if edge { vec3(0.66, 0.46, 0.24) } else { vec3(0.44, 0.26, 0.12) }
+        } else { bg };
+
+        // Hole cup & fluttering red flag
+        let cup = cup_pos(s.hole_num);
+        let d_cup = length(p - cup);
+        let pole = abs(p.x - cup.x) < 1.0 && p.y < cup.y && p.y > cup.y - 22.0;
+        let wave = sin(s.anim_t * 8.0 + (p.x - cup.x) * 0.4) * 1.1;
+        let flag = p.x >= cup.x && p.x < cup.x + 12.0 && abs(p.y - (cup.y - 18.0 + wave)) < (12.0 - (p.x - cup.x)) * 0.35;
+        let col2 = if d_cup < 5.6 { vec3(0.06, 0.08, 0.07) }
+            else if d_cup < 6.8 { vec3(0.88, 0.90, 0.88) }
+            else if flag { vec3(0.96, 0.20, 0.24) }
+            else if pole { vec3(0.92, 0.92, 0.92) }
+            else { col1 };
+
+        // Dotted golden aim line (slingshot when dragging, or subtle keyboard direction dots)
+        let resting = (s.vx * s.vx + s.vy * s.vy) < 16.0 && s.sunk_t <= 0.0;
+        let aim_dx = if s.aiming { clamp(s.bx - s.drag_x, -72.0, 72.0) } else { cos(s.aim_ang) * 32.0 };
+        let aim_dy = if s.aiming { clamp(s.by - s.drag_y, -72.0, 72.0) } else { sin(s.aim_ang) * 32.0 };
+        let col3 = if resting {
+            loop 6 with c = col2 {
+                let t = float(index() + 1) / 6.0;
+                let dx = p.x - (s.bx + aim_dx * t);
+                let dy = p.y - (s.by + aim_dy * t);
+                if dx * dx + dy * dy < 3.0 {
+                    if s.aiming { vec3(1.0, 0.90, 0.25) } else { vec3(0.95, 0.98, 0.72) }
+                } else { c }
+            }
+        } else { col2 };
+
+        // Golf ball with soft drop shadow & specular highlight
+        let d_ball = length(p - vec2(s.bx, s.by));
+        let d_shad = length(p - vec2(s.bx + 1.5, s.by + 1.8));
+        let col4 = if s.sunk_t > 0.0 {
+            if d_cup < 8.5 && d_cup > 5.5 { vec3(1.0, 0.92, 0.30) } else { col3 }
+        } else if d_ball < 4.2 {
+            if length(p - vec2(s.bx - 1.2, s.by - 1.2)) < 1.5 { vec3(1.0, 1.0, 1.0) }
+            else { vec3(0.92, 0.94, 0.96) }
+        } else if d_shad < 4.2 {
+            col3 * 0.65
+        } else { col3 };
+
+        // Top HUD: Hole #, Strokes, Total
+        let col5 = if py < 16 {
+            let h_px = draw_num(px, py, 24, 5, s.hole_num, 2);
+            let st_px = draw_num(px, py, 148, 5, s.strokes, 2);
+            let tt_px = draw_num(px, py, 266, 5, s.total_strokes, 3);
+            if h_px { vec3(0.42, 0.96, 0.60) }
+            else if st_px { vec3(1.0, 0.92, 0.36) }
+            else if tt_px { vec3(0.95, 0.96, 0.98) }
+            else { vec3(0.06, 0.14, 0.10) }
+        } else { col4 };
+
+        return vec4(col5.x, col5.y, col5.z, 1.0);
+    }
+}

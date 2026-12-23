@@ -1,0 +1,182 @@
+// 04 Flappy Pixel Bird: Gravity + flap impulse, 3 scrolling pipes, parallax clouds, score.
+
+struct State {
+    by: Float; vy: Float;
+    p1x: Float; p1g: Float;
+    p2x: Float; p2g: Float;
+    p3x: Float; p3g: Float;
+    score: Int;
+    alive: Bool;
+    prev_flap: Bool;
+    scroll: Float;
+    seed: Int;
+    last_t: Float;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+kernel flap.init@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            by: 82.0, vy: -40.0,
+            p1x: 240.0, p1g: 78.0,
+            p2x: 360.0, p2g: 56.0,
+            p3x: 480.0, p3g: 102.0,
+            score: 0, alive: true, prev_flap: false,
+            scroll: 0.0, seed: 4201, last_t: 0.0,
+        };
+    }
+}
+
+kernel flap.step@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let flap_now = key(32) || key(38) || key(87) || pointer_down();
+        let flap_edge = flap_now && !s.prev_flap;
+        if key(82) || (!s.alive && flap_edge) {
+            return State {
+                by: 82.0, vy: -95.0,
+                p1x: 240.0, p1g: 78.0,
+                p2x: 360.0, p2g: 56.0,
+                p3x: 480.0, p3g: 102.0,
+                score: 0, alive: true, prev_flap: flap_now,
+                scroll: 0.0, seed: rng(s.seed + 31), last_t: now,
+            };
+        }
+        if !s.alive {
+            return State { ..s, prev_flap: flap_now, last_t: now };
+        }
+
+        let vy = clamp(if flap_edge { -112.0 } else { s.vy + 290.0 * dt_s }, -140.0, 175.0);
+        let by = s.by + vy * dt_s;
+        let spd = 76.0 + min(float(s.score) * 1.5, 48.0);
+        let dx = spd * dt_s;
+
+        let np1x = s.p1x - dx;
+        let np2x = s.p2x - dx;
+        let np3x = s.p3x - dx;
+        let s1 = rng(s.seed + 17);
+        let s2 = rng(s1 + 29);
+        let s3 = rng(s2 + 43);
+
+        let r1 = np1x < -22.0;
+        let r2 = np2x < -22.0;
+        let r3 = np3x < -22.0;
+        let p1x = if r1 { max(np2x, np3x) + 120.0 } else { np1x };
+        let p1g = if r1 { 42.0 + float(s1 % 66) } else { s.p1g };
+        let p2x = if r2 { max(np1x, np3x) + 120.0 } else { np2x };
+        let p2g = if r2 { 42.0 + float(s2 % 66) } else { s.p2g };
+        let p3x = if r3 { max(np1x, np2x) + 120.0 } else { np3x };
+        let p3g = if r3 { 42.0 + float(s3 % 66) } else { s.p3g };
+
+        // Score increments as pipe crosses bird x = 82
+        let pass1 = s.p1x >= 82.0 && np1x < 82.0;
+        let pass2 = s.p2x >= 82.0 && np2x < 82.0;
+        let pass3 = s.p3x >= 82.0 && np3x < 82.0;
+        let nscore = s.score + int(pass1) + int(pass2) + int(pass3);
+
+        let gap_half = 25.0;
+        let h1 = abs(82.0 - p1x) < 16.0 && abs(by - p1g) > gap_half;
+        let h2 = abs(82.0 - p2x) < 16.0 && abs(by - p2g) > gap_half;
+        let h3 = abs(82.0 - p3x) < 16.0 && abs(by - p3g) > gap_half;
+        let dead = by < 6.0 || by > 152.0 || h1 || h2 || h3;
+
+        return State {
+            by: clamp(by, 6.0, 154.0), vy: vy,
+            p1x: p1x, p1g: p1g, p2x: p2x, p2g: p2g, p3x: p3x, p3g: p3g,
+            score: nscore, alive: !dead, prev_flap: flap_now,
+            scroll: s.scroll + dx, seed: s3, last_t: now,
+        };
+    }
+}
+
+fn pipe_color(px: Float, py: Float, pipe_x: Float, gap_y: Float) -> Vec4 {
+    let dx = px - pipe_x;
+    if abs(dx) > 13.0 { return vec4(0.0, 0.0, 0.0, 0.0); }
+    let top_end = gap_y - 27.0;
+    let bot_start = gap_y + 27.0;
+    let in_top = py < top_end;
+    let in_bot = py > bot_start;
+    if !in_top && !in_bot { return vec4(0.0, 0.0, 0.0, 0.0); }
+    let is_cap = (in_top && py >= top_end - 8.0) || (in_bot && py <= bot_start + 8.0);
+    if !is_cap && abs(dx) > 11.0 { return vec4(0.0, 0.0, 0.0, 0.0); }
+    let rim = abs(dx) > (if is_cap { 11.5 } else { 9.5 }) || (in_top && py >= top_end - 1.5) || (in_bot && py <= bot_start + 1.5);
+    if rim { return vec4(0.08, 0.34, 0.12, 1.0); }
+    let shade = if dx < -4.0 { vec3(0.45, 0.95, 0.36) } else if dx < 4.0 { vec3(0.24, 0.78, 0.24) } else { vec3(0.14, 0.56, 0.18) };
+    return vec4(shade, 1.0);
+}
+
+kernel flap.draw@1 {
+    requires { field.read; field.write; time.read; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px);
+        let fy = float(py);
+        let s = at(state, 0);
+
+        // Score top-center (2x scale)
+        let tens = (s.score / 10) % 10;
+        let ones = s.score % 10;
+        if digit3x5(tens, (px - 150) / 2, (py - 10) / 2) || digit3x5(ones, (px - 160) / 2, (py - 10) / 2) {
+            return vec4(1.0, 1.0, 1.0, 1.0);
+        }
+
+        // Scrolling grass & soil ground at y >= 158
+        if py >= 158 {
+            if py < 163 {
+                let stripe = (int(floor(fx + s.scroll)) / 8) % 2;
+                return vec4(if stripe == 0 { vec3(0.38, 0.88, 0.32) } else { vec3(0.26, 0.72, 0.24) }, 1.0);
+            }
+            return vec4(if (py % 4 == 0) { vec3(0.76, 0.64, 0.36) } else { vec3(0.84, 0.74, 0.44) }, 1.0);
+        }
+
+        // Pipes
+        let c1 = pipe_color(fx, fy, s.p1x, s.p1g);
+        if c1.w > 0.5 { return c1; }
+        let c2 = pipe_color(fx, fy, s.p2x, s.p2g);
+        if c2.w > 0.5 { return c2; }
+        let c3 = pipe_color(fx, fy, s.p3x, s.p3g);
+        if c3.w > 0.5 { return c3; }
+
+        // Pixel Bird at (82, s.by)
+        let bx = fx - 82.0;
+        let by = fy - s.by;
+        if length(vec2(bx * 0.82, by)) < 6.5 {
+            if bx > 1.5 && by < 0.5 && length(vec2(bx - 3.0, by + 1.5)) < 2.2 {
+                return vec4(if length(vec2(bx - 3.6, by + 1.5)) < 1.0 { vec3(0.05, 0.05, 0.08) } else { vec3(1.0, 1.0, 1.0) }, 1.0);
+            }
+            let wing_y = if s.vy < 0.0 { 1.5 } else { -1.5 };
+            if bx < -1.0 && abs(by - wing_y) < 2.2 { return vec4(1.0, 0.96, 0.78, 1.0); }
+            return vec4(if s.alive { vec3(1.0, 0.82, 0.18) } else { vec3(0.95, 0.28, 0.25) }, 1.0);
+        }
+        if bx >= 5.0 && bx <= 10.0 && abs(by - 1.0) < 2.0 { return vec4(0.98, 0.38, 0.14, 1.0); }
+
+        // Sky + fluffy parallax clouds
+        let sky = mix(vec3(0.30, 0.74, 0.96), vec3(0.68, 0.92, 0.99), fy / 158.0);
+        let cx = fract((fx + s.scroll * 0.25) / 110.0) * 110.0;
+        let cloud = length(vec2((cx - 55.0) * 0.5, fy - 134.0)) < 18.0 || length(vec2((cx - 32.0) * 0.6, fy - 140.0)) < 14.0;
+        return vec4(if cloud { vec3(0.92, 0.98, 1.0) } else { sky }, 1.0);
+    }
+}

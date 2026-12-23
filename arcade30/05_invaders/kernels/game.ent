@@ -1,0 +1,231 @@
+// 05 Space Invaders: 8x4 marching pixel aliens, laser, enemy bombs, wave respawn.
+
+struct State {
+    px: Float;
+    lx: Float; ly: Float; l_on: Bool;
+    ex: Float; ey: Float; e_on: Bool;
+    ax: Float; ay: Float; adir: Float;
+    hit_gx: Int; hit_gy: Int;
+    score: Int; lives: Int; left_count: Int;
+    reset_aliens: Bool;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+fn alien_sprite(lx: Int, ly: Int, anim: Int) -> Bool {
+    if lx < 0 || lx >= 11 || ly < 0 || ly >= 8 { return false; }
+    let row = if ly == 0 { 132 }
+        else if ly == 1 { 264 }
+        else if ly == 2 { 508 }
+        else if ly == 3 { 878 }
+        else if ly == 4 { 2047 }
+        else if ly == 5 { if anim == 0 { 1533 } else { 508 } }
+        else if ly == 6 { 1285 }
+        else { if anim == 0 { 432 } else { 1057 } };
+    return ((row >>> (10 - lx)) & 1) != 0;
+}
+
+kernel inv.init_aliens@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute { return 1; }
+}
+
+kernel inv.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            px: 160.0, lx: 160.0, ly: 0.0, l_on: false,
+            ex: 120.0, ey: 70.0, e_on: true,
+            ax: 48.0, ay: 22.0, adir: 1.0,
+            hit_gx: -1, hit_gy: -1, score: 0, lives: 3, left_count: 32,
+            reset_aliens: true, last_t: 0.0,
+        };
+    }
+}
+
+kernel inv.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_aliens: Grid<Int>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        if key(82) || (s.lives <= 0 && (key(32) || pointer_down())) {
+            return State {
+                px: 160.0, lx: 160.0, ly: 0.0, l_on: false,
+                ex: 120.0, ey: 70.0, e_on: true,
+                ax: 48.0, ay: 22.0, adir: 1.0,
+                hit_gx: -1, hit_gy: -1, score: 0, lives: 3, left_count: 32,
+                reset_aliens: true, last_t: now,
+            };
+        }
+        let kl = if key(37) || key(65) { 1.0 } else { 0.0 };
+        let kr = if key(39) || key(68) { 1.0 } else { 0.0 };
+        let p = pointer();
+        let px_raw = if kl > 0.0 || kr > 0.0 {
+            s.px + (kr - kl) * 165.0 * dt_s
+        } else if p.x > 1.0 && p.x < 319.0 {
+            mix(s.px, p.x, min(dt_s * 14.0, 1.0))
+        } else {
+            s.px
+        };
+        let px = clamp(px_raw, 18.0, 302.0);
+        if s.lives <= 0 {
+            return State { ..s, px: px, hit_gx: -1, hit_gy: -1, reset_aliens: false, last_t: now };
+        }
+
+        // Formation march
+        let speed = 26.0 + float(32 - s.left_count) * 1.8;
+        let ax0 = s.ax + s.adir * speed * dt_s;
+        let bounce_r = ax0 > 110.0;
+        let bounce_l = ax0 < 14.0;
+        let adir = if bounce_r { -1.0 } else if bounce_l { 1.0 } else { s.adir };
+        let ax = clamp(ax0, 14.0, 110.0);
+        let ay = if bounce_r || bounce_l { min(s.ay + 6.0, 96.0) } else { s.ay };
+
+        // Player laser
+        let fire = key(32) || key(38) || key(87) || pointer_down();
+        let l_on0 = s.l_on || fire;
+        let lx0 = if s.l_on { s.lx } else { px };
+        let ly0 = if s.l_on { s.ly - 240.0 * dt_s } else { 156.0 };
+        let l_alive = l_on0 && ly0 > 12.0;
+
+        // Check alien hit (8x4 spacing 24x16)
+        let agx = int(floor((lx0 - ax) / 24.0));
+        let agy = int(floor((ly0 - ay) / 16.0));
+        let in_a = l_alive && agx >= 0 && agx < 8 && agy >= 0 && agy < 4;
+        let hit_a = in_a && at(prev_aliens, vec2(float(agx), float(agy))) > 0;
+        let l_on = l_alive && !hit_a;
+        let nscore = if hit_a { s.score + (4 - agy) * 10 } else { s.score };
+        let nleft = if hit_a { s.left_count - 1 } else { s.left_count };
+
+        // Enemy bomb
+        let ey0 = if s.e_on { s.ey + 108.0 * dt_s } else { ay + 48.0 };
+        let ex0 = if s.e_on { s.ex } else { ax + float((int(floor(now * 17.0)) % 8) * 24 + 10) };
+        let hit_player = s.e_on && abs(ex0 - px) < 10.0 && ey0 >= 156.0 && ey0 <= 168.0;
+        let e_reset = ey0 > 176.0 || hit_player;
+        let nlives = if hit_player || ay >= 95.0 { s.lives - 1 } else { s.lives };
+
+        if nleft <= 0 {
+            return State {
+                px: px, lx: px, ly: 0.0, l_on: false,
+                ex: 120.0, ey: 60.0, e_on: true,
+                ax: 48.0, ay: 20.0, adir: 1.0,
+                hit_gx: -1, hit_gy: -1, score: nscore + 100, lives: nlives, left_count: 32,
+                reset_aliens: true, last_t: now,
+            };
+        }
+        return State {
+            px: px, lx: lx0, ly: ly0, l_on: l_on,
+            ex: if e_reset { ax + float((int(floor(now * 23.0)) % 8) * 24 + 10) } else { ex0 },
+            ey: if e_reset { ay + 48.0 } else { ey0 },
+            e_on: true,
+            ax: ax, ay: ay, adir: adir,
+            hit_gx: if hit_a { agx } else { -1 },
+            hit_gy: if hit_a { agy } else { -1 },
+            score: nscore, lives: nlives, left_count: nleft,
+            reset_aliens: false, last_t: now,
+        };
+    }
+}
+
+kernel inv.step_aliens@1 {
+    requires { field.read; field.write; }
+    input prev_aliens: Grid<Int>;
+    input next_state: Rows<State>;
+    output result: Grid<Int>;
+    compute {
+        let s = at(next_state, 0);
+        if s.reset_aliens { return 1; }
+        let gx = int(coord().x);
+        let gy = int(coord().y);
+        if gx == s.hit_gx && gy == s.hit_gy { return 0; }
+        return sample(prev_aliens);
+    }
+}
+
+kernel inv.draw@1 {
+    requires { field.read; field.write; time.read; }
+    input state: Rows<State>;
+    input aliens: Grid<Int>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let s = at(state, 0);
+        let anim = int(floor(time() * 3.0)) % 2;
+
+        // HUD
+        if py < 12 {
+            if draw_num(px, py, 294, 3, s.score) { return vec4(0.35, 1.0, 0.45, 1.0); }
+            let lslot = (px - 12) / 10;
+            if lslot >= 0 && lslot < s.lives && ((px - 12) % 10) < 6 && py >= 4 && py < 8 {
+                return vec4(0.25, 1.0, 0.45, 1.0);
+            }
+            return vec4(0.02, 0.02, 0.05, 1.0);
+        }
+
+        // Starfield backdrop
+        let star_h = mul_wrap(mul_wrap(px, 374761393) ^ mul_wrap(py, 668265263), 1274126177) & 511;
+        let bg = if star_h == 0 { vec3(0.45, 0.50, 0.70) } else { vec3(0.02, 0.02, 0.06) };
+
+        // Aliens (8x4)
+        let gx = int(floor((float(px) - s.ax) / 24.0));
+        let gy = int(floor((float(py) - s.ay) / 16.0));
+        if gx >= 0 && gx < 8 && gy >= 0 && gy < 4 {
+            if at(aliens, vec2(float(gx), float(gy))) > 0 {
+                let lx = px - int(floor(s.ax)) - gx * 24 - 6;
+                let ly = py - int(floor(s.ay)) - gy * 16 - 4;
+                if alien_sprite(lx, ly, anim) {
+                    let col = if gy == 0 { vec3(1.0, 0.28, 0.65) }
+                        else if gy == 1 { vec3(0.75, 0.38, 1.0) }
+                        else if gy == 2 { vec3(0.22, 0.88, 1.0) }
+                        else { vec3(0.35, 1.0, 0.48) };
+                    return vec4(col, 1.0);
+                }
+            }
+        }
+
+        // Player laser & enemy bomb
+        if s.l_on && abs(float(px) - s.lx) < 1.3 && abs(float(py) - s.ly) < 5.0 {
+            return vec4(1.0, 0.96, 0.42, 1.0);
+        }
+        if s.e_on && abs(float(px) - s.ex) < 1.8 && abs(float(py) - s.ey) < 4.5 {
+            return vec4(1.0, 0.25, 0.30, 1.0);
+        }
+
+        // Player laser cannon at (s.px, 162)
+        let dx = abs(float(px) - s.px);
+        let in_ship = (py >= 161 && py < 167 && dx <= 9.0) || (py >= 157 && py < 161 && dx <= 2.5);
+        if in_ship {
+            return vec4(if s.lives > 0 { vec3(0.28, 1.0, 0.48) } else { vec3(1.0, 0.25, 0.25) }, 1.0);
+        }
+        if py == 172 { return vec4(0.18, 0.68, 0.30, 1.0); }
+        return vec4(bg, 1.0);
+    }
+}

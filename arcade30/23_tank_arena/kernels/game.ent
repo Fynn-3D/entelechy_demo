@@ -1,0 +1,488 @@
+// 23 Top-Down Tank Battle: Destructible brick walls, steel bunkers, 4 enemy tanks, explosive shells.
+
+struct State {
+    px: Float;      // in tile coords [0.5 .. 15.5]
+    py: Float;      // in tile coords [0.5 .. 9.5]
+    pdir: Int;      // 0=right, 1=down, 2=left, 3=up
+    fire_cd: Float;
+    fire_slot: Int; // 0..3 player shell slots
+    fired: Bool;
+    hp: Int;
+    invuln: Float;
+    score: Int;
+    alive: Bool;
+    reset: Bool;
+    last_t: Float;
+    seed: Int;
+}
+
+struct Enemy {
+    x: Float;
+    y: Float;
+    dir: Int;
+    turn_cd: Float;
+    fire_cd: Float;
+    fired: Bool;
+    alive: Bool;
+    respawn_t: Float;
+    just_died: Bool;
+    seed: Int;
+}
+
+struct Shell {
+    x: Float;
+    y: Float;
+    vx: Float;
+    vy: Float;
+    owner: Int;     // 0=player, 1=enemy
+    active: Bool;
+    hit_tx: Int;    // brick tile destroyed this tick, or -1
+    hit_ty: Int;
+    blast_t: Float;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 3 { 1000 } else if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+// 16x10 Battle City arena: 0=open, 1=destructible brick, 2=indestructible steel
+fn arena_tile(x: Int, y: Int) -> Int {
+    if x == 0 || x == 15 || y == 0 || y == 9 { return 2; }
+    if (x == 7 || x == 8) && (y == 4 || y == 5) { return 2; }
+    if (y == 2 || y == 7) && (x == 2 || x == 3 || x == 5 || x == 6 || x == 9 || x == 10 || x == 12 || x == 13) { return 1; }
+    if (y == 4 || y == 5) && (x == 3 || x == 4 || x == 11 || x == 12) { return 1; }
+    if y == 6 && (x == 6 || x == 9) { return 1; }
+    return 0;
+}
+
+fn ddx(d: Int) -> Float { return if d == 0 { 1.0 } else if d == 2 { -1.0 } else { 0.0 }; }
+fn ddy(d: Int) -> Float { return if d == 1 { 1.0 } else if d == 3 { -1.0 } else { 0.0 }; }
+
+fn blocked_tank(map: Grid<Int>, x: Float, y: Float) -> Bool {
+    if x < 1.38 || x > 14.62 || y < 1.38 || y > 8.62 { return true; }
+    let r = 0.36;
+    let c0 = at(map, vec2(float(clamp(int(floor(x - r)), 0, 15)), float(clamp(int(floor(y - r)), 0, 9))));
+    let c1 = at(map, vec2(float(clamp(int(floor(x + r)), 0, 15)), float(clamp(int(floor(y - r)), 0, 9))));
+    let c2 = at(map, vec2(float(clamp(int(floor(x - r)), 0, 15)), float(clamp(int(floor(y + r)), 0, 9))));
+    let c3 = at(map, vec2(float(clamp(int(floor(x + r)), 0, 15)), float(clamp(int(floor(y + r)), 0, 9))));
+    return c0 != 0 || c1 != 0 || c2 != 0 || c3 != 0;
+}
+
+fn enemy_spawn(i: Int) -> Vec2 {
+    if i == 0 { return vec2(1.5, 1.5); }
+    if i == 1 { return vec2(14.5, 1.5); }
+    if i == 2 { return vec2(1.5, 8.5); }
+    return vec2(14.5, 8.5);
+}
+
+kernel tank.init_map@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute { return arena_tile(int(coord().x), int(coord().y)); }
+}
+
+kernel tank.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            px: 7.5, py: 7.5, pdir: 3, fire_cd: 0.0, fire_slot: 0, fired: false,
+            hp: 4, invuln: 0.0, score: 0, alive: true, reset: true, last_t: 0.0, seed: 23023
+        };
+    }
+}
+
+kernel tank.init_enemies@1 {
+    requires { field.write; }
+    output result: Rows<Enemy>;
+    compute {
+        let i = element();
+        let sp = enemy_spawn(i);
+        return Enemy {
+            x: sp.x, y: sp.y, dir: if i < 2 { 1 } else { 3 },
+            turn_cd: 0.8 + float(i) * 0.35, fire_cd: 1.0 + float(i) * 0.4,
+            fired: false, alive: true, respawn_t: 0.0, just_died: false,
+            seed: rng(add_wrap(mul_wrap(i + 1, 919), 515))
+        };
+    }
+}
+
+kernel tank.init_shells@1 {
+    requires { field.write; }
+    output result: Rows<Shell>;
+    compute {
+        return Shell { x: -5.0, y: -5.0, vx: 0.0, vy: 0.0, owner: 0, active: false, hit_tx: -1, hit_ty: -1, blast_t: 0.0 };
+    }
+}
+
+kernel tank.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    input prev_map: Grid<Int>;
+    input prev_shells: Rows<Shell>;
+    input prev_enemies: Rows<Enemy>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        if key(82) || (!s.alive && (pointer_down() || key(32))) {
+            return State {
+                px: 7.5, py: 7.5, pdir: 3, fire_cd: 0.0, fire_slot: 0, fired: false,
+                hp: 4, invuln: 0.0, score: 0, alive: true, reset: true, last_t: now, seed: rng(add_wrap(s.seed, 37))
+            };
+        }
+        if !s.alive {
+            return State { ..s, fired: false, reset: false, last_t: now };
+        }
+
+        let kr = key(39) || key(68);
+        let kd = key(40) || key(83);
+        let kl = key(37) || key(65);
+        let ku = key(38) || key(87);
+        let moving = kr || kd || kl || ku;
+        let ndir = if ku { 3 } else if kd { 1 } else if kl { 2 } else if kr { 0 } else { s.pdir };
+        let spd = 3.8;
+        let tx = s.px + (if moving { ddx(ndir) * spd * dt } else { 0.0 });
+        let ty = s.py + (if moving { ddy(ndir) * spd * dt } else { 0.0 });
+        let nx = if blocked_tank(prev_map, tx, s.py) { s.px } else { tx };
+        let ny = if blocked_tank(prev_map, nx, ty) { s.py } else { ty };
+
+        // Count kills from enemy tanks that just died
+        let kills = loop 4 with k = 0 {
+            if at(prev_enemies, index()).just_died { k + 1 } else { k }
+        };
+
+        // Check damage from enemy shells
+        let got_shot = loop 8 with h = 0 {
+            let sh = at(prev_shells, index());
+            if sh.active && sh.owner == 1 {
+                let dx = sh.x - nx;
+                let dy = sh.y - ny;
+                if dx * dx + dy * dy < 0.25 { 1 } else { h }
+            } else { h }
+        };
+        let inv1 = max(0.0, s.invuln - dt);
+        let hurt = got_shot != 0 && inv1 <= 0.0;
+        let nhp = max(0, s.hp - if hurt { 1 } else { 0 });
+        let inv2 = if hurt { 1.1 } else { inv1 };
+
+        // Fire player shell
+        let cd1 = max(0.0, s.fire_cd - dt);
+        let want_fire = (key(32) || pointer_down()) && cd1 <= 0.0;
+        let nslot = if want_fire { (s.fire_slot + 1) % 4 } else { s.fire_slot };
+
+        return State {
+            px: nx, py: ny, pdir: ndir,
+            fire_cd: if want_fire { 0.28 } else { cd1 },
+            fire_slot: nslot, fired: want_fire,
+            hp: nhp, invuln: inv2, score: s.score + kills * 100,
+            alive: nhp > 0, reset: false, last_t: now, seed: rng(add_wrap(s.seed, 23))
+        };
+    }
+}
+
+kernel tank.step_enemies@1 {
+    requires { field.read; field.write; }
+    input prev_enemies: Rows<Enemy>;
+    input prev_map: Grid<Int>;
+    input prev_shells: Rows<Shell>;
+    input state: Rows<State>;
+    output result: Rows<Enemy>;
+    compute {
+        let i = element();
+        let s = at(state, 0);
+        if s.reset {
+            let sp = enemy_spawn(i);
+            return Enemy {
+                x: sp.x, y: sp.y, dir: if i < 2 { 1 } else { 3 },
+                turn_cd: 0.8 + float(i) * 0.35, fire_cd: 1.0 + float(i) * 0.4,
+                fired: false, alive: true, respawn_t: 0.0, just_died: false,
+                seed: rng(add_wrap(s.seed, mul_wrap(i + 1, 919)))
+            };
+        }
+        let e = at(prev_enemies, i);
+        if !s.alive { return Enemy { ..e, fired: false, just_died: false }; }
+        let dt = 0.016;
+        if !e.alive {
+            let rt = e.respawn_t - dt;
+            if rt <= 0.0 {
+                let sp = enemy_spawn(i);
+                return Enemy {
+                    ..e, x: sp.x, y: sp.y, dir: (e.seed & 3),
+                    turn_cd: 1.0, fire_cd: 1.2, fired: false, alive: true,
+                    respawn_t: 0.0, just_died: false, seed: rng(add_wrap(e.seed, 17))
+                };
+            }
+            return Enemy { ..e, fired: false, respawn_t: rt, just_died: false };
+        }
+
+        // Check hit by player shell
+        let hit = loop 4 with h = 0 {
+            let sh = at(prev_shells, index());
+            if sh.active && sh.owner == 0 {
+                let dx = sh.x - e.x;
+                let dy = sh.y - e.y;
+                if dx * dx + dy * dy < 0.28 { 1 } else { h }
+            } else { h }
+        };
+        if hit != 0 {
+            return Enemy { ..e, alive: false, respawn_t: 2.2, fired: false, just_died: true };
+        }
+
+        let spd = 2.05;
+        let cand_x = e.x + ddx(e.dir) * spd * dt;
+        let cand_y = e.y + ddy(e.dir) * spd * dt;
+        let stuck = blocked_tank(prev_map, cand_x, cand_y);
+        let tcd1 = e.turn_cd - dt;
+        let ns = rng(add_wrap(e.seed, 43));
+        let ndir = if stuck || tcd1 <= 0.0 { (e.dir + 1 + (ns % 3)) & 3 } else { e.dir };
+        let nx = if stuck { e.x } else { cand_x };
+        let ny = if stuck { e.y } else { cand_y };
+        let fcd1 = e.fire_cd - dt;
+        let do_fire = fcd1 <= 0.0;
+
+        return Enemy {
+            x: nx, y: ny, dir: ndir,
+            turn_cd: if stuck || tcd1 <= 0.0 { 1.1 + float(ns & 7) * 0.18 } else { tcd1 },
+            fire_cd: if do_fire { 1.35 + float((ns >>> 3) & 7) * 0.2 } else { fcd1 },
+            fired: do_fire, alive: true, respawn_t: 0.0, just_died: false, seed: ns
+        };
+    }
+}
+
+kernel tank.step_shells@1 {
+    requires { field.read; field.write; }
+    input prev_shells: Rows<Shell>;
+    input prev_map: Grid<Int>;
+    input prev_enemies: Rows<Enemy>;
+    input state: Rows<State>;
+    input enemies: Rows<Enemy>;
+    output result: Rows<Shell>;
+    compute {
+        let i = element();
+        let s = at(state, 0);
+        if s.reset {
+            return Shell { x: -5.0, y: -5.0, vx: 0.0, vy: 0.0, owner: 0, active: false, hit_tx: -1, hit_ty: -1, blast_t: 0.0 };
+        }
+        // Player shell slots 0..3
+        if i < 4 && s.fired && i == s.fire_slot {
+            let vx = ddx(s.pdir) * 9.5;
+            let vy = ddy(s.pdir) * 9.5;
+            return Shell {
+                x: s.px + ddx(s.pdir) * 0.45, y: s.py + ddy(s.pdir) * 0.45,
+                vx: vx, vy: vy, owner: 0, active: true, hit_tx: -1, hit_ty: -1, blast_t: 0.0
+            };
+        }
+        // Enemy shell slots 4..7 mapped 1-to-1 to enemy 0..3
+        if i >= 4 {
+            let e = at(enemies, i - 4);
+            if e.fired && e.alive {
+                let vx = ddx(e.dir) * 6.8;
+                let vy = ddy(e.dir) * 6.8;
+                return Shell {
+                    x: e.x + ddx(e.dir) * 0.45, y: e.y + ddy(e.dir) * 0.45,
+                    vx: vx, vy: vy, owner: 1, active: true, hit_tx: -1, hit_ty: -1, blast_t: 0.0
+                };
+            }
+        }
+        let sh = at(prev_shells, i);
+        let dt = 0.016;
+        if !sh.active {
+            return Shell { ..sh, hit_tx: -1, hit_ty: -1, blast_t: max(0.0, sh.blast_t - dt) };
+        }
+        let nx = sh.x + sh.vx * dt;
+        let ny = sh.y + sh.vy * dt;
+        let tx = clamp(int(floor(nx)), 0, 15);
+        let ty = clamp(int(floor(ny)), 0, 9);
+        let cell = at(prev_map, vec2(float(tx), float(ty)));
+        if cell != 0 {
+            return Shell {
+                ..sh, x: nx, y: ny, active: false,
+                hit_tx: if cell == 1 { tx } else { -1 },
+                hit_ty: if cell == 1 { ty } else { -1 },
+                blast_t: 0.22
+            };
+        }
+        // Tank collision check
+        if sh.owner == 0 {
+            let hit_e = loop 4 with h = 0 {
+                let e = at(prev_enemies, index());
+                if e.alive && (e.x - nx) * (e.x - nx) + (e.y - ny) * (e.y - ny) < 0.28 { 1 } else { h }
+            };
+            if hit_e != 0 {
+                return Shell { ..sh, x: nx, y: ny, active: false, hit_tx: -1, hit_ty: -1, blast_t: 0.28 };
+            }
+        } else {
+            if (s.px - nx) * (s.px - nx) + (s.py - ny) * (s.py - ny) < 0.25 {
+                return Shell { ..sh, x: nx, y: ny, active: false, hit_tx: -1, hit_ty: -1, blast_t: 0.28 };
+            }
+        }
+        return Shell { ..sh, x: nx, y: ny, hit_tx: -1, hit_ty: -1 };
+    }
+}
+
+kernel tank.step_map@1 {
+    requires { field.read; field.write; }
+    input prev_map: Grid<Int>;
+    input shells: Rows<Shell>;
+    input state: Rows<State>;
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        if at(state, 0).reset { return arena_tile(x, y); }
+        let destroyed = loop 8 with d = 0 {
+            let sh = at(shells, index());
+            if sh.hit_tx == x && sh.hit_ty == y { 1 } else { d }
+        };
+        if destroyed != 0 { return 0; }
+        return at(prev_map, vec2(float(x), float(y)));
+    }
+}
+
+fn draw_tank(fx: Float, fy: Float, cx: Float, cy: Float, dir: Int, body: Vec3, track: Vec3) -> Vec4 {
+    let dx = fx - cx;
+    let dy = fy - cy;
+    if abs(dx) > 8.0 || abs(dy) > 8.0 { return vec4(0.0, 0.0, 0.0, 0.0); }
+    // Rotate into tank-local frame (forward = +x)
+    let lx = if dir == 0 { dx } else if dir == 2 { -dx } else if dir == 1 { dy } else { -dy };
+    let ly = if dir == 0 { dy } else if dir == 2 { -dy } else if dir == 1 { -dx } else { dx };
+    // Barrel
+    if lx >= 0.0 && lx < 7.5 && abs(ly) < 1.4 { return vec4(0.92, 0.94, 0.96, 1.0); }
+    // Tracks
+    if abs(lx) < 6.0 && abs(ly) >= 3.6 && abs(ly) < 6.2 { return vec4(track.x, track.y, track.z, 1.0); }
+    // Hull & turret
+    if abs(lx) < 5.0 && abs(ly) < 3.8 {
+        if lx * lx + ly * ly < 8.5 { return vec4(body.x * 1.15, body.y * 1.15, body.z * 1.15, 1.0); }
+        return vec4(body.x, body.y, body.z, 1.0);
+    }
+    return vec4(0.0, 0.0, 0.0, 0.0);
+}
+
+kernel tank.draw@1 {
+    requires { field.read; field.write; }
+    input map: Grid<Int>;
+    input state: Rows<State>;
+    input enemies: Rows<Enemy>;
+    input shells: Rows<Shell>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let s = at(state, 0);
+
+        // Arena: 16x10 at 16px -> 256x160 centered at x0=32, y0=16
+        let x0 = 32;
+        let y0 = 16;
+        let rx = px - x0;
+        let ry = py - y0;
+        let in_map = rx >= 0 && rx < 256 && ry >= 0 && ry < 160;
+        let col0 = if in_map {
+            let tx = rx / 16;
+            let ty = ry / 16;
+            let lx = rx % 16;
+            let ly = ry % 16;
+            let cell = at(map, vec2(float(tx), float(ty)));
+            if cell == 1 {
+                // Classic terracotta NES bricks
+                let mortar = (ly % 4 == 0) || (((lx + (ly / 4) * 4) % 8) == 0);
+                if mortar { vec3(0.26, 0.22, 0.20) } else { vec3(0.76, 0.34, 0.18) }
+            } else if cell == 2 {
+                // Riveted steel bunker
+                let bevel = lx <= 1 || ly <= 1;
+                let dark = lx >= 14 || ly >= 14;
+                let inner = lx >= 4 && lx < 12 && ly >= 4 && ly < 12;
+                if bevel { vec3(0.84, 0.88, 0.92) }
+                else if dark { vec3(0.30, 0.34, 0.40) }
+                else if inner { vec3(0.66, 0.72, 0.78) }
+                else { vec3(0.50, 0.56, 0.62) }
+            } else {
+                let grid = (lx == 0 || ly == 0);
+                if grid { vec3(0.11, 0.12, 0.14) } else { vec3(0.08, 0.09, 0.11) }
+            }
+        } else {
+            vec3(0.04, 0.05, 0.07)
+        };
+
+        // Player golden tank
+        let p_cx = float(x0) + s.px * 16.0;
+        let p_cy = float(y0) + s.py * 16.0;
+        let blink = s.invuln > 0.0 && (int(s.invuln * 18.0) & 1) == 0;
+        let pcol = if blink { vec3(1.0, 0.5, 0.5) } else { vec3(0.95, 0.76, 0.16) };
+        let pt = if s.alive { draw_tank(fx, fy, p_cx, p_cy, s.pdir, pcol, vec3(0.42, 0.32, 0.10)) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+        let col1 = if pt.w > 0.5 { vec3(pt.x, pt.y, pt.z) } else { col0 };
+
+        // 4 Enemy tanks (crimson / orange armor)
+        let col2 = loop 4 with c = col1 {
+            let e = at(enemies, index());
+            if e.alive {
+                let ec = if (index() & 1) == 0 { vec3(0.92, 0.24, 0.24) } else { vec3(0.96, 0.48, 0.18) };
+                let et = draw_tank(fx, fy, float(x0) + e.x * 16.0, float(y0) + e.y * 16.0, e.dir, ec, vec3(0.32, 0.12, 0.12));
+                if et.w > 0.5 { vec3(et.x, et.y, et.z) } else { c }
+            } else { c }
+        };
+
+        // Shells & explosion shockwaves
+        let col3 = loop 8 with c = col2 {
+            let sh = at(shells, index());
+            let sx = float(x0) + sh.x * 16.0;
+            let sy = float(y0) + sh.y * 16.0;
+            let d2 = (fx - sx) * (fx - sx) + (fy - sy) * (fy - sy);
+            if sh.active && d2 < 7.5 {
+                if sh.owner == 0 { vec3(1.0, 0.98, 0.70) } else { vec3(1.0, 0.45, 0.22) }
+            } else if sh.blast_t > 0.0 {
+                let r = (0.28 - sh.blast_t) * 36.0 + 3.0;
+                if d2 < r * r {
+                    if d2 < (r * 0.5) * (r * 0.5) { vec3(1.0, 0.96, 0.65) } else { vec3(1.0, 0.42, 0.12) }
+                } else { c }
+            } else { c }
+        };
+
+        // Top HUD bar (py < 14): score & HP armor plates
+        let col4 = if py < 14 {
+            let sc_px = draw_num(px, py, 34, 4, s.score, 4);
+            let hi = (px - 220) / 14;
+            let hlx = (px - 220) % 14;
+            let in_hp = px >= 220 && px < 276 && py >= 4 && py < 10 && hi < s.hp && hlx < 10;
+            if sc_px { vec3(1.0, 0.88, 0.34) }
+            else if in_hp { vec3(0.95, 0.76, 0.16) }
+            else { col3 }
+        } else { col3 };
+
+        // Game Over banner
+        let col5 = if !s.alive && px >= 96 && px < 224 && py >= 74 && py < 106 {
+            let border = px == 96 || px == 223 || py == 74 || py == 105;
+            let sc_px = draw_num(px, py, 148, 88, s.score, 4);
+            if border { vec3(1.0, 0.42, 0.20) }
+            else if sc_px { vec3(1.0, 0.90, 0.35) }
+            else { vec3(0.10, 0.04, 0.04) }
+        } else { col4 };
+
+        return vec4(col5.x, col5.y, col5.z, 1.0);
+    }
+}

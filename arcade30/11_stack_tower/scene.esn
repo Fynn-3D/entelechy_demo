@@ -1,0 +1,19 @@
+// 11 Stack Tower — Minimalist Precision Block Stacker (Space or Click to drop, R restart)
+use "kernels/";
+node init_blocks: stk.init_blocks@1 { domain = 12; }
+node init_state: stk.init_state@1 { domain = 1; }
+node state: stk.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+}
+node blocks: stk.step_blocks@1 {
+    domain = 12;
+    prev_blocks <~ blocks.result from init_blocks.result;
+    next_state <- state.result;
+}
+node render: stk.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    blocks <- blocks.result;
+}
+output result <- render.result;

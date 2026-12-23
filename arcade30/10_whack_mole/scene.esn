@@ -1,0 +1,6 @@
+// 10 Whack-a-Mole — Sunny Meadow 3x3 Arcade (Click popping moles or keys 1-9, R restart)
+use "kernels/";
+node init: wam.init@1 { domain = 1; }
+node state: wam.step@1 { domain = 1; prev <~ state.result from init.result; }
+node render: wam.draw@1 { domain = vec2(320, 180); state <- state.result; }
+output result <- render.result;

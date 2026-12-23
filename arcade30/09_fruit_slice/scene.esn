@@ -1,0 +1,20 @@
+// 09 Fruit Slice — Dojo Blade Slicer (Drag Mouse across flying fruits, dodge black bombs, R restart)
+use "kernels/";
+node init_items: frt.init_items@1 { domain = 6; }
+node init_state: frt.init_state@1 { domain = 1; }
+node state: frt.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_items <~ items.result from init_items.result;
+}
+node items: frt.step_items@1 {
+    domain = 6;
+    prev_items <~ items.result from init_items.result;
+    next_state <- state.result;
+}
+node render: frt.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    items <- items.result;
+}
+output result <- render.result;

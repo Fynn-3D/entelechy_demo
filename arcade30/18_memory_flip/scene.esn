@@ -1,0 +1,20 @@
+// 18 Memory Card Flip — Cozy 4x4 Pair Matcher (Click cards to flip & match 8 icons, R restart)
+use "kernels/";
+node init_cards: mem.init_cards@1 { domain = 16; }
+node init_state: mem.init_state@1 { domain = 1; }
+node state: mem.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_cards <~ cards.result from init_cards.result;
+}
+node cards: mem.step_cards@1 {
+    domain = 16;
+    prev_cards <~ cards.result from init_cards.result;
+    next_state <- state.result;
+}
+node render: mem.draw@1 {
+    domain = vec2(320, 180);
+    cards <- cards.result;
+    state <- state.result;
+}
+output result <- render.result;

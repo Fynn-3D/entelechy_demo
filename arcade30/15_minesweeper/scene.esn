@@ -1,0 +1,20 @@
+// 15 Minesweeper — Classic 12x8 Mine Field (Left-click reveal, Right-click/F flag, R restart)
+use "kernels/";
+node init_board: mine.init_board@1 { domain = vec2(12, 8); }
+node init_meta: mine.init_meta@1 { domain = 1; }
+node meta: mine.step_meta@1 {
+    domain = 1;
+    prev_meta <~ meta.result from init_meta.result;
+    prev_board <~ board.result from init_board.result;
+}
+node board: mine.step_board@1 {
+    domain = vec2(12, 8);
+    prev_board <~ board.result from init_board.result;
+    next_meta <- meta.result;
+}
+node render: mine.draw@1 {
+    domain = vec2(320, 180);
+    board <- board.result;
+    meta <- meta.result;
+}
+output result <- render.result;

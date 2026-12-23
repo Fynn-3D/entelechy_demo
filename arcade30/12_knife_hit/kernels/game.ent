@@ -1,0 +1,208 @@
+// 12 Knife Hit: Throw blades into a rotating timber target without striking embedded knives!
+
+struct Knife { ang: Float; stuck: Bool; }
+struct State {
+    rot: Float;
+    fly_y: Float; flying: Bool;
+    stuck_count: Int;
+    just_stuck_slot: Int;
+    just_stuck_ang: Float;
+    stage: Int; score: Int; alive: Bool;
+    reset_log: Bool;
+    prev_throw: Bool;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+fn ang_diff(a: Float, b: Float) -> Float {
+    let d = a - b;
+    let wrapped = d - floor((d + 3.1415926) / 6.2831852) * 6.2831852;
+    return abs(wrapped);
+}
+
+fn sd_seg(p: Vec2, a: Vec2, b: Vec2) -> Float {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 0.0001), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+kernel knf.init_knives@1 {
+    requires { field.write; }
+    output result: Rows<Knife>;
+    compute {
+        let i = element();
+        if i == 0 { return Knife { ang: 0.0, stuck: true }; }
+        if i == 1 { return Knife { ang: 3.14159, stuck: true }; }
+        return Knife { ang: 0.0, stuck: false };
+    }
+}
+
+kernel knf.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            rot: 0.0, fly_y: 158.0, flying: false,
+            stuck_count: 2, just_stuck_slot: -1, just_stuck_ang: 0.0,
+            stage: 1, score: 0, alive: true, reset_log: true, prev_throw: false, last_t: 0.0,
+        };
+    }
+}
+
+kernel knf.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_knives: Rows<Knife>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let tnow = key(32) || key(38) || pointer_down();
+        let tedge = tnow && !s.prev_throw;
+        if key(82) || (!s.alive && tedge) {
+            return State {
+                rot: 0.0, fly_y: 158.0, flying: false,
+                stuck_count: 2, just_stuck_slot: -1, just_stuck_ang: 0.0,
+                stage: 1, score: 0, alive: true, reset_log: true, prev_throw: tnow, last_t: now,
+            };
+        }
+        if !s.alive {
+            return State { ..s, just_stuck_slot: -1, reset_log: false, prev_throw: tnow, last_t: now };
+        }
+        let spin_spd = (1.6 + float(s.stage) * 0.35) * (1.0 + 0.45 * sin(now * 1.4));
+        let rot = s.rot + spin_spd * dt_s;
+        let flying0 = s.flying || tedge;
+        let fly_y0 = if flying0 { s.fly_y - 460.0 * dt_s } else { 158.0 };
+
+        // Impact with bottom of log (center 160, 72, radius 32 -> impact at y = 104)
+        if flying0 && fly_y0 <= 104.0 {
+            let impact_ang = 1.570796 - rot;
+            let clash = loop 10 with hit = false {
+                let k = at(prev_knives, index());
+                hit || (k.stuck && ang_diff(k.ang, impact_ang) < 0.26)
+            };
+            if clash {
+                return State {
+                    ..s, rot: rot, fly_y: 104.0, flying: false,
+                    alive: false, just_stuck_slot: -1, reset_log: false, prev_throw: tnow, last_t: now,
+                };
+            }
+            let ncount = s.stuck_count + 1;
+            let cleared = ncount >= 9;
+            return State {
+                rot: rot, fly_y: 158.0, flying: false,
+                stuck_count: if cleared { 2 } else { ncount },
+                just_stuck_slot: if cleared { -1 } else { s.stuck_count },
+                just_stuck_ang: impact_ang,
+                stage: s.stage + int(cleared),
+                score: s.score + 10 + if cleared { 50 } else { 0 },
+                alive: true, reset_log: cleared, prev_throw: tnow, last_t: now,
+            };
+        }
+        return State {
+            ..s, rot: rot, fly_y: fly_y0, flying: flying0,
+            just_stuck_slot: -1, reset_log: false, prev_throw: tnow, last_t: now,
+        };
+    }
+}
+
+kernel knf.step_knives@1 {
+    requires { field.read; field.write; }
+    input prev_knives: Rows<Knife>;
+    input next_state: Rows<State>;
+    output result: Rows<Knife>;
+    compute {
+        let s = at(next_state, 0);
+        let i = element();
+        if s.reset_log {
+            if i == 0 { return Knife { ang: 0.0, stuck: true }; }
+            if i == 1 { return Knife { ang: 3.14159, stuck: true }; }
+            return Knife { ang: 0.0, stuck: false };
+        }
+        if i == s.just_stuck_slot {
+            return Knife { ang: s.just_stuck_ang, stuck: true };
+        }
+        return sample(prev_knives);
+    }
+}
+
+kernel knf.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input knives: Rows<Knife>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let p = vec2(float(px), float(py));
+        let s = at(state, 0);
+
+        let bg = mix(vec3(0.08, 0.11, 0.16), vec3(0.05, 0.07, 0.11), float(py) / 180.0);
+        if draw_num(px, py, 290, 8, s.score) { return vec4(1.0, 0.88, 0.35, 1.0); }
+
+        // Remaining knives indicator on left
+        let rem = max(9 - s.stuck_count, 0);
+        let krow = (160 - py) / 10;
+        if px >= 14 && px < 28 && krow >= 0 && krow < rem && ((160 - py) % 10) < 4 {
+            return vec4(0.82, 0.90, 0.98, 1.0);
+        }
+
+        // Embedded spinning knives around log center (160, 72)
+        let center = vec2(160.0, 72.0);
+        let kcol = loop 10 with best = vec4(0.0, 0.0, 0.0, 0.0) {
+            let k = at(knives, index());
+            if !k.stuck { best }
+            else {
+                let a = k.ang + s.rot;
+                let dir = vec2(cos(a), sin(a));
+                let d_blade = sd_seg(p, center + dir * 28.0, center + dir * 44.0);
+                let d_handle = sd_seg(p, center + dir * 44.0, center + dir * 55.0);
+                if d_blade < 2.2 { vec4(0.86, 0.92, 0.98, 1.0) }
+                else if d_handle < 2.8 { vec4(0.22, 0.18, 0.24, 1.0) }
+                else { best }
+            }
+        };
+
+        // Rotating wooden timber log
+        let rel = p - center;
+        let ld = length(rel);
+        if ld < 32.0 {
+            let ring = sin(ld * 0.85 + sin(atan2(rel.y, rel.x) * 4.0 - s.rot * 4.0) * 0.8);
+            let bark = ld > 27.5;
+            let wood = if bark { vec3(0.36, 0.20, 0.10) }
+                else if ring > 0.3 { vec3(0.76, 0.56, 0.32) }
+                else { vec3(0.64, 0.44, 0.24) };
+            return vec4(if s.alive { wood } else { wood * vec3(1.1, 0.5, 0.5) }, 1.0);
+        }
+        if kcol.w > 0.5 { return kcol; }
+
+        // Ready / flying knife at x = 160
+        let ky = s.fly_y;
+        if abs(p.x - 160.0) < 2.2 && p.y >= ky && p.y < ky + 14.0 { return vec4(0.90, 0.95, 1.0, 1.0); }
+        if abs(p.x - 160.0) < 3.0 && p.y >= ky + 14.0 && p.y < ky + 24.0 { return vec4(0.85, 0.28, 0.24, 1.0); }
+        return vec4(bg, 1.0);
+    }
+}

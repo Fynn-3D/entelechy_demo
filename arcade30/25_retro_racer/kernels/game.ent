@@ -1,0 +1,286 @@
+// 25 OutRun Synthwave Racer: Pseudo-3D curving sunset highway, oncoming traffic weave, nitro boost.
+
+struct State {
+    car_x: Float;     // -1.0 (left) .. 1.0 (right)
+    steer: Float;     // visual lean -1..1
+    speed: Float;     // road units/sec
+    dist: Float;
+    score: Int;
+    alive: Bool;
+    reset: Bool;
+    last_t: Float;
+    seed: Int;
+}
+
+struct Traffic {
+    lane: Float;      // -0.62, 0.0, +0.62
+    z: Float;         // 0.0 (horizon) .. 1.0 (player)
+    speed: Float;
+    color_id: Int;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 4 { 10000 } else if shift == 3 { 1000 } else if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+fn road_curve(dist: Float, z: Float) -> Float {
+    // Smooth S-bend curve bending stronger near horizon (small z)
+    let bend = sin(dist * 0.045) * 46.0 + cos(dist * 0.023) * 24.0;
+    let inv = 1.0 - z;
+    return bend * inv * inv;
+}
+
+fn lane_coord(id: Int) -> Float {
+    let m = id % 3;
+    return if m == 0 { -0.62 } else if m == 1 { 0.0 } else { 0.62 };
+}
+
+kernel racer.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            car_x: 0.0, steer: 0.0, speed: 12.0, dist: 0.0, score: 0,
+            alive: true, reset: true, last_t: 0.0, seed: 25025
+        };
+    }
+}
+
+kernel racer.init_cars@1 {
+    requires { field.write; }
+    output result: Rows<Traffic>;
+    compute {
+        let i = element();
+        let s = rng(add_wrap(mul_wrap(i + 1, 1453), 881));
+        // Keep nearest car off center lane so player never crashes immediately on spawn
+        let lane_i = if i == 4 { 0 } else if i == 3 { 2 } else { i };
+        return Traffic {
+            lane: lane_coord(lane_i), z: 0.08 + float(i) * 0.14,
+            speed: 0.42 + float(i % 2) * 0.08, color_id: i % 3, seed: s
+        };
+    }
+}
+
+kernel racer.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    input prev_cars: Rows<Traffic>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        if key(82) || (!s.alive && (pointer_down() || key(32))) {
+            return State {
+                car_x: 0.0, steer: 0.0, speed: 12.0, dist: 0.0, score: 0,
+                alive: true, reset: true, last_t: now, seed: rng(add_wrap(s.seed, 37))
+            };
+        }
+        if !s.alive {
+            return State { ..s, reset: false, last_t: now };
+        }
+
+        let kl = key(37) || key(65);
+        let kr = key(39) || key(68);
+        let boost = key(38) || key(87) || key(32);
+        let ptr = pointer();
+        let st_in = if kl { -1.0 } else if kr { 1.0 }
+            else if pointer_down() { clamp((ptr.x - 160.0) / 80.0 - s.car_x, -1.0, 1.0) }
+            else { 0.0 };
+
+        let target_spd = min(32.0, 14.0 + s.dist * 0.018) + (if boost { 7.5 } else { 0.0 });
+        let nspd = s.speed + (target_spd - s.speed) * min(1.0, dt * 3.5);
+        let ndist = s.dist + nspd * dt;
+        // Subtle centrifugal pull on curves
+        let curve_pull = sin(ndist * 0.045) * 0.14;
+        let ncar_x = clamp(s.car_x + (st_in * 1.95 - curve_pull) * dt, -1.05, 1.05);
+
+        // Collision check with oncoming cars in the player z-band [0.84 .. 0.99]
+        let crashed = loop 5 with hit = 0 {
+            let c = at(prev_cars, index());
+            if c.z > 0.84 && c.z < 0.99 && abs(c.lane - ncar_x) < 0.34 { 1 } else { hit }
+        };
+
+        return State {
+            car_x: ncar_x, steer: st_in, speed: nspd, dist: ndist,
+            score: int(ndist * 4.0), alive: crashed == 0, reset: false,
+            last_t: now, seed: rng(add_wrap(s.seed, 19))
+        };
+    }
+}
+
+kernel racer.step_cars@1 {
+    requires { field.read; field.write; }
+    input prev_cars: Rows<Traffic>;
+    input state: Rows<State>;
+    output result: Rows<Traffic>;
+    compute {
+        let i = element();
+        let s = at(state, 0);
+        if s.reset {
+            let sd = rng(add_wrap(mul_wrap(i + 1, 1453), s.seed));
+            let lane_i = if i == 4 { 0 } else if i == 3 { 2 } else { i };
+            return Traffic {
+                lane: lane_coord(lane_i), z: 0.08 + float(i) * 0.14,
+                speed: 0.42 + float(i % 2) * 0.08, color_id: i % 3, seed: sd
+            };
+        }
+        let c = at(prev_cars, i);
+        if !s.alive { return c; }
+        let nz = c.z + (s.speed * 0.024 + c.speed * 0.35) * 0.016;
+        if nz > 1.12 {
+            let ns = rng(add_wrap(c.seed, add_wrap(s.score, mul_wrap(i + 3, 97))));
+            return Traffic {
+                lane: lane_coord(ns), z: 0.02,
+                speed: 0.38 + float((ns >>> 4) & 3) * 0.07,
+                color_id: (ns >>> 8) % 3, seed: ns
+            };
+        }
+        return Traffic { ..c, z: nz };
+    }
+}
+
+kernel racer.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input cars: Rows<Traffic>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let s = at(state, 0);
+
+        let horizon = 74.0;
+        let col0 = if fy < horizon {
+            // Synthwave gradient sky + retro striped sun + purple mountain ridge
+            let sky_t = fy / horizon;
+            let sky = mix(vec3(0.08, 0.04, 0.24), vec3(0.92, 0.26, 0.48), sky_t * sky_t);
+            let sun_cx = 160.0 - sin(s.dist * 0.045) * 20.0;
+            let sun_cy = 52.0;
+            let sd = length(vec2(fx - sun_cx, fy - sun_cy));
+            let sun_slice = (fy < 48.0) || (((int(fy) / 2) & 1) == 0);
+            let with_sun = if sd < 24.0 && sun_slice {
+                mix(vec3(1.0, 0.94, 0.34), vec3(1.0, 0.32, 0.52), clamp((fy - 28.0) / 48.0, 0.0, 1.0))
+            } else { sky };
+            // Jagged synthwave mountain silhouette
+            let m_x = fx + s.dist * 0.6;
+            let m_h = 8.0 + abs(sin(m_x * 0.032)) * 12.0 + abs(cos(m_x * 0.078)) * 7.0;
+            if fy > horizon - m_h { vec3(0.14, 0.05, 0.24) } else { with_sun }
+        } else {
+            // Pseudo-3D perspective highway
+            let z = clamp((fy - horizon) / (180.0 - horizon), 0.005, 1.0);
+            let inv_z = 1.0 / max(z, 0.025);
+            let stripe = (int(inv_z * 1.65 + s.dist * 0.55) & 1) == 0;
+            let road_cx = 160.0 + road_curve(s.dist, z) - s.car_x * 38.0 * z;
+            let half_w = 14.0 + z * 108.0;
+            let dx = fx - road_cx;
+            let adx = abs(dx);
+            let curb_w = 2.0 + z * 9.0;
+            if adx > half_w + curb_w {
+                // Neon purple grid desert floor
+                if stripe { vec3(0.11, 0.05, 0.20) } else { vec3(0.08, 0.035, 0.16) }
+            } else if adx > half_w {
+                // Red & white OutRun rumble curbs
+                if stripe { vec3(0.96, 0.22, 0.28) } else { vec3(0.96, 0.94, 0.96) }
+            } else {
+                // Asphalt + dashed cyan lane dividers at +/- 1/3 half_w
+                let lane_div = abs(adx - half_w * 0.34) < (0.8 + z * 1.5);
+                if lane_div && stripe { vec3(0.24, 0.94, 1.0) }
+                else if stripe { vec3(0.16, 0.15, 0.22) }
+                else { vec3(0.13, 0.12, 0.19) }
+            }
+        };
+
+        // Render 5 perspective traffic cars
+        let col1 = loop 5 with c = col0 {
+            let t = at(cars, index());
+            if t.z > 0.02 && t.z < 1.06 {
+                let cy = horizon + t.z * (180.0 - horizon);
+                let road_cx = 160.0 + road_curve(s.dist, t.z) - s.car_x * 38.0 * t.z;
+                let half_w = 14.0 + t.z * 108.0;
+                let cx = road_cx + t.lane * half_w * 0.92;
+                let cw = 3.0 + t.z * 16.0;
+                let ch = 2.5 + t.z * 12.0;
+                let lx = fx - cx;
+                let ly = fy - (cy - ch * 0.5);
+                if abs(lx) < cw && abs(ly) < ch * 0.65 {
+                    let body = if t.color_id == 0 { vec3(0.18, 0.84, 0.98) }
+                        else if t.color_id == 1 { vec3(0.98, 0.78, 0.18) }
+                        else { vec3(0.32, 0.95, 0.45) };
+                    let wind = ly < -ch * 0.15 && abs(lx) < cw * 0.68;
+                    let lamp = ly > ch * 0.1 && abs(abs(lx) - cw * 0.65) < cw * 0.22;
+                    if wind { vec3(0.12, 0.16, 0.28) }
+                    else if lamp { vec3(1.0, 0.25, 0.28) }
+                    else { body }
+                } else { c }
+            } else { c }
+        };
+
+        // Player OutRun sports supercar at bottom center
+        let pcx = 160.0 + s.steer * 5.0;
+        let pcy = 156.0;
+        let plx = fx - pcx;
+        let ply = fy - pcy;
+        let in_chassis = abs(plx) < 20.0 && ply > -9.0 && ply < 11.0;
+        let in_roof = abs(plx) < 13.0 && ply >= -14.0 && ply <= -7.0;
+        let in_wheels = (abs(plx) >= 14.0 && abs(plx) < 21.0) && (ply >= 5.0 && ply < 13.0);
+        let col2 = if in_wheels { vec3(0.08, 0.08, 0.10) }
+            else if in_roof { if abs(plx) < 10.0 && ply > -12.0 { vec3(0.18, 0.26, 0.44) } else { vec3(0.94, 0.16, 0.28) } }
+            else if in_chassis {
+                let tail = ply > -1.0 && ply < 4.0 && abs(abs(plx) - 13.0) < 4.5;
+                let plate = abs(plx) < 5.0 && ply > 2.0 && ply < 7.0;
+                if !s.alive && (((px + py) & 3) == 0) { vec3(1.0, 0.65, 0.15) }
+                else if tail { vec3(1.0, 0.22, 0.18) }
+                else if plate { vec3(1.0, 0.90, 0.35) }
+                else if ply < -4.0 { vec3(1.0, 0.28, 0.36) }
+                else { vec3(0.86, 0.12, 0.24) }
+            } else { col1 };
+
+        // Top HUD: Distance score & Speedometer bar
+        let sc_px = draw_num(px, py, 10, 6, s.score, 5);
+        let spd_val = int(s.speed * 10.0);
+        let sp_px = draw_num(px, py, 276, 6, spd_val, 3);
+        let in_bar = px >= 200 && px < 268 && py >= 6 && py < 11;
+        let bar_on = float(px - 200) < (s.speed / 38.0) * 68.0;
+        let col3 = if sc_px { vec3(1.0, 0.92, 0.38) }
+            else if sp_px { vec3(0.28, 0.96, 1.0) }
+            else if in_bar { if bar_on { vec3(1.0, 0.30, 0.65) } else { vec3(0.16, 0.08, 0.24) } }
+            else { col2 };
+
+        // Crash banner
+        let col4 = if !s.alive && px >= 96 && px < 224 && py >= 74 && py < 106 {
+            let border = px == 96 || px == 223 || py == 74 || py == 105;
+            let s2 = draw_num(px, py, 140, 88, s.score, 5);
+            if border { vec3(1.0, 0.30, 0.60) }
+            else if s2 { vec3(1.0, 0.92, 0.38) }
+            else { vec3(0.10, 0.04, 0.14) }
+        } else { col3 };
+
+        return vec4(col4.x, col4.y, col4.z, 1.0);
+    }
+}

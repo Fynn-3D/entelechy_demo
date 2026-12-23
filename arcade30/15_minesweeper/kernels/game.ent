@@ -1,0 +1,213 @@
+// 15 Minesweeper: 12x8 minefield with bit-packed cells (bit0=mine, bit1=revealed, bit2=flagged)
+// and automatic zero-neighbor flood-fill spread each frame!
+
+struct Meta {
+    click_x: Int; click_y: Int;
+    flag_mode: Bool;
+    dead: Bool; won: Bool;
+    reset: Bool;
+    prev_l: Bool; prev_r: Bool;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn is_mine_init(x: Int, y: Int, seed: Int) -> Int {
+    // Keep center 2x2 safe so first click feels welcoming
+    if x >= 5 && x <= 6 && y >= 3 && y <= 4 { return 0; }
+    return if (rng(seed + x * 73 + y * 151) % 6) == 0 { 1 } else { 0 };
+}
+
+fn adj_mines(board: Grid<Int>, x: Int, y: Int) -> Int {
+    return loop 9 with sum = 0 {
+        let dx = (index() % 3) - 1;
+        let dy = (index() / 3) - 1;
+        let nx = x + dx;
+        let ny = y + dy;
+        let in_b = nx >= 0 && nx < 12 && ny >= 0 && ny < 8 && !(dx == 0 && dy == 0);
+        sum + if in_b { at(board, vec2(float(nx), float(ny))) & 1 } else { 0 }
+    };
+}
+
+kernel mine.init_board@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        let m = is_mine_init(x, y, 1515);
+        // Reveal a single safe starter cell at (5, 3) so board shows immediate classic Minesweeper look
+        let rev = if x == 5 && y == 3 { 2 } else { 0 };
+        return m | rev;
+    }
+}
+
+kernel mine.init_meta@1 {
+    requires { field.write; }
+    output result: Rows<Meta>;
+    compute {
+        return Meta {
+            click_x: -1, click_y: -1, flag_mode: false,
+            dead: false, won: false, reset: true, prev_l: false, prev_r: false, seed: 1515,
+        };
+    }
+}
+
+kernel mine.step_meta@1 {
+    requires { field.read; field.write; input.read; }
+    input prev_meta: Rows<Meta>;
+    input prev_board: Grid<Int>;
+    output result: Rows<Meta>;
+    compute {
+        let m = at(prev_meta, 0);
+        let lnow = pointer_down();
+        let rnow = button(1) || key(70);
+        let ledge = lnow && !m.prev_l;
+        let redge = rnow && !m.prev_r;
+        if key(82) || ((m.dead || m.won) && (key(32) || ledge)) {
+            return Meta {
+                click_x: -1, click_y: -1, flag_mode: false,
+                dead: false, won: false, reset: true, prev_l: lnow, prev_r: rnow, seed: rng(m.seed + 101),
+            };
+        }
+        let p = pointer();
+        let gx = int(floor((p.x - 52.0) / 18.0));
+        let gy = int(floor((p.y - 24.0) / 18.0));
+        let in_b = gx >= 0 && gx < 12 && gy >= 0 && gy < 8;
+        let cx = if (ledge || redge) && in_b && !m.dead && !m.won { gx } else { -1 };
+        let cy = if cx >= 0 { gy } else { -1 };
+        let hit_mine = cx >= 0 && !redge && (at(prev_board, vec2(float(cx), float(cy))) & 5) == 1;
+
+        // Check win: zero unrevealed safe cells
+        let safe_hidden = loop 96 with cnt = 0 {
+            let v = at(prev_board, vec2(float(index() % 12), float(index() / 12)));
+            cnt + int((v & 1) == 0 && (v & 2) == 0)
+        };
+        return Meta {
+            click_x: cx, click_y: cy, flag_mode: redge,
+            dead: m.dead || hit_mine, won: !m.dead && safe_hidden == 0,
+            reset: false, prev_l: lnow, prev_r: rnow, seed: m.seed,
+        };
+    }
+}
+
+kernel mine.step_board@1 {
+    requires { field.read; field.write; }
+    input prev_board: Grid<Int>;
+    input next_meta: Rows<Meta>;
+    output result: Grid<Int>;
+    compute {
+        let m = at(next_meta, 0);
+        let x = int(coord().x);
+        let y = int(coord().y);
+        if m.reset {
+            let mine = is_mine_init(x, y, m.seed);
+            let rev = if x == 5 && y == 3 { 2 } else { 0 };
+            return mine | rev;
+        }
+        let v = sample(prev_board);
+        if x == m.click_x && y == m.click_y {
+            if m.flag_mode {
+                if (v & 2) == 0 { return v ^ 4; }
+                return v;
+            }
+            if (v & 4) == 0 { return v | 2; }
+            return v;
+        }
+        // Cellular flood-fill: if any neighbor is revealed AND has 0 adjacent mines, reveal this safe cell!
+        if (v & 7) == 0 {
+            let spread = loop 9 with ok = false {
+                let dx = (index() % 3) - 1;
+                let dy = (index() / 3) - 1;
+                let nx = x + dx;
+                let ny = y + dy;
+                if ok || nx < 0 || nx >= 12 || ny < 0 || ny >= 8 || (dx == 0 && dy == 0) { ok }
+                else {
+                    let nv = at(prev_board, vec2(float(nx), float(ny)));
+                    (nv & 2) != 0 && (nv & 1) == 0 && adj_mines(prev_board, nx, ny) == 0
+                }
+            };
+            if spread { return v | 2; }
+        }
+        return v;
+    }
+}
+
+fn num_color(n: Int) -> Vec3 {
+    return if n == 1 { vec3(0.10, 0.24, 0.92) }
+        else if n == 2 { vec3(0.08, 0.56, 0.16) }
+        else if n == 3 { vec3(0.88, 0.14, 0.16) }
+        else if n == 4 { vec3(0.10, 0.10, 0.54) }
+        else { vec3(0.62, 0.10, 0.14) };
+}
+
+kernel mine.draw@1 {
+    requires { field.read; field.write; }
+    input board: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let m = at(meta, 0);
+
+        // Classic Win95 gray chrome frame
+        let bg = vec3(0.75, 0.75, 0.75);
+        // Smiley status badge top center (152..168, 4..20)
+        if px >= 152 && px < 168 && py >= 4 && py < 20 {
+            let d = length(vec2(float(px) - 160.0, float(py) - 12.0));
+            if d < 6.5 {
+                let eye = (abs(px - 158) <= 0 || abs(px - 162) <= 0) && py == 10;
+                if eye { return vec4(0.08, 0.08, 0.08, 1.0); }
+                return vec4(if m.dead { vec3(0.96, 0.28, 0.28) } else if m.won { vec3(0.28, 0.92, 0.42) } else { vec3(0.98, 0.88, 0.16) }, 1.0);
+            }
+            return vec4(0.82, 0.82, 0.82, 1.0);
+        }
+
+        // 12x8 board at x=52..268 (216px), y=24..168 (144px), cell=18px
+        let gx = (px - 52) / 18;
+        let gy = (py - 24) / 18;
+        if px >= 52 && px < 268 && py >= 24 && py < 168 && gx >= 0 && gx < 12 && gy >= 0 && gy < 8 {
+            let lx = (px - 52) % 18;
+            let ly = (py - 24) % 18;
+            let v = at(board, vec2(float(gx), float(gy)));
+            let mine = (v & 1) != 0;
+            let rev = (v & 2) != 0 || (m.dead && mine);
+            let flag = (v & 4) != 0;
+            if rev {
+                if lx == 0 || ly == 0 { return vec4(0.55, 0.55, 0.55, 1.0); }
+                if mine {
+                    let md = length(vec2(float(lx) - 9.0, float(ly) - 9.0));
+                    if md < 4.8 { return vec4(0.08, 0.08, 0.10, 1.0); }
+                    return vec4(if (v & 2) != 0 { vec3(0.95, 0.22, 0.22) } else { vec3(0.72, 0.72, 0.72) }, 1.0);
+                }
+                let n = adj_mines(board, gx, gy);
+                if n > 0 && digit3x5(n, (lx - 6) / 2, (ly - 4) / 2) {
+                    return vec4(num_color(n), 1.0);
+                }
+                return vec4(0.72, 0.72, 0.72, 1.0);
+            }
+            // Raised Win95 bevel
+            if lx < 2 || ly < 2 { return vec4(0.95, 0.95, 0.95, 1.0); }
+            if lx >= 16 || ly >= 16 { return vec4(0.45, 0.45, 0.45, 1.0); }
+            if flag {
+                if lx >= 6 && lx <= 12 && ly >= 4 && ly <= 9 { return vec4(0.92, 0.12, 0.16, 1.0); }
+                if lx == 9 && ly >= 9 && ly <= 13 { return vec4(0.10, 0.10, 0.10, 1.0); }
+            }
+            return vec4(0.78, 0.78, 0.78, 1.0);
+        }
+        return vec4(bg, 1.0);
+    }
+}

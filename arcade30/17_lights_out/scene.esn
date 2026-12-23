@@ -1,0 +1,20 @@
+// 17 Lights Out — Cyber-Gold 5x5 Toggle Logic Puzzle (Click tiles to clear all lights, R restart)
+use "kernels/";
+node init_board: lo.init_board@1 { domain = vec2(5, 5); }
+node init_meta: lo.init_meta@1 { domain = 1; }
+node meta: lo.step_meta@1 {
+    domain = 1;
+    prev_meta <~ meta.result from init_meta.result;
+    prev_board <~ board.result from init_board.result;
+}
+node board: lo.step_board@1 {
+    domain = vec2(5, 5);
+    prev_board <~ board.result from init_board.result;
+    next_meta <- meta.result;
+}
+node render: lo.draw@1 {
+    domain = vec2(320, 180);
+    board <- board.result;
+    meta <- meta.result;
+}
+output result <- render.result;

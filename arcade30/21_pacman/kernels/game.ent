@@ -1,0 +1,390 @@
+// 21 Dot Chomp Maze: 15x11 neon cobalt maze, buffered turns, power pellets, 3 ghosts.
+
+struct Meta {
+    px: Float;
+    py: Float;
+    dir: Int;      // 0=right, 1=down, 2=left, 3=up
+    want_dir: Int;
+    g0x: Float;
+    g0y: Float;
+    g0d: Int;
+    g1x: Float;
+    g1y: Float;
+    g1d: Int;
+    g2x: Float;
+    g2y: Float;
+    g2d: Int;
+    fright_t: Float;
+    score: Int;
+    lives: Int;
+    eat_x: Int;
+    eat_y: Int;
+    anim_t: Float;
+    alive: Bool;
+    reset: Bool;
+    last_t: Float;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 3 { 1000 } else if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+// Symmetric 15x11 arcade maze: 1=wall, 2=pellet, 3=power pellet, 0=empty
+fn maze_layout(x: Int, y: Int) -> Int {
+    if x == 0 || x == 14 || y == 0 || y == 10 { return 1; }
+    let sx = if x > 7 { 14 - x } else { x };
+    // Power pellets in 4 inner corners
+    if sx == 1 && (y == 1 || y == 9) { return 3; }
+    // Symmetric pillar blocks
+    if (y == 2 || y == 8) && (sx == 2 || sx == 3 || sx == 5 || sx == 6) { return 1; }
+    if y == 4 && (sx == 2 || sx == 4 || sx == 6) { return 1; }
+    if y == 5 && sx == 4 { return 1; }
+    if y == 6 && (sx == 2 || sx == 6) { return 1; }
+    if y == 3 && sx == 7 { return 1; }
+    if y == 7 && sx == 7 { return 1; }
+    // Player start empty
+    if x == 7 && y == 9 { return 0; }
+    // Ghost house center empty
+    if y == 5 && (x == 6 || x == 7 || x == 8) { return 0; }
+    return 2;
+}
+
+fn is_wall(tx: Int, ty: Int) -> Bool {
+    if tx < 0 || tx >= 15 || ty < 0 || ty >= 11 { return true; }
+    return maze_layout(tx, ty) == 1;
+}
+
+fn dir_dx(d: Int) -> Int {
+    return if d == 0 { 1 } else if d == 2 { -1 } else { 0 };
+}
+
+fn dir_dy(d: Int) -> Int {
+    return if d == 1 { 1 } else if d == 3 { -1 } else { 0 };
+}
+
+// Advance a grid-rail actor smoothly, turning at tile centers
+fn step_ghost(gx: Float, gy: Float, gd: Int, tx_target: Float, ty_target: Float, speed: Float, dt: Float, seed: Int) -> Vec3 {
+    let cx = floor(gx + 0.5);
+    let cy = floor(gy + 0.5);
+    let dist_c = abs(gx - cx) + abs(gy - cy);
+    let nd = if dist_c < 0.08 {
+        let icx = int(cx);
+        let icy = int(cy);
+        let rev = (gd + 2) & 3;
+        // Evaluate all 4 directions, preferring non-reverse valid moves closest to target
+        let best = loop 4 with b = vec2(99999.0, float(gd)) {
+            let cand = index();
+            let nx = icx + dir_dx(cand);
+            let ny = icy + dir_dy(cand);
+            if !is_wall(nx, ny) {
+                let dx = float(nx) - tx_target;
+                let dy = float(ny) - ty_target;
+                let rev_pen = if cand == rev { 200.0 } else { 0.0 };
+                let jitter = float((rng(add_wrap(seed, cand * 31)) & 15)) * 0.25;
+                let cost = dx * dx + dy * dy + rev_pen + jitter;
+                if cost < b.x { vec2(cost, float(cand)) } else { b }
+            } else { b }
+        };
+        int(best.y)
+    } else { gd };
+
+    let step = speed * dt;
+    let mx = float(dir_dx(nd));
+    let my = float(dir_dy(nd));
+    let cand_x = if nd == 1 || nd == 3 { cx } else { gx + mx * step };
+    let cand_y = if nd == 0 || nd == 2 { cy } else { gy + my * step };
+    let ahead_x = int(floor(cand_x + 0.5 + mx * 0.42));
+    let ahead_y = int(floor(cand_y + 0.5 + my * 0.42));
+    if is_wall(ahead_x, ahead_y) {
+        return vec3(cx, cy, float((nd + 2) & 3));
+    }
+    return vec3(cand_x, cand_y, float(nd));
+}
+
+kernel pac.init_maze@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute {
+        return maze_layout(int(coord().x), int(coord().y));
+    }
+}
+
+kernel pac.init_meta@1 {
+    requires { field.write; }
+    output result: Rows<Meta>;
+    compute {
+        return Meta {
+            px: 7.0, py: 9.0, dir: 0, want_dir: 0,
+            g0x: 7.0, g0y: 5.0, g0d: 3,
+            g1x: 6.0, g1y: 5.0, g1d: 2,
+            g2x: 8.0, g2y: 5.0, g2d: 0,
+            fright_t: 0.0, score: 0, lives: 3, eat_x: -1, eat_y: -1,
+            anim_t: 0.0, alive: true, reset: true, last_t: 0.0, seed: 21021
+        };
+    }
+}
+
+kernel pac.step_meta@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_meta: Rows<Meta>;
+    input prev_maze: Grid<Int>;
+    output result: Rows<Meta>;
+    compute {
+        let m = at(prev_meta, 0);
+        let now = time();
+        let dt = if m.last_t <= 0.0 { 0.016 } else { clamp(now - m.last_t, 0.0, 0.04) };
+        if key(82) || (!m.alive && (pointer_down() || key(32))) {
+            return Meta {
+                px: 7.0, py: 9.0, dir: 0, want_dir: 0,
+                g0x: 7.0, g0y: 5.0, g0d: 3,
+                g1x: 6.0, g1y: 5.0, g1d: 2,
+                g2x: 8.0, g2y: 5.0, g2d: 0,
+                fright_t: 0.0, score: 0, lives: 3, eat_x: -1, eat_y: -1,
+                anim_t: 0.0, alive: true, reset: true, last_t: now, seed: rng(add_wrap(m.seed, 41))
+            };
+        }
+        if !m.alive {
+            return Meta { ..m, eat_x: -1, eat_y: -1, reset: false, last_t: now };
+        }
+
+        let want = if key(39) || key(68) { 0 }
+            else if key(40) || key(83) { 1 }
+            else if key(37) || key(65) { 2 }
+            else if key(38) || key(87) { 3 }
+            else { m.want_dir };
+
+        // Player movement with buffered corner turning
+        let cx = floor(m.px + 0.5);
+        let cy = floor(m.py + 0.5);
+        let icx = int(cx);
+        let icy = int(cy);
+        let near_center = abs(m.px - cx) < 0.14 && abs(m.py - cy) < 0.14;
+        let can_want = !is_wall(icx + dir_dx(want), icy + dir_dy(want));
+        let reverse_ok = ((want + 2) & 3) == m.dir;
+        let pdir = if (near_center && can_want) || (reverse_ok && can_want) { want } else { m.dir };
+        let pspd = 4.6;
+        let pmx = float(dir_dx(pdir));
+        let pmy = float(dir_dy(pdir));
+        let snap_x = if pdir == 1 || pdir == 3 { cx } else { m.px + pmx * pspd * dt };
+        let snap_y = if pdir == 0 || pdir == 2 { cy } else { m.py + pmy * pspd * dt };
+        let ahead_x = int(floor(snap_x + 0.5 + pmx * 0.44));
+        let ahead_y = int(floor(snap_y + 0.5 + pmy * 0.44));
+        let npx = if is_wall(ahead_x, ahead_y) { cx } else { snap_x };
+        let npy = if is_wall(ahead_x, ahead_y) { cy } else { snap_y };
+
+        // Check pellet eat on current tile
+        let ptx = clamp(int(floor(npx + 0.5)), 0, 14);
+        let pty = clamp(int(floor(npy + 0.5)), 0, 10);
+        let cell = at(prev_maze, vec2(float(ptx), float(pty)));
+        let ate_dot = cell == 2;
+        let ate_pow = cell == 3;
+        let nfright0 = if ate_pow { 7.5 } else { max(0.0, m.fright_t - dt) };
+
+        // Step 3 ghosts (chase when normal, flee to corners when frightened!)
+        let gspd = if nfright0 > 0.0 { 2.4 } else { 3.35 };
+        let t0x = if nfright0 > 0.0 { 1.0 } else { npx };
+        let t0y = if nfright0 > 0.0 { 1.0 } else { npy };
+        let t1x = if nfright0 > 0.0 { 13.0 } else { npx + pmx * 3.0 };
+        let t1y = if nfright0 > 0.0 { 1.0 } else { npy + pmy * 3.0 };
+        let t2x = if nfright0 > 0.0 { 13.0 } else { 14.0 - npx };
+        let t2y = if nfright0 > 0.0 { 9.0 } else { 10.0 - npy };
+
+        let g0 = step_ghost(m.g0x, m.g0y, m.g0d, t0x, t0y, gspd, dt, add_wrap(m.seed, 11));
+        let g1 = step_ghost(m.g1x, m.g1y, m.g1d, t1x, t1y, gspd * 0.94, dt, add_wrap(m.seed, 29));
+        let g2 = step_ghost(m.g2x, m.g2y, m.g2d, t2x, t2y, gspd * 0.89, dt, add_wrap(m.seed, 47));
+
+        // Ghost collision checks
+        let h0 = (g0.x - npx) * (g0.x - npx) + (g0.y - npy) * (g0.y - npy) < 0.36;
+        let h1 = (g1.x - npx) * (g1.x - npx) + (g1.y - npy) * (g1.y - npy) < 0.36;
+        let h2 = (g2.x - npx) * (g2.x - npx) + (g2.y - npy) * (g2.y - npy) < 0.36;
+        let chomp_g = nfright0 > 0.0 && (h0 || h1 || h2);
+        let died_hit = nfright0 <= 0.0 && (h0 || h1 || h2);
+
+        let fg0x = if (chomp_g && h0) || died_hit { 7.0 } else { g0.x };
+        let fg0y = if (chomp_g && h0) || died_hit { 5.0 } else { g0.y };
+        let fg1x = if (chomp_g && h1) || died_hit { 6.0 } else { g1.x };
+        let fg1y = if (chomp_g && h1) || died_hit { 5.0 } else { g1.y };
+        let fg2x = if (chomp_g && h2) || died_hit { 8.0 } else { g2.x };
+        let fg2y = if (chomp_g && h2) || died_hit { 5.0 } else { g2.y };
+
+        let fpx = if died_hit { 7.0 } else { npx };
+        let fpy = if died_hit { 9.0 } else { npy };
+        let nlives = max(0, m.lives - if died_hit { 1 } else { 0 });
+        let nscore = m.score + (if ate_dot { 10 } else if ate_pow { 50 } else { 0 }) + (if chomp_g { 200 } else { 0 });
+
+        // Check if all pellets cleared -> refill maze for next round!
+        let rem = loop 165 with cnt = 0 {
+            let idx = index();
+            let v = at(prev_maze, vec2(float(idx % 15), float(idx / 15)));
+            if v == 2 || v == 3 { cnt + 1 } else { cnt }
+        };
+        let cleared = rem <= (if ate_dot || ate_pow { 1 } else { 0 });
+
+        return Meta {
+            px: if cleared { 7.0 } else { fpx }, py: if cleared { 9.0 } else { fpy },
+            dir: pdir, want_dir: want,
+            g0x: fg0x, g0y: fg0y, g0d: int(g0.z),
+            g1x: fg1x, g1y: fg1y, g1d: int(g1.z),
+            g2x: fg2x, g2y: fg2y, g2d: int(g2.z),
+            fright_t: nfright0, score: nscore + (if cleared { 300 } else { 0 }),
+            lives: nlives,
+            eat_x: if ate_dot || ate_pow { ptx } else { -1 },
+            eat_y: if ate_dot || ate_pow { pty } else { -1 },
+            anim_t: m.anim_t + dt, alive: nlives > 0, reset: cleared,
+            last_t: now, seed: rng(add_wrap(m.seed, 13))
+        };
+    }
+}
+
+kernel pac.step_maze@1 {
+    requires { field.read; field.write; }
+    input prev_maze: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Grid<Int>;
+    compute {
+        let x = int(coord().x);
+        let y = int(coord().y);
+        let m = at(meta, 0);
+        if m.reset { return maze_layout(x, y); }
+        if x == m.eat_x && y == m.eat_y { return 0; }
+        return at(prev_maze, vec2(float(x), float(y)));
+    }
+}
+
+fn draw_ghost(fx: Float, fy: Float, gx: Float, gy: Float, base_col: Vec3, fright: Float, anim_t: Float) -> Vec4 {
+    let dx = fx - gx;
+    let dy = fy - gy;
+    if abs(dx) > 6.5 || abs(dy) > 6.5 { return vec4(0.0, 0.0, 0.0, 0.0); }
+    let head = dy <= 1.0 && (dx * dx + (dy + 0.5) * (dy + 0.5) < 27.0);
+    let skirt_wave = sin(dx * 1.4 + anim_t * 10.0) * 0.9;
+    let body = dy > 1.0 && dy < 5.2 + skirt_wave && abs(dx) < 5.1;
+    if !head && !body { return vec4(0.0, 0.0, 0.0, 0.0); }
+    let flash_w = fright > 0.0 && fright < 2.0 && (int(anim_t * 10.0) & 1) == 0;
+    let col = if fright > 0.0 {
+        if flash_w { vec3(0.92, 0.95, 1.0) } else { vec3(0.16, 0.30, 0.96) }
+    } else { base_col };
+    // Eyes
+    let leye = (dx + 2.0) * (dx + 2.0) + (dy + 1.0) * (dy + 1.0) < 2.5;
+    let reye = (dx - 2.0) * (dx - 2.0) + (dy + 1.0) * (dy + 1.0) < 2.5;
+    let lpup = (dx + 1.6) * (dx + 1.6) + (dy + 1.0) * (dy + 1.0) < 0.9;
+    let rpup = (dx - 2.4) * (dx - 2.4) + (dy + 1.0) * (dy + 1.0) < 0.9;
+    if lpup || rpup { return vec4(0.08, 0.14, 0.45, 1.0); }
+    if leye || reye { return vec4(1.0, 1.0, 1.0, 1.0); }
+    return vec4(col.x, col.y, col.z, 1.0);
+}
+
+kernel pac.draw@1 {
+    requires { field.read; field.write; }
+    input maze: Grid<Int>;
+    input meta: Rows<Meta>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let m = at(meta, 0);
+
+        // Maze rect: 15x11 tiles at 14px -> 210x154 centered at x0=55, y0=18
+        let x0 = 55;
+        let y0 = 18;
+        let tile = 14;
+        let rx = px - x0;
+        let ry = py - y0;
+        let in_maze = rx >= 0 && rx < 210 && ry >= 0 && ry < 154;
+
+        let col0 = if in_maze {
+            let tx = rx / tile;
+            let ty = ry / tile;
+            let lx = rx % tile;
+            let ly = ry % tile;
+            let cell = at(maze, vec2(float(tx), float(ty)));
+            if cell == 1 {
+                // Neon arcade cobalt-blue double-edged wall
+                let edge = lx <= 1 || lx >= 12 || ly <= 1 || ly >= 12;
+                let inner = lx == 3 || lx == 10 || ly == 3 || ly == 10;
+                if edge { vec3(0.14, 0.34, 0.98) }
+                else if inner { vec3(0.07, 0.16, 0.48) }
+                else { vec3(0.03, 0.06, 0.22) }
+            } else if cell == 2 {
+                let d2 = (float(lx) - 6.5) * (float(lx) - 6.5) + (float(ly) - 6.5) * (float(ly) - 6.5);
+                if d2 < 3.0 { vec3(1.0, 0.88, 0.55) } else { vec3(0.02, 0.02, 0.05) }
+            } else if cell == 3 {
+                let pulse = 3.2 + sin(m.anim_t * 9.0) * 0.9;
+                let d2 = (float(lx) - 6.5) * (float(lx) - 6.5) + (float(ly) - 6.5) * (float(ly) - 6.5);
+                if d2 < pulse * pulse { vec3(1.0, 0.96, 0.72) } else { vec3(0.02, 0.02, 0.05) }
+            } else {
+                vec3(0.02, 0.02, 0.05)
+            }
+        } else {
+            vec3(0.015, 0.02, 0.045)
+        };
+
+        // Pac-Man sprite with animated chomping mouth
+        let p_cx = float(x0) + (m.px + 0.5) * float(tile);
+        let p_cy = float(y0) + (m.py + 0.5) * float(tile);
+        let pdx = fx - p_cx;
+        let pdy = fy - p_cy;
+        let pd2 = pdx * pdx + pdy * pdy;
+        let mouth_open = 0.22 + abs(sin(m.anim_t * 14.0)) * 0.52;
+        let ang = atan2(pdy, pdx);
+        let face_ang = if m.dir == 0 { 0.0 } else if m.dir == 1 { 1.570796 } else if m.dir == 2 { 3.141592 } else { -1.570796 };
+        let diff_raw = abs(ang - face_ang);
+        let diff = min(diff_raw, 6.2831853 - diff_raw);
+        let in_pac = m.alive && pd2 < 32.0 && diff > mouth_open;
+        let col1 = if in_pac { vec3(1.0, 0.88, 0.14) } else { col0 };
+
+        // 3 Ghosts (Blinky red, Pinky pink, Inky cyan)
+        let g0s = draw_ghost(fx, fy, float(x0) + (m.g0x + 0.5) * float(tile), float(y0) + (m.g0y + 0.5) * float(tile), vec3(0.98, 0.20, 0.22), m.fright_t, m.anim_t);
+        let col2 = if g0s.w > 0.5 { vec3(g0s.x, g0s.y, g0s.z) } else { col1 };
+        let g1s = draw_ghost(fx, fy, float(x0) + (m.g1x + 0.5) * float(tile), float(y0) + (m.g1y + 0.5) * float(tile), vec3(1.0, 0.56, 0.82), m.fright_t, m.anim_t);
+        let col3 = if g1s.w > 0.5 { vec3(g1s.x, g1s.y, g1s.z) } else { col2 };
+        let g2s = draw_ghost(fx, fy, float(x0) + (m.g2x + 0.5) * float(tile), float(y0) + (m.g2y + 0.5) * float(tile), vec3(0.18, 0.92, 0.98), m.fright_t, m.anim_t);
+        let col4 = if g2s.w > 0.5 { vec3(g2s.x, g2s.y, g2s.z) } else { col3 };
+
+        // Top HUD: score & lives
+        let col5 = if py < 15 {
+            let sc_px = draw_num(px, py, 56, 5, m.score, 4);
+            let li = (px - 220) / 12;
+            let lx = (px - 220) % 12;
+            let in_life = px >= 220 && px < 256 && py >= 4 && py < 11 && li < m.lives && lx < 7;
+            if sc_px { vec3(1.0, 0.95, 0.45) }
+            else if in_life { vec3(1.0, 0.86, 0.14) }
+            else { col4 }
+        } else { col4 };
+
+        // Game Over overlay
+        let col6 = if !m.alive && px >= 96 && px < 224 && py >= 74 && py < 106 {
+            let border = px == 96 || px == 223 || py == 74 || py == 105;
+            let sc_px = draw_num(px, py, 148, 88, m.score, 4);
+            if border { vec3(1.0, 0.86, 0.14) }
+            else if sc_px { vec3(1.0, 0.95, 0.55) }
+            else { vec3(0.06, 0.04, 0.12) }
+        } else { col5 };
+
+        return vec4(col6.x, col6.y, col6.z, 1.0);
+    }
+}

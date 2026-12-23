@@ -1,0 +1,25 @@
+// 02 Breakout — Retro Arkanoid Brick Breaker (Mouse or A/D, Space/R restart)
+use "kernels/";
+
+node init_bricks: brk.init_bricks@1 { domain = vec2(10, 5); }
+node init_state: brk.init_state@1 { domain = 1; }
+
+node state: brk.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_bricks <~ bricks.result from init_bricks.result;
+}
+
+node bricks: brk.step_bricks@1 {
+    domain = vec2(10, 5);
+    prev_bricks <~ bricks.result from init_bricks.result;
+    next_state <- state.result;
+}
+
+node render: brk.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    bricks <- bricks.result;
+}
+
+output result <- render.result;

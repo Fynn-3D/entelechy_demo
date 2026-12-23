@@ -1,0 +1,179 @@
+// 08 Doodle Jump: Notebook paper vertical platform jumper with springs & wrap-around.
+
+struct Plat { x: Float; y: Float; spring: Bool; }
+struct State {
+    px: Float; py: Float; vy: Float;
+    scroll_dy: Float;
+    score: Int; alive: Bool;
+    reset: Bool;
+    seed: Int;
+    last_t: Float;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+fn init_plat(i: Int) -> Plat {
+    if i == 0 { return Plat { x: 160.0, y: 162.0, spring: false }; }
+    let r = rng(i * 997 + 41);
+    return Plat { x: 76.0 + float(r % 168), y: 162.0 - float(i) * 17.5, spring: (i == 4 || i == 8) };
+}
+
+kernel ddj.init_plats@1 {
+    requires { field.write; }
+    output result: Rows<Plat>;
+    compute { return init_plat(element()); }
+}
+
+kernel ddj.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            px: 160.0, py: 146.0, vy: -190.0,
+            scroll_dy: 0.0, score: 0, alive: true, reset: true, seed: 808, last_t: 0.0,
+        };
+    }
+}
+
+kernel ddj.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_plats: Rows<Plat>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        if key(82) || (!s.alive && (key(32) || pointer_down())) {
+            return State {
+                px: 160.0, py: 146.0, vy: -190.0,
+                scroll_dy: 0.0, score: 0, alive: true, reset: true, seed: rng(s.seed + 71), last_t: now,
+            };
+        }
+        if !s.alive { return State { ..s, scroll_dy: 0.0, reset: false, last_t: now }; }
+
+        let kl = if key(37) || key(65) { 1.0 } else { 0.0 };
+        let kr = if key(39) || key(68) { 1.0 } else { 0.0 };
+        let p = pointer();
+        let px0 = if kl > 0.0 || kr > 0.0 {
+            s.px + (kr - kl) * 160.0 * dt_s
+        } else if p.x > 1.0 && p.x < 319.0 {
+            mix(s.px, clamp(p.x, 60.0, 260.0), min(dt_s * 12.0, 1.0))
+        } else {
+            s.px
+        };
+        let px = if px0 < 56.0 { 264.0 } else if px0 > 264.0 { 56.0 } else { px0 };
+
+        let vy0 = s.vy + 420.0 * dt_s;
+        let py0 = s.py + vy0 * dt_s;
+
+        // Check landing on any of the 10 platforms while falling
+        let landed = loop 10 with res = 0 {
+            let pl = at(prev_plats, index());
+            if res > 0 || vy0 <= 0.0 { res }
+            else if abs(px - pl.x) < 20.0 && s.py <= pl.y + 3.0 && py0 >= pl.y - 4.0 {
+                if pl.spring { 2 } else { 1 }
+            } else { res }
+        };
+        let vy = if landed == 2 { -295.0 } else if landed == 1 { -195.0 } else { vy0 };
+
+        // Camera scroll when player climbs above y = 78
+        let scroll_dy = if py0 < 78.0 { 78.0 - py0 } else { 0.0 };
+        let py = py0 + scroll_dy;
+        let nscore = s.score + int(floor(scroll_dy));
+        let dead = py > 186.0;
+
+        return State {
+            px: px, py: py, vy: vy, scroll_dy: scroll_dy,
+            score: nscore, alive: !dead, reset: false, seed: rng(s.seed + 13), last_t: now,
+        };
+    }
+}
+
+kernel ddj.step_plats@1 {
+    requires { field.read; field.write; }
+    input prev_plats: Rows<Plat>;
+    input next_state: Rows<State>;
+    output result: Rows<Plat>;
+    compute {
+        let s = at(next_state, 0);
+        let i = element();
+        if s.reset { return init_plat(i); }
+        let pl = sample(prev_plats);
+        let ny = pl.y + s.scroll_dy;
+        if ny > 182.0 {
+            let r = rng(s.seed + i * 251 + s.score * 7);
+            return Plat { x: 74.0 + float(r % 172), y: ny - 182.0, spring: (r % 5) == 0 };
+        }
+        return Plat { ..pl, y: ny };
+    }
+}
+
+kernel ddj.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input plats: Rows<Plat>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px);
+        let fy = float(py);
+        let s = at(state, 0);
+
+        // Notebook margin columns outside 56..264
+        if px < 56 || px > 264 {
+            return vec4(0.18, 0.22, 0.28, 1.0);
+        }
+        let grid_line = (px % 12 == 0) || (py % 12 == 0);
+        let paper = if grid_line { vec3(0.84, 0.89, 0.94) } else { vec3(0.97, 0.96, 0.91) };
+
+        if draw_num(px, py, 240, 6, s.score) { return vec4(0.18, 0.28, 0.44, 1.0); }
+
+        // Platforms + red springs
+        let plat_col = loop 10 with col = vec4(0.0, 0.0, 0.0, 0.0) {
+            let pl = at(plats, index());
+            let in_p = abs(fx - pl.x) < 16.0 && abs(fy - pl.y) < 3.0;
+            let in_sp = pl.spring && abs(fx - pl.x) < 4.0 && fy >= pl.y - 7.0 && fy <= pl.y - 2.0;
+            if in_sp { vec4(0.95, 0.26, 0.28, 1.0) }
+            else if in_p { vec4(0.24, 0.78, 0.34, 1.0) }
+            else { col }
+        };
+        if plat_col.w > 0.5 { return plat_col; }
+
+        // Cute green jumper creature
+        let dx = fx - s.px;
+        let dy = fy - (s.py - 8.0);
+        if length(vec2(dx * 0.9, dy * 0.85)) < 7.5 {
+            if abs(dx - 2.5) < 1.3 && abs(dy + 2.0) < 1.3 { return vec4(0.08, 0.08, 0.10, 1.0); }
+            if abs(dx + 2.5) < 1.3 && abs(dy + 2.0) < 1.3 { return vec4(0.08, 0.08, 0.10, 1.0); }
+            return vec4(if s.alive { vec3(0.46, 0.86, 0.26) } else { vec3(0.95, 0.28, 0.28) }, 1.0);
+        }
+        return vec4(paper, 1.0);
+    }
+}

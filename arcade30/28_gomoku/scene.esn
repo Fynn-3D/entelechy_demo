@@ -1,0 +1,25 @@
+// 28 Gomoku 5-in-a-Row — 11x11 Hinoki Goban vs Tactical AI (Click intersection to place stone, R restart)
+use "kernels/";
+
+node init_board: gomoku.init_board@1 { domain = vec2(11, 11); }
+node init_meta: gomoku.init_meta@1 { domain = 1; }
+
+node meta: gomoku.step_meta@1 {
+    domain = 1;
+    prev_meta <~ meta.result from init_meta.result;
+    prev_board <~ board.result from init_board.result;
+}
+
+node board: gomoku.step_board@1 {
+    domain = vec2(11, 11);
+    prev_board <~ board.result from init_board.result;
+    meta <- meta.result;
+}
+
+node render: gomoku.draw@1 {
+    domain = vec2(320, 180);
+    board <- board.result;
+    meta <- meta.result;
+}
+
+output result <- render.result;

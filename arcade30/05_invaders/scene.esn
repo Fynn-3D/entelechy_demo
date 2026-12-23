@@ -1,0 +1,25 @@
+// 05 Space Invaders — Classic Alien Formation Shooter (A/D/Mouse move, Space/Click fire, R restart)
+use "kernels/";
+
+node init_aliens: inv.init_aliens@1 { domain = vec2(8, 4); }
+node init_state: inv.init_state@1 { domain = 1; }
+
+node state: inv.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_aliens <~ aliens.result from init_aliens.result;
+}
+
+node aliens: inv.step_aliens@1 {
+    domain = vec2(8, 4);
+    prev_aliens <~ aliens.result from init_aliens.result;
+    next_state <- state.result;
+}
+
+node render: inv.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    aliens <- aliens.result;
+}
+
+output result <- render.result;

@@ -1,0 +1,213 @@
+// 02 Breakout: 10x5 colorful brick grid + angle paddle + ball physics + lives + waves.
+
+struct State {
+    pad_x: Float;
+    bx: Float; by: Float;
+    vx: Float; vy: Float;
+    hit_gx: Int; hit_gy: Int;
+    score: Int;
+    lives: Int;
+    left_count: Int;
+    reset_bricks: Bool;
+    last_t: Float;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int) -> Bool {
+    let v = max(val, 0);
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || lx >= 16 || ly < 0 || ly >= 5 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let d = if idx == 0 { (v / 1000) % 10 } else if idx == 1 { (v / 100) % 10 }
+        else if idx == 2 { (v / 10) % 10 } else { v % 10 };
+    return digit3x5(d, gx, ly);
+}
+
+kernel brk.init_bricks@1 {
+    requires { field.write; }
+    output result: Grid<Int>;
+    compute { return 1; }
+}
+
+kernel brk.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            pad_x: 160.0, bx: 160.0, by: 140.0, vx: 82.0, vy: -98.0,
+            hit_gx: -1, hit_gy: -1, score: 0, lives: 3, left_count: 50,
+            reset_bricks: true, last_t: 0.0,
+        };
+    }
+}
+
+kernel brk.step_state@1 {
+    requires { field.read; field.write; time.read; input.read; }
+    input prev_state: Rows<State>;
+    input prev_bricks: Grid<Int>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt_s = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        let restart = key(82) || (s.lives <= 0 && (key(32) || pointer_down()));
+        if restart {
+            return State {
+                pad_x: 160.0, bx: 160.0, by: 140.0, vx: 82.0, vy: -98.0,
+                hit_gx: -1, hit_gy: -1, score: 0, lives: 3, left_count: 50,
+                reset_bricks: true, last_t: now,
+            };
+        }
+        let kl = if key(37) || key(65) { 1.0 } else { 0.0 };
+        let kr = if key(39) || key(68) { 1.0 } else { 0.0 };
+        let p = pointer();
+        let target_pad = if kl > 0.0 || kr > 0.0 {
+            s.pad_x + (kr - kl) * 210.0 * dt_s
+        } else if p.x > 1.0 && p.x < 319.0 {
+            mix(s.pad_x, p.x, min(dt_s * 18.0, 1.0))
+        } else {
+            s.pad_x
+        };
+        let pad_x = clamp(target_pad, 28.0, 292.0);
+        if s.lives <= 0 {
+            return State { ..s, pad_x: pad_x, hit_gx: -1, hit_gy: -1, reset_bricks: false, last_t: now };
+        }
+
+        let bx0 = s.bx + s.vx * dt_s;
+        let by0 = s.by + s.vy * dt_s;
+        let vx1 = if bx0 < 8.0 { abs(s.vx) } else if bx0 > 312.0 { -abs(s.vx) } else { s.vx };
+        let vy1 = if by0 < 18.0 { abs(s.vy) } else { s.vy };
+        let bx1 = clamp(bx0, 8.0, 312.0);
+        let by1 = max(by0, 18.0);
+
+        // Paddle bounce at y = 162, half-width = 24
+        let hit_pad = vy1 > 0.0 && by1 >= 158.0 && by1 <= 166.0 && abs(bx1 - pad_x) <= 26.0;
+        let rel = clamp((bx1 - pad_x) / 24.0, -1.0, 1.0);
+        let speed = min(175.0, length(vec2(vx1, vy1)) + if hit_pad { 2.5 } else { 0.0 });
+        let vx2 = if hit_pad { rel * speed * 0.85 } else { vx1 };
+        let vy2 = if hit_pad { -sqrt(max(speed * speed - vx2 * vx2, 2500.0)) } else { vy1 };
+
+        // Brick collision (10 cols x 5 rows at x=20..300 (w=28), y=24..74 (h=10))
+        let bgx = int(floor((bx1 - 20.0) / 28.0));
+        let bgy = int(floor((by1 - 24.0) / 10.0));
+        let in_grid = bgx >= 0 && bgx < 10 && bgy >= 0 && bgy < 5;
+        let alive_b = if in_grid { at(prev_bricks, vec2(float(bgx), float(bgy))) > 0 } else { false };
+        let hit_gx = if alive_b { bgx } else { -1 };
+        let hit_gy = if alive_b { bgy } else { -1 };
+        let vy3 = if alive_b { -vy2 } else { vy2 };
+        let nscore = if alive_b { s.score + (5 - bgy) * 10 } else { s.score };
+        let nleft = if alive_b { s.left_count - 1 } else { s.left_count };
+
+        // Missed ball bottom
+        if by1 > 178.0 {
+            let nlives = s.lives - 1;
+            return State {
+                pad_x: pad_x, bx: pad_x, by: 144.0, vx: 86.0, vy: -102.0,
+                hit_gx: -1, hit_gy: -1, score: nscore, lives: nlives,
+                left_count: nleft, reset_bricks: false, last_t: now,
+            };
+        }
+        // Wave cleared -> respawn fresh bricks with bonus!
+        if nleft <= 0 {
+            return State {
+                pad_x: pad_x, bx: pad_x, by: 140.0, vx: 96.0, vy: -115.0,
+                hit_gx: -1, hit_gy: -1, score: nscore + 100, lives: min(s.lives + 1, 5),
+                left_count: 50, reset_bricks: true, last_t: now,
+            };
+        }
+        return State {
+            pad_x: pad_x, bx: bx1, by: by1, vx: vx2, vy: vy3,
+            hit_gx: hit_gx, hit_gy: hit_gy, score: nscore, lives: s.lives,
+            left_count: nleft, reset_bricks: false, last_t: now,
+        };
+    }
+}
+
+kernel brk.step_bricks@1 {
+    requires { field.read; field.write; }
+    input prev_bricks: Grid<Int>;
+    input next_state: Rows<State>;
+    output result: Grid<Int>;
+    compute {
+        let s = at(next_state, 0);
+        if s.reset_bricks { return 1; }
+        let gx = int(coord().x);
+        let gy = int(coord().y);
+        if gx == s.hit_gx && gy == s.hit_gy { return 0; }
+        return sample(prev_bricks);
+    }
+}
+
+kernel brk.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    input bricks: Grid<Int>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let s = at(state, 0);
+
+        // HUD
+        if py < 14 {
+            if draw_num(px, py, 294, 4, s.score) { return vec4(1.0, 0.88, 0.35, 1.0); }
+            // Lives dots on left
+            let lslot = (px - 14) / 8;
+            if lslot >= 0 && lslot < s.lives && ((px - 14) % 8) < 5 && py >= 4 && py < 9 {
+                return vec4(1.0, 0.32, 0.42, 1.0);
+            }
+            if py == 13 { return vec4(0.32, 0.22, 0.46, 1.0); }
+            return vec4(0.06, 0.04, 0.11, 1.0);
+        }
+
+        // Sunset deep violet backdrop
+        let uv_y = float(py - 14) / 166.0;
+        let bg = mix(vec3(0.06, 0.04, 0.13), vec3(0.14, 0.06, 0.18), uv_y);
+
+        // Bricks (10x5 at x=20..300, y=24..74)
+        let gx = (px - 20) / 28;
+        let gy = (py - 24) / 10;
+        if px >= 20 && px < 300 && py >= 24 && py < 74 && gx >= 0 && gx < 10 && gy >= 0 && gy < 5 {
+            if at(bricks, vec2(float(gx), float(gy))) > 0 {
+                let lx = (px - 20) % 28;
+                let ly = (py - 24) % 10;
+                if lx >= 1 && lx < 27 && ly >= 1 && ly < 9 {
+                    let row_col = if gy == 0 { vec3(0.98, 0.24, 0.36) }
+                        else if gy == 1 { vec3(1.0, 0.54, 0.18) }
+                        else if gy == 2 { vec3(0.98, 0.86, 0.22) }
+                        else if gy == 3 { vec3(0.24, 0.88, 0.48) }
+                        else { vec3(0.22, 0.74, 1.0) };
+                    let hi = if ly == 1 || lx == 1 { 1.25 } else if ly == 8 { 0.65 } else { 1.0 };
+                    return vec4(saturate(row_col * hi), 1.0);
+                }
+            }
+        }
+
+        // Paddle
+        let pdx = abs(float(px) - s.pad_x);
+        if py >= 160 && py < 166 && pdx <= 24.0 {
+            let rim = pdx > 20.0;
+            return vec4(if rim { vec3(1.0, 0.38, 0.48) } else { vec3(0.86, 0.92, 1.0) }, 1.0);
+        }
+
+        // Ball + glow
+        let bd = length(vec2(float(px) - s.bx, float(py) - s.by));
+        if bd < 3.4 { return vec4(1.0, 0.98, 0.90, 1.0); }
+        let glow = exp(-bd * 0.22) * vec3(0.45, 0.72, 1.0);
+        if s.lives <= 0 && (px < 6 || px >= 314 || py >= 174) {
+            return vec4(0.96, 0.20, 0.28, 1.0);
+        }
+        return vec4(saturate(bg + glow), 1.0);
+    }
+}

@@ -1,0 +1,25 @@
+// 20 Danmaku Bullet Hell — Touhou Spiral Weaver (WASD/Arrows or Mouse, R/Click restart)
+use "kernels/";
+
+node init_state: danmaku.init_state@1 { domain = 1; }
+node init_bullets: danmaku.init_bullets@1 { domain = 36; }
+
+node state: danmaku.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_bullets <~ bullets.result from init_bullets.result;
+}
+
+node bullets: danmaku.step_bullets@1 {
+    domain = 36;
+    prev_bullets <~ bullets.result from init_bullets.result;
+    state <- state.result;
+}
+
+node render: danmaku.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    bullets <- bullets.result;
+}
+
+output result <- render.result;

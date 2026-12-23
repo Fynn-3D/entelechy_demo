@@ -1,0 +1,25 @@
+// 21 Dot Chomp Maze — Pac-Man Style Arcade (WASD/Arrows to steer, R restart)
+use "kernels/";
+
+node init_maze: pac.init_maze@1 { domain = vec2(15, 11); }
+node init_meta: pac.init_meta@1 { domain = 1; }
+
+node meta: pac.step_meta@1 {
+    domain = 1;
+    prev_meta <~ meta.result from init_meta.result;
+    prev_maze <~ maze.result from init_maze.result;
+}
+
+node maze: pac.step_maze@1 {
+    domain = vec2(15, 11);
+    prev_maze <~ maze.result from init_maze.result;
+    meta <- meta.result;
+}
+
+node render: pac.draw@1 {
+    domain = vec2(320, 180);
+    maze <- maze.result;
+    meta <- meta.result;
+}
+
+output result <- render.result;

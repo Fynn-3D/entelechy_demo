@@ -1,0 +1,25 @@
+// 06 Asteroids Vector — Retro Space Ship vs Drifting Rocks (A/D turn, W thrust, Space/Click fire, R restart)
+use "kernels/";
+
+node init_rocks: ast.init_rocks@1 { domain = 8; }
+node init_state: ast.init_state@1 { domain = 1; }
+
+node state: ast.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_rocks <~ rocks.result from init_rocks.result;
+}
+
+node rocks: ast.step_rocks@1 {
+    domain = 8;
+    prev_rocks <~ rocks.result from init_rocks.result;
+    next_state <- state.result;
+}
+
+node render: ast.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    rocks <- rocks.result;
+}
+
+output result <- render.result;

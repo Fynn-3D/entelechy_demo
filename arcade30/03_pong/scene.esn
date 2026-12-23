@@ -1,0 +1,13 @@
+// 03 Cyber Pong — Synthwave Table Tennis vs AI (Mouse or W/S/Arrows, R restart)
+use "kernels/";
+
+node init: pong.init@1 { domain = 1; }
+node state: pong.step@1 {
+    domain = 1;
+    prev <~ state.result from init.result;
+}
+node render: pong.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+}
+output result <- render.result;

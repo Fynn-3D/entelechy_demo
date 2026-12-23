@@ -1,0 +1,239 @@
+// 29 Stardew Fishing Bar: Keep the bouncing fish inside your spring-physics green bar to reel it in!
+
+struct State {
+    bar_y: Float;      // 0.0 (bottom) .. 1.0 (top)
+    bar_vy: Float;
+    bar_h: Float;      // catch bar height fraction (0.26)
+    fish_y: Float;     // 0.0 .. 1.0
+    fish_target: Float;
+    fish_cd: Float;
+    progress: Float;   // 0.0 .. 1.0
+    caught: Int;
+    streak: Int;
+    fish_kind: Int;    // 0=carp, 1=trout, 2=koi, 3=legend
+    celebrate_t: Float;
+    anim_t: Float;
+    last_t: Float;
+    seed: Int;
+}
+
+fn rng(s: Int) -> Int {
+    let x = mul_wrap(s ^ (s >>> 13), 1274126177);
+    return (x ^ (x >>> 16)) & 2147483647;
+}
+
+fn rng_f(s: Int) -> Float {
+    return float(rng(s) & 65535) / 65535.0;
+}
+
+fn digit3x5(d: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if d == 0 { 31599 } else if d == 1 { 9362 } else if d == 2 { 29671 }
+        else if d == 3 { 29391 } else if d == 4 { 23497 } else if d == 5 { 31183 }
+        else if d == 6 { 31215 } else if d == 7 { 29257 } else if d == 8 { 31727 }
+        else { 31695 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+fn draw_num(px: Int, py: Int, x0: Int, y0: Int, val: Int, digits: Int) -> Bool {
+    let lx = px - x0;
+    let ly = py - y0;
+    if lx < 0 || ly < 0 || ly >= 5 || lx >= digits * 4 { return false; }
+    let idx = lx / 4;
+    let gx = lx % 4;
+    if gx >= 3 { return false; }
+    let shift = digits - 1 - idx;
+    let div = if shift == 2 { 100 } else if shift == 1 { 10 } else { 1 };
+    return digit3x5((val / div) % 10, gx, ly);
+}
+
+kernel fish.init_state@1 {
+    requires { field.write; }
+    output result: Rows<State>;
+    compute {
+        return State {
+            bar_y: 0.35, bar_vy: 0.0, bar_h: 0.28,
+            fish_y: 0.45, fish_target: 0.65, fish_cd: 0.9,
+            progress: 0.35, caught: 0, streak: 0, fish_kind: 0,
+            celebrate_t: 0.0, anim_t: 0.0, last_t: 0.0, seed: 29029
+        };
+    }
+}
+
+kernel fish.step_state@1 {
+    requires { field.read; field.write; input.read; time.read; }
+    input prev_state: Rows<State>;
+    output result: Rows<State>;
+    compute {
+        let s = at(prev_state, 0);
+        let now = time();
+        let dt = if s.last_t <= 0.0 { 0.016 } else { clamp(now - s.last_t, 0.0, 0.04) };
+        if key(82) {
+            return State {
+                bar_y: 0.35, bar_vy: 0.0, bar_h: 0.28,
+                fish_y: 0.45, fish_target: 0.65, fish_cd: 0.9,
+                progress: 0.35, caught: 0, streak: 0, fish_kind: 0,
+                celebrate_t: 0.0, anim_t: 0.0, last_t: now, seed: rng(add_wrap(s.seed, 47))
+            };
+        }
+
+        if s.celebrate_t > 0.0 {
+            let ct = s.celebrate_t - dt;
+            if ct <= 0.0 {
+                let ns = rng(add_wrap(s.seed, 61));
+                let nk = (s.caught) % 4;
+                return State {
+                    ..s, bar_y: 0.32, bar_vy: 0.0, bar_h: max(0.20, 0.28 - float(nk) * 0.02),
+                    fish_y: 0.48, fish_target: 0.2 + rng_f(ns) * 0.65, fish_cd: 0.8,
+                    progress: 0.30, fish_kind: nk, celebrate_t: 0.0,
+                    anim_t: s.anim_t + dt, last_t: now, seed: ns
+                };
+            }
+            return State { ..s, celebrate_t: ct, anim_t: s.anim_t + dt, last_t: now };
+        }
+
+        // Spring-gravity catch bar physics: hold Space / Up / W / Left Click to lift!
+        let lifting = key(32) || key(38) || key(87) || pointer_down();
+        let accel = if lifting { 2.35 } else { -1.85 };
+        let vy1 = clamp(s.bar_vy + accel * dt, -1.25, 1.25);
+        let by1 = s.bar_y + vy1 * dt;
+        let max_y = 1.0 - s.bar_h;
+        // Soft bounce off bottom & clamp at top
+        let by2 = clamp(by1, 0.0, max_y);
+        let vy2 = if by1 < 0.0 { abs(vy1) * 0.42 } else if by1 > max_y { -abs(vy1) * 0.25 } else { vy1 };
+
+        // Darting fish AI scaled by fish_kind difficulty
+        let fcd1 = s.fish_cd - dt;
+        let ns = rng(add_wrap(s.seed, 29));
+        let pick_new = fcd1 <= 0.0;
+        let ft = if pick_new { 0.08 + rng_f(ns) * 0.84 } else { s.fish_target };
+        let fcd2 = if pick_new { max(0.38, 1.15 - float(s.fish_kind) * 0.18) + rng_f(rng(ns)) * 0.5 } else { fcd1 };
+        let fspd = 0.55 + float(s.fish_kind) * 0.16;
+        let fdiff = ft - s.fish_y;
+        let fy1 = clamp(s.fish_y + clamp(fdiff * 3.0, -fspd, fspd) * dt, 0.06, 0.94);
+
+        // Overlap check between fish center & green catch bar [by2 .. by2 + bar_h]
+        let inside = fy1 >= by2 - 0.025 && fy1 <= by2 + s.bar_h + 0.025;
+        let prog1 = clamp(s.progress + (if inside { 0.26 } else { -0.17 }) * dt, 0.0, 1.0);
+
+        if prog1 >= 1.0 {
+            return State {
+                ..s, bar_y: by2, bar_vy: 0.0, fish_y: fy1, fish_target: ft, fish_cd: fcd2,
+                progress: 1.0, caught: s.caught + 1, streak: s.streak + 1,
+                celebrate_t: 0.85, anim_t: s.anim_t + dt, last_t: now, seed: ns
+            };
+        }
+        if prog1 <= 0.0 {
+            // Fish got away -> cast a fresh fish
+            return State {
+                ..s, bar_y: 0.32, bar_vy: 0.0, fish_y: 0.5, fish_target: 0.7, fish_cd: 0.9,
+                progress: 0.30, streak: 0, anim_t: s.anim_t + dt, last_t: now, seed: ns
+            };
+        }
+
+        return State {
+            ..s, bar_y: by2, bar_vy: vy2, fish_y: fy1, fish_target: ft, fish_cd: fcd2,
+            progress: prog1, anim_t: s.anim_t + dt, last_t: now, seed: ns
+        };
+    }
+}
+
+kernel fish.draw@1 {
+    requires { field.read; field.write; }
+    input state: Rows<State>;
+    output result: Image;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let fx = float(px) + 0.5;
+        let fy = float(py) + 0.5;
+        let s = at(state, 0);
+
+        // Cozy golden-hour lakeside scenery: sky, hills, rippling turquoise lake, wooden pier
+        let sky_t = clamp(fy / 88.0, 0.0, 1.0);
+        let sky = mix(vec3(0.32, 0.64, 0.96), vec3(0.98, 0.80, 0.56), sky_t * sky_t);
+        let sun = length(vec2(fx - 64.0, fy - 40.0)) < 16.0;
+        let hill_h = 16.0 + sin(fx * 0.035) * 9.0 + cos(fx * 0.08) * 4.0;
+        let ripple = sin(fy * 0.55 - s.anim_t * 3.8 + sin(fx * 0.12) * 2.0) * 0.05;
+        let water = vec3(0.12 + ripple, 0.44 + ripple, 0.68 + ripple * 0.8);
+        let sun_refl = abs(fx - 64.0) < (14.0 + (fy - 88.0) * 0.18) && sin(fy * 0.8 + s.anim_t * 5.0) > 0.3;
+        let bg = if fy < 88.0 {
+            if fy > 88.0 - hill_h { vec3(0.18, 0.44, 0.26) }
+            else if sun { vec3(1.0, 0.94, 0.68) }
+            else { sky }
+        } else {
+            if sun_refl { mix(water, vec3(1.0, 0.88, 0.54), 0.45) } else { water }
+        };
+
+        // Wooden pier & fisherman silhouette on left bank
+        let in_pier = px < 110 && py >= 106 && py < 118;
+        let in_post = (px >= 24 && px < 32 || px >= 88 && px < 96) && py >= 118 && py < 146;
+        let in_fisher = px >= 72 && px < 86 && py >= 84 && py < 106;
+        let in_hat = px >= 70 && px < 88 && py >= 80 && py < 85;
+        // Fishing rod & arched line into water bobber
+        let bob_y = 128.0 + sin(s.anim_t * 6.0) * 2.5;
+        let in_bob = length(vec2(fx - 154.0, fy - bob_y)) < 3.5;
+        let col1 = if in_hat { vec3(0.86, 0.66, 0.26) }
+            else if in_fisher { if py < 91 { vec3(0.96, 0.80, 0.66) } else { vec3(0.24, 0.46, 0.82) } }
+            else if in_pier { if (py % 4) == 0 { vec3(0.38, 0.24, 0.12) } else { vec3(0.56, 0.36, 0.18) } }
+            else if in_post { vec3(0.36, 0.22, 0.12) }
+            else if in_bob { if fy < bob_y { vec3(0.98, 0.22, 0.24) } else { vec3(0.98, 0.98, 0.98) } }
+            else { bg };
+
+        // Stardew-style Vertical Fishing Gauge Frame: x in [204..262], y in [18..162]
+        let in_frame = px >= 204 && px < 262 && py >= 18 && py < 162;
+        let col2 = if in_frame {
+            let border = px <= 207 || px >= 258 || py <= 21 || py >= 158;
+            // Water tube: x in [210..236], y in [24..156] (height = 132)
+            let in_tube = px >= 210 && px < 236 && py >= 24 && py < 156;
+            // Progress meter: x in [242..254], y in [24..156]
+            let in_prog = px >= 242 && px < 254 && py >= 24 && py < 156;
+            if border {
+                vec3(0.54, 0.34, 0.16)
+            } else if in_tube {
+                let u = 1.0 - float(py - 24) / 132.0; // 0 bottom .. 1 top
+                let in_bar = u >= s.bar_y && u <= s.bar_y + s.bar_h;
+                let inside_now = s.fish_y >= s.bar_y - 0.025 && s.fish_y <= s.bar_y + s.bar_h + 0.025;
+                let tube_bg = mix(vec3(0.08, 0.22, 0.46), vec3(0.18, 0.56, 0.82), u);
+                let bar_col = if inside_now { vec3(0.30, 0.96, 0.38) } else { vec3(0.60, 0.88, 0.26) };
+                let bar_edge = px == 210 || px == 235 || abs(u - s.bar_y) < 0.015 || abs(u - (s.bar_y + s.bar_h)) < 0.015;
+                let base_t = if in_bar { if bar_edge { vec3(0.92, 1.0, 0.72) } else { mix(tube_bg, bar_col, 0.76) } } else { tube_bg };
+
+                // Pixel Fish icon inside tube at fish_y
+                let fcy = 156.0 - s.fish_y * 132.0;
+                let fdx = fx - 223.0;
+                let fdy = fy - fcy;
+                let fbody = (fdx * fdx) / 56.0 + (fdy * fdy) / 18.0 < 1.0;
+                let ftail = fdx < -5.5 && fdx > -10.5 && abs(fdy) < (abs(fdx) - 4.0) * 0.9;
+                let feye = (fdx - 4.2) * (fdx - 4.2) + (fdy + 1.0) * (fdy + 1.0) < 1.6;
+                let fcol = if s.fish_kind == 0 { vec3(0.98, 0.62, 0.20) }
+                    else if s.fish_kind == 1 { vec3(0.96, 0.42, 0.66) }
+                    else if s.fish_kind == 2 { vec3(1.0, 0.34, 0.22) }
+                    else { vec3(1.0, 0.88, 0.22) };
+                if feye { vec3(0.06, 0.06, 0.08) }
+                else if fbody || ftail { fcol }
+                else { base_t }
+            } else if in_prog {
+                let u = 1.0 - float(py - 24) / 132.0;
+                if u <= s.progress {
+                    mix(vec3(0.98, 0.24, 0.20), vec3(0.24, 0.96, 0.42), s.progress)
+                } else {
+                    vec3(0.14, 0.12, 0.14)
+                }
+            } else {
+                vec3(0.76, 0.56, 0.32)
+            }
+        } else { col1 };
+
+        // Top-left Catch Counter & Streak Badge + Catch Flash
+        let caught_px = draw_num(px, py, 14, 12, s.caught, 3);
+        let streak_px = draw_num(px, py, 14, 24, s.streak, 2);
+        let celeb = s.celebrate_t > 0.0 && px >= 204 && px < 262 && py >= 4 && py < 14;
+        let col3 = if caught_px { vec3(1.0, 0.96, 0.50) }
+            else if streak_px { vec3(0.35, 0.98, 0.65) }
+            else if celeb { vec3(1.0, 0.92, 0.28) }
+            else { col2 };
+
+        return vec4(col3.x, col3.y, col3.z, 1.0);
+    }
+}

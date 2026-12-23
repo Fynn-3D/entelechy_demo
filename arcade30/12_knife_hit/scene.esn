@@ -1,0 +1,20 @@
+// 12 Knife Hit — Spinning Log Blade Thrower (Space or Click to throw knife, R restart)
+use "kernels/";
+node init_knives: knf.init_knives@1 { domain = 10; }
+node init_state: knf.init_state@1 { domain = 1; }
+node state: knf.step_state@1 {
+    domain = 1;
+    prev_state <~ state.result from init_state.result;
+    prev_knives <~ knives.result from init_knives.result;
+}
+node knives: knf.step_knives@1 {
+    domain = 10;
+    prev_knives <~ knives.result from init_knives.result;
+    next_state <- state.result;
+}
+node render: knf.draw@1 {
+    domain = vec2(320, 180);
+    state <- state.result;
+    knives <- knives.result;
+}
+output result <- render.result;
