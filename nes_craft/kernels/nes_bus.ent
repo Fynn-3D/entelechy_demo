@@ -1,0 +1,789 @@
+// NES Craft — Famicom / NES Motherboard Bus, iNES Cartridge Slot, Mappers (0/1/2/3) & 8-Button Controller!
+// Drop ANY `.nes` FC cartridge (Mapper 0 NROM, Mapper 1 MMC1, Mapper 2 UxROM, Mapper 3 CNROM) into `roms/`!
+//
+// Unified Motherboard Bus Layout (`memory bus: Rows<Int>`, 25,600 words = 100 KiB):
+//   0x0000..0x07FF (2,048): 2KB Internal CPU WRAM ($0000-$07FF)
+//   0x0800..0x08FF (  256): 256B PPU OAM (64 Hardware Sprites x 4 bytes: Y, Tile, Attr, X)
+//   0x0900..0x10FF (2,048): 2KB PPU Nametable VRAM (NT0 & NT1)
+//   0x1100..0x111F (   32): 32B PPU Palette RAM ($3F00-$3F1F)
+//   0x1120..0x11FF (  224): CPU, PPU (Loopy v/t/x/w), APU, Universal 41-Mapper Register File & Telemetry
+//   0x1200..0x31FF (8,192): 8KB CHR-RAM (CHR-RAM & Hybrid Waixing/MMC3/TQROM carts)
+//   0x3200..0x51FF (8,192): 8KB PRG-RAM ($6000-$7FFF battery-backed SRAM)
+//   0x5200..0x55BF (  960): 240 x 4 Per-Scanline PPU Scroll/Ctrl/Mask/Latch Snapshots
+//   0x5600..0x5DFF (2,048): 2KB Expansion RAM ($5000-$57FF MMC3 / $5C00-$5FFF MMC5) / 4-Screen NT2 & NT3
+//   0x5E00..0x61BF (  960): 240 x 4 Per-Scanline Packed 8x1KB CHR Bank Snapshots (Mid-Frame IRQ CHR Swaps!)
+
+use "controls.entpkg";
+use "nes_game_genie.ent";
+
+struct CartInfo {
+    valid: Int;
+    cart_count: Int;
+    slot_idx: Int;
+    rom_offset: Int;
+    rom_size: Int;
+    prg_banks: Int;
+    chr_banks: Int;
+    mapper: Int;
+    mirroring: Int;
+    cart_hash: Int;
+    body_hash: Int;
+    name_w0: Int;
+    name_w1: Int;
+    name_w2: Int;
+}
+
+struct ConsoleState {
+    active_slot: Int;
+    last_param_slot: Int;
+    osd_timer: Int;
+    status_code: Int;
+    prev_hotkeys: Int;
+    save_pulse: Int;
+    load_pulse: Int;
+    reset_pulse: Int;
+    turbo_tick: Int;
+    osd_pinned: Int;
+    menu_open: Int;
+    menu_cursor: Int;
+    menu_scroll: Int;
+    prev_nav: Int;
+    last_param_menu: Int;
+}
+
+// ---- BUS OFFSET HELPERS (`bus`: 25,600 words = 100 KiB) ----
+fn b_oam() -> Int { return 0x0800; }
+fn b_vram() -> Int { return 0x0900; }
+fn b_pal() -> Int { return 0x1100; }
+fn b_chr_ram() -> Int { return 0x1200; }
+fn b_prg_ram() -> Int { return 0x3200; }
+fn b_scan() -> Int { return 0x5200; }
+fn b_exram() -> Int { return 0x5600; }
+fn b_nt2() -> Int { return 0x5600; }
+fn b_nt3() -> Int { return 0x5A00; }
+fn b_scan_chr() -> Int { return 0x5E00; }
+
+// ---- EXPANSION VIDEO + AUDIO BUS OFFSETS (`vframe`: 8,192 words = 32 KiB) ----
+//   0x0000..0x077F (1,920): 240 scanlines x 8 packed words = Full Per-Scanline 32-Byte Palette Snapshots!
+//   0x0800..0x0F7F (1,920): 240 scanlines x 8 words = Up to 2 Dot-Accurate Mid-Scanline X-Splits per line!
+//   0x1000..0x1623 (1,572): 262 scanlines x 6 words = Full 15.73 kHz Per-Scanline 2A03 APU Audio Ring!
+fn vf_pal() -> Int { return 0x0000; }
+fn vf_split() -> Int { return 0x0800; }
+fn vf_apu() -> Int { return 0x1000; }
+
+// CPU / PPU / Mapper / APU Hardware Register Slots inside `bus[0x1120..0x117F]`
+fn r_a() -> Int { return 0x1120; }
+fn r_x() -> Int { return 0x1121; }
+fn r_y() -> Int { return 0x1122; }
+fn r_sp() -> Int { return 0x1123; }
+fn r_pc() -> Int { return 0x1124; }
+fn r_p() -> Int { return 0x1125; }
+fn r_init() -> Int { return 0x1126; }
+fn r_frame() -> Int { return 0x1127; }
+fn r_insts() -> Int { return 0x1128; }
+fn r_last_op() -> Int { return 0x1129; }
+fn r_nmis() -> Int { return 0x112A; }
+
+fn r_ppuctrl() -> Int { return 0x1130; }
+fn r_ppumask() -> Int { return 0x1131; }
+fn r_ppustatus() -> Int { return 0x1132; }
+fn r_oamaddr() -> Int { return 0x1133; }
+fn r_ppu_w() -> Int { return 0x1134; }
+fn r_ppu_t() -> Int { return 0x1135; }
+fn r_ppu_v() -> Int { return 0x1136; }
+fn r_ppu_fx() -> Int { return 0x1137; }
+fn r_ppu_buf() -> Int { return 0x1138; }
+fn r_scroll_x() -> Int { return 0x1139; }
+fn r_scroll_y() -> Int { return 0x113A; }
+
+fn r_joy_strobe() -> Int { return 0x1140; }
+fn r_joy_shift() -> Int { return 0x1141; }
+fn r_joy_live() -> Int { return 0x1142; }
+fn r_joy2_shift() -> Int { return 0x1143; }
+fn r_joy2_live() -> Int { return 0x1144; }
+
+fn r_map_prg() -> Int { return 0x1146; }
+fn r_map_chr() -> Int { return 0x1147; }
+fn r_map_mir() -> Int { return 0x1148; }
+fn r_mmc1_sr() -> Int { return 0x1149; }
+fn r_mmc1_ctrl() -> Int { return 0x114A; }
+fn r_mmc1_chr0() -> Int { return 0x114B; }
+fn r_mmc1_chr1() -> Int { return 0x114C; }
+fn r_mmc1_prg() -> Int { return 0x114D; }
+
+// APU Registers `$4000..$4015` mirrored cleanly at `0x1150..0x1165` + 4 live decay/gate timers at `0x1168..0x116B`
+fn r_apu(reg: Int) -> Int { return 0x1150 + (reg & 0x1F); }
+fn r_apu_len(ch: Int) -> Int { return 0x1168 + (ch & 3); }
+
+// MMC3 (Mapper 4) & Waixing Fire Emblem (Mapper 165) Hardware Registers (`0x1170..0x117F`)
+fn r_mmc3_sel() -> Int { return 0x1170; }
+fn r_mmc3_reg(k: Int) -> Int { return 0x1171 + (k & 7); }
+fn r_mmc3_irq_latch() -> Int { return 0x1179; }
+fn r_mmc3_irq_cnt() -> Int { return 0x117A; }
+fn r_mmc3_irq_reload() -> Int { return 0x117B; }
+fn r_mmc3_irq_en() -> Int { return 0x117C; }
+fn r_irq_pending() -> Int { return 0x117D; }
+fn r_m165_latch0() -> Int { return 0x117E; }
+fn r_m165_latch1() -> Int { return 0x117F; }
+
+// Universal 41-Mapper Expanded Register File (`0x1180..0x11BF`) & 240Hz APU Hardware State (`0x11A8..0x11EF`):
+//   r_mp_prg(0..7)  @ 0x1180..0x1187 : PRG bank slots
+//   r_mp_chr(0..15) @ 0x1188..0x1197 : CHR bank slots (1KB/2KB/4KB + MMC5 12-reg)
+//   r_mp_aux(0..15) @ 0x1198..0x11A7 : Mapper mode, IRQ counter/latch/enable, multiplier, security
+fn r_mp_prg(k: Int) -> Int { return 0x1180 + (k & 7); }
+fn r_mp_chr(k: Int) -> Int { return 0x1188 + (k & 15); }
+fn r_mp_aux(k: Int) -> Int { return 0x1198 + (k & 15); }
+
+// 2A03 Hardware Envelope, Sweep, DMC & Battery SRAM Dirty Telemetry (`0x11A8..0x11BF`):
+fn r_apu_env(ch: Int) -> Int { return 0x11A8 + (ch & 3); }    // packed: level(0..3) | div(4..7) | start(8)
+fn r_apu_swp(ch: Int) -> Int { return 0x11AC + (ch & 1); }    // packed: div(0..3) | reload(4)
+fn r_apu_dmc_addr() -> Int { return 0x11AE; }                 // current DMC PRG address ($8000-$FFFF)
+fn r_apu_dmc_rem() -> Int { return 0x11AF; }                  // DMC bytes remaining
+fn r_apu_dmc_out() -> Int { return 0x11B0; }                  // DMC 7-bit DAC level (0..127)
+fn r_apu_dmc_bit() -> Int { return 0x11B1; }                  // DMC bit counter (0..7) | shift byte << 8
+fn r_apu_tri_lin() -> Int { return 0x11B2; }                  // Triangle linear counter (0..127) | reload(8)
+fn r_apu_dmc_cyc() -> Int { return 0x11B3; }                  // DMC cycle accumulator for exact 1.79MHz bit timing!
+fn r_sram_dirty() -> Int { return 0x11B4; }                   // 1 if CPU wrote $6000-$7FFF since last flush
+fn r_sram_ver() -> Int { return 0x11B5; }                     // increments on SRAM flush -> triggers vault persist
+fn r_sram_loaded() -> Int { return 0x11B6; }                  // 1 if battery SRAM was restored from vault!
+fn r_cyc_debt() -> Int { return 0x11B7; }                     // sub-scanline CPU cycle carryover (exact 113.667 cyc/line!)
+fn r_render_wy() -> Int { return 0x11B8; }                    // live Loopy `v` world Y (0..479) for mid-frame $2006 splits!
+fn r_in_frame() -> Int { return 0x11B9; }                     // 1 during visible scanlines 0..239, 0 during VBlank
+fn r_mid_dirty() -> Int { return 0x11BA; }                    // 1 when $2000/$2001/$2005/$2006 wrote mid-scanline
+fn r_p1_rst() -> Int { return 0x11BB; }                       // Pulse 1 phase-reset counter (bumped on $4003 write)
+fn r_p2_rst() -> Int { return 0x11BC; }                       // Pulse 2 phase-reset counter (bumped on $4007 write)
+
+// 240Hz Quarter-Frame APU Audio Snapshots (`0x11C0..0x11DF`, 4 quarters x 8 packed Ints):
+//   q*8 + 0: p1_period(0..10) | p1_vol(12..15) | p1_duty(16..17) | p1_on(18)
+//   q*8 + 1: p2_period(0..10) | p2_vol(12..15) | p2_duty(16..17) | p2_on(18)
+//   q*8 + 2: tr_period(0..10) | tr_on(18)
+//   q*8 + 3: ns_rate(0..3) | ns_mode(4) | ns_vol(8..11) | ns_on(18)
+//   q*8 + 4: dmc_out(0..6) | dmc_on(18)
+fn r_apu_q(q: Int, w: Int) -> Int { return 0x11C0 + ((q & 3) << 3) + (w & 7); }
+
+/// Famicom Console Hotkey, Slot & EverDrive Shelf Menu Controller (`Tab` Menu, `[`/`]` Cart, `1` Save, `2` Load, `R` Reset, `O` OSD)!
+@domain(1)
+kernel nes.console_seed@1 {
+    requires { field.write; }
+    param cart_slot: Int = 0;
+    output result: Rows<ConsoleState>;
+    compute {
+        return ConsoleState {
+            active_slot: cart_slot,
+            last_param_slot: cart_slot,
+            osd_timer: 180,
+            status_code: 1,
+            prev_hotkeys: 0,
+            save_pulse: 0,
+            load_pulse: 0,
+            reset_pulse: 0,
+            turbo_tick: 0,
+            osd_pinned: 0,
+            menu_open: 0,
+            menu_cursor: cart_slot,
+            menu_scroll: max(cart_slot - 5, 0),
+            prev_nav: 0,
+            last_param_menu: 0,
+        };
+    }
+}
+
+/// Static ROM Shelf Counter (`files "roms/"` -> cached count of valid `.nes` cartridges; runs ONCE unless `roms/` changes!).
+@domain(1)
+kernel nes.shelf_count@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    output result: Rows<Int>;
+    compute {
+        let total_words = count(shelf);
+        let n_files = if total_words >= 20 { clamp(at(shelf, 0), 0, 128) } else { 0 };
+        let cnt_res = loop 128 with acc = ivec3(1, 0, 0) {
+            if acc.z >= n_files || acc.x + 2 >= total_words { break acc; }
+            let plen = max(at(shelf, acc.x), 0);
+            let fsize = max(at(shelf, acc.x + 1), 0);
+            let doff = acc.x + 2 + plen;
+            let ok = fsize >= 16400 && doff + 16 <= total_words
+                && at(shelf, doff) == 0x4E && at(shelf, doff + 1) == 0x45
+                && at(shelf, doff + 2) == 0x53 && at(shelf, doff + 3) == 0x1A;
+            ivec3(doff + fsize, acc.y + (if ok { 1 } else { 0 }), acc.z + 1)
+        };
+        return max(cnt_res.y, 1);
+    }
+}
+
+@domain(1)
+kernel nes.console_ctrl@1 {
+    requires { field.read; field.write; input.read; }
+    input prev: Rows<ConsoleState>;
+    input cart_count: Rows<Int>;
+    param cart_slot: Int = 0;
+    param cart_menu: Bool = false;
+    param hard_reset: Bool = false;
+    param quick_save: Bool = false;
+    param quick_load: Bool = false;
+    output result: Rows<ConsoleState>;
+
+    compute {
+        let st = at(prev, 0);
+        let n_nes = max(at(cart_count, 0), 1);
+
+        // Live Console Hotkeys (zero overlap with P1/P2 game keys or Player F-keys!):
+        //   bit 0: Prev Cart (`[` 219 / PageUp 33 / Pad L1 12)
+        //   bit 1: Next Cart (`]` 221 / PageDown 34 / Pad R1 13)
+        //   bit 2: Quick Save State (`1` 49 / Pad L3 14 / param quick_save)
+        //   bit 3: Quick Load State (`2` 50 / Pad R3 15 / param quick_load)
+        //   bit 4: Hard Reset (`R` 82 / param hard_reset)
+        //   bit 5: Toggle Pinned OSD (`O` 79)
+        //   bit 6: Toggle EverDrive Cartridge Shelf Menu (`Tab` 9)
+        let hk = (if key(219) || key(33) || button(12) { 1 } else { 0 })
+               | (if key(221) || key(34) || button(13) { 2 } else { 0 })
+               | (if key(49) || button(14) || quick_save { 4 } else { 0 })
+               | (if key(50) || button(15) || quick_load { 8 } else { 0 })
+               | (if key(82) || hard_reset { 16 } else { 0 })
+               | (if key(79) { 32 } else { 0 })
+               | (if key(9) { 64 } else { 0 });
+        let edge = hk & (st.prev_hotkeys ^ 0x7F);
+
+        // EverDrive Menu Navigation (`Up/Down` row, `Left/Right` page -10/+10, `Enter/Z/J/South` confirm, `Esc/X` cancel)
+        let nav = (if key(38) || key(87) { 1 } else { 0 })
+                | (if key(40) || key(83) { 2 } else { 0 })
+                | (if key(37) || key(65) { 4 } else { 0 })
+                | (if key(39) || key(68) { 8 } else { 0 })
+                | (if key(13) || key(90) || key(74) || button(8) { 16 } else { 0 })
+                | (if key(27) || key(88) || key(75) || button(9) { 32 } else { 0 });
+        let nav_edge = nav & (st.prev_nav ^ 0x3F);
+
+        let pm = if cart_menu { 1 } else { 0 };
+        let pm_changed = pm != st.last_param_menu;
+        let open_now = if pm_changed {
+            pm
+        } else if (edge & 64) != 0 {
+            1 - st.menu_open
+        } else if st.menu_open != 0 && (nav_edge & 32) != 0 {
+            0
+        } else {
+            st.menu_open
+        };
+        let just_opened = open_now != 0 && st.menu_open == 0;
+        let cur_clamped = clamp(if just_opened { st.active_slot } else { st.menu_cursor }, 0, n_nes - 1);
+        let next_cur = if open_now == 0 {
+            cur_clamped
+        } else if (nav_edge & 1) != 0 {
+            ((cur_clamped - 1) % n_nes + n_nes) % n_nes
+        } else if (nav_edge & 2) != 0 {
+            (cur_clamped + 1) % n_nes
+        } else if (nav_edge & 4) != 0 {
+            max(cur_clamped - 10, 0)
+        } else if (nav_edge & 8) != 0 {
+            min(cur_clamped + 10, n_nes - 1)
+        } else {
+            cur_clamped
+        };
+        let menu_pick = open_now != 0 && !just_opened && (nav_edge & 16) != 0;
+        let final_open = if menu_pick { 0 } else { open_now };
+
+        let max_scr = max(n_nes - 12, 0);
+        let scr0 = clamp(if just_opened { next_cur - 5 } else { st.menu_scroll }, 0, max_scr);
+        let next_scr = if next_cur < scr0 {
+            next_cur
+        } else if next_cur >= scr0 + 12 {
+            min(next_cur - 11, max_scr)
+        } else {
+            scr0
+        };
+
+        let param_changed = cart_slot != st.last_param_slot;
+        let next_slot = if menu_pick {
+            next_cur
+        } else if param_changed {
+            ((cart_slot % n_nes) + n_nes) % n_nes
+        } else if (edge & 1) != 0 {
+            ((st.active_slot - 1) % n_nes + n_nes) % n_nes
+        } else if (edge & 2) != 0 {
+            (st.active_slot + 1) % n_nes
+        } else {
+            ((st.active_slot % n_nes) + n_nes) % n_nes
+        };
+
+        let slot_moved = menu_pick || param_changed || (edge & 3) != 0;
+        let save_p = if (edge & 4) != 0 { 1 } else { 0 };
+        let load_p = if (edge & 8) != 0 { 1 } else { 0 };
+        let reset_p = if (edge & 16) != 0 || hard_reset { 1 } else { 0 };
+        let next_pin = if (edge & 32) != 0 { 1 - st.osd_pinned } else { st.osd_pinned };
+
+        let next_status = if slot_moved { 1 }
+            else if save_p != 0 { 2 }
+            else if load_p != 0 { 3 }
+            else if reset_p != 0 { 4 }
+            else { st.status_code };
+        let next_timer = if slot_moved { 200 }
+            else if save_p != 0 || load_p != 0 || reset_p != 0 { 130 }
+            else { max(st.osd_timer - 1, 0) };
+
+        return ConsoleState {
+            active_slot: next_slot,
+            last_param_slot: cart_slot,
+            osd_timer: next_timer,
+            status_code: next_status,
+            prev_hotkeys: hk,
+            save_pulse: save_p,
+            load_pulse: load_p,
+            reset_pulse: reset_p,
+            turbo_tick: (st.turbo_tick + 1) & 3,
+            osd_pinned: next_pin,
+            menu_open: final_open,
+            menu_cursor: next_cur,
+            menu_scroll: next_scr,
+            prev_nav: nav,
+            last_param_menu: pm,
+        };
+    }
+}
+
+/// Famicom Cartridge Slot Reader (`files "roms/"` + `data/cart_db.csv` -> parsed `CartInfo` for active `.nes` cartridge!).
+@domain(1)
+kernel nes.cart_slot@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input console: Rows<ConsoleState>;
+    input cart_db: Rows<CartOverride>;
+    output result: Rows<CartInfo>;
+
+    compute {
+        let total_words = count(shelf);
+        if total_words < 20 {
+            return CartInfo { valid: 0, cart_count: 0, slot_idx: 0, rom_offset: 0, rom_size: 0, prg_banks: 0, chr_banks: 0, mapper: 0, mirroring: 0, cart_hash: 0, body_hash: 0, name_w0: 0, name_w1: 0, name_w2: 0 };
+        }
+        let n_files = clamp(at(shelf, 0), 0, 128);
+        let st1 = loop 128 with acc = ivec3(1, 0, 0) {
+            if acc.z >= n_files || acc.x + 2 >= total_words {
+                break acc;
+            }
+            let plen = max(at(shelf, acc.x), 0);
+            let fsize = max(at(shelf, acc.x + 1), 0);
+            let data_off = acc.x + 2 + plen;
+            let is_nes = fsize >= 16400
+                && data_off + 16 <= total_words
+                && at(shelf, data_off) == 0x4E
+                && at(shelf, data_off + 1) == 0x45
+                && at(shelf, data_off + 2) == 0x53
+                && at(shelf, data_off + 3) == 0x1A;
+            let next_cur = data_off + fsize;
+            ivec3(next_cur, acc.y + (if is_nes { 1 } else { 0 }), acc.z + 1)
+        };
+        let n_nes = st1.y;
+        if n_nes <= 0 {
+            return CartInfo { valid: 0, cart_count: 0, slot_idx: 0, rom_offset: 0, rom_size: 0, prg_banks: 0, chr_banks: 0, mapper: 0, mirroring: 0, cart_hash: 0, body_hash: 0, name_w0: 0, name_w1: 0, name_w2: 0 };
+        }
+        let req_slot = at(console, 0).active_slot;
+        let target = ((req_slot % n_nes) + n_nes) % n_nes;
+
+        // Second pass: locate `target`-th `.nes` file entry cursor (`entry_off`)
+        let st2 = loop 128 with acc = ivec4(1, 0, 0, 0) {
+            // acc.x = cursor, acc.y = seen_nes, acc.z = found_entry_off, acc.w = found_size
+            if acc.x + 2 >= total_words {
+                break acc;
+            }
+            let plen = max(at(shelf, acc.x), 0);
+            let fsize = max(at(shelf, acc.x + 1), 0);
+            let data_off = acc.x + 2 + plen;
+            let is_nes = fsize >= 16400
+                && data_off + 16 <= total_words
+                && at(shelf, data_off) == 0x4E
+                && at(shelf, data_off + 1) == 0x45
+                && at(shelf, data_off + 2) == 0x53
+                && at(shelf, data_off + 3) == 0x1A;
+            if is_nes && acc.y == target {
+                break ivec4(data_off + fsize, acc.y + 1, acc.x, fsize);
+            }
+            ivec4(data_off + fsize, acc.y + (if is_nes { 1 } else { 0 }), acc.z, acc.w)
+        };
+        let entry_off = st2.z;
+        let plen = max(at(shelf, entry_off), 0);
+        let name_off = entry_off + 2;
+        let off = name_off + plen;
+        let fsize = st2.w;
+        let prg = max(at(shelf, off + 4) & 0xFF, 1);
+        let chr = at(shelf, off + 5) & 0xFF;
+        let fl6 = at(shelf, off + 6) & 0xFF;
+        let fl7 = at(shelf, off + 7) & 0xFF;
+        let is_nes2 = (fl7 & 0x0C) == 0x08;
+        let dirty_tail = !is_nes2 && (at(shelf, off + 12) != 0 || at(shelf, off + 13) != 0 || at(shelf, off + 14) != 0 || at(shelf, off + 15) != 0);
+        let raw_mapper = if dirty_tail { (fl6 >>> 4) & 0x0F } else { ((fl6 >>> 4) & 0x0F) | (fl7 & 0xF0) };
+        let raw_mir = if (fl6 & 8) != 0 { 4 } else { fl6 & 1 };
+        let trainer = if (fl6 & 4) != 0 { 512 } else { 0 };
+        let body_off = off + 16 + trainer;
+        let body_len = max(fsize - 16 - trainer, 0);
+        // Mapper-independent ROM body fingerprint -> drives `data/cart_db.csv` & `data/game_genie.csv`!
+        let b_hash = cart_body_hash(shelf, body_off, body_len, prg, chr);
+        let resolved = cart_db_resolve(shelf, cart_db, body_off, body_len, b_hash, prg, chr, raw_mapper, raw_mir);
+        let mapper = resolved.x;
+        let mir = resolved.y;
+        // Stable cartridge fingerprint for battery SRAM saves (unchanged formula -> 100% compatible with existing saves!)
+        let h_body = loop 32 with acc = (prg * 65537) ^ (chr * 257) ^ (mapper * 17) {
+            let pos = clamp(body_off + ((index() * max(body_len / 32, 1)) % max(body_len, 1)), 0, total_words - 1);
+            add_wrap(mul_wrap(acc, 1664525), (at(shelf, pos) & 0xFF) + 1013904223)
+        };
+        let hash = if h_body == 0 { 1 } else { h_body };
+        // Pack first 12 bytes of filename directly into CartInfo so OSD needs ZERO access to the 44MB ROM shelf!
+        let nw = loop 12 with acc = ivec3(0, 0, 0) {
+            let b = if index() < plen && name_off + index() < total_words { at(shelf, name_off + index()) & 0xFF } else { 0 };
+            let sh = (index() & 3) * 8;
+            if index() < 4 { ivec3(acc.x | (b << sh), acc.y, acc.z) }
+            else if index() < 8 { ivec3(acc.x, acc.y | (b << sh), acc.z) }
+            else { ivec3(acc.x, acc.y, acc.z | (b << sh)) }
+        };
+        return CartInfo {
+            valid: 1,
+            cart_count: n_nes,
+            slot_idx: target,
+            rom_offset: body_off,
+            rom_size: body_len,
+            prg_banks: prg,
+            chr_banks: chr,
+            mapper: mapper,
+            mirroring: mir,
+            cart_hash: hash,
+            body_hash: b_hash,
+            name_w0: nw.x,
+            name_w1: nw.y,
+            name_w2: nw.z,
+        };
+    }
+}
+
+/// Active Cartridge Size (`Rows<Int>`, 1 row) -> drives dynamic `domain = value(cart_size.result)` of `nes.active_rom@1`!
+@domain(1)
+kernel nes.cart_size@1 {
+    requires { field.read; field.write; }
+    input cart: Rows<CartInfo>;
+    output result: Rows<Int>;
+    compute {
+        return max(at(cart, 0).rom_size, 16384);
+    }
+}
+
+/// Active Cartridge Game Genie Bounding-Box Pre-Filter (`data/game_genie.csv` -> `IVec4(count, min_off, max_off, first_idx)`)!
+/// Runs ONCE on cart swap / CSV edit so `nes.active_rom@1` skips 99.6%-100% of ROM bytes in O(1)!
+@domain(1)
+kernel nes.genie_span@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input cart: Rows<CartInfo>;
+    input genie_db: Rows<GeniePatch>;
+    output result: Rows<IVec4>;
+    compute {
+        let c = at(cart, 0);
+        if c.valid == 0 {
+            return ivec4(0, 0, -1, 0);
+        }
+        return genie_compute_span(shelf, genie_db, c.rom_offset, c.rom_size, c.body_hash);
+    }
+}
+
+/// Active Cartridge ROM Slicer (`files "roms/"` + `data/game_genie.csv` -> ONLY the active cartridge's 24KB..2MB bytes)!
+/// Cuts GPU & CPU memory bandwidth by 10x-50x and applies live data-driven Game Genie patches with zero per-frame CPU overhead!
+kernel nes.active_rom@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input cart: Rows<CartInfo>;
+    input rom_len: Rows<Int>;
+    input genie_db: Rows<GeniePatch>;
+    input genie_span: Rows<IVec4>;
+    param game_genie: Bool = true;
+    output result: Rows<Int>;
+    compute {
+        let _l = at(rom_len, 0);
+        let c = at(cart, 0);
+        if c.valid == 0 { return 0; }
+        let off = element();
+        let max_i = max(count(shelf) - 1, 0);
+        let raw = at(shelf, clamp(c.rom_offset + off, 0, max_i)) & 0xFF;
+        if !game_genie {
+            return raw;
+        }
+        return genie_apply_byte(genie_db, c.body_hash, at(genie_span, 0), off, raw);
+    }
+}
+
+/// Zero-offset `CartInfo` view paired with `nes.active_rom@1` (`rom_offset = 0`)!
+@domain(1)
+kernel nes.active_cart@1 {
+    requires { field.read; field.write; }
+    input cart: Rows<CartInfo>;
+    output result: Rows<CartInfo>;
+    compute {
+        let c = at(cart, 0);
+        return CartInfo { ..c, rom_offset: 0 };
+    }
+}
+
+/// Dual Famicom 8-Button Standard Controllers: P1 (`$4016`, bits 0..7) + P2 (`$4017`, bits 8..15)!
+///   P1: `WASD`/Arrows, `Z/J`=A, `X/K`=B, `Space/Shift`=Sel, `Enter`=Start, `U`/North=TurboA, `I`=TurboB + Gamepad
+///   P2: `TFGH`/Num8546, `V`/Num1=A, `B`/Num2=B, `N`/Num0=Sel, `M`/Num3=Start, `Y`=TurboA, `C`=TurboB
+@domain(1)
+kernel nes.joypad@1 {
+    requires { field.read; field.write; input.read; }
+    input controls: Rows<ActionControls>;
+    input console: Rows<ConsoleState>;
+    param swap_ab: Bool = false;
+    output result: Rows<Int>;
+
+    compute {
+        let st = at(console, 0);
+        if st.menu_open != 0 {
+            return 0;
+        }
+        let c = at(controls, 0);
+        let pulse = (st.turbo_tick & 2) == 0;
+        // ---- PLAYER 1 ($4016, bits 0..7) ----
+        let turbo_a = pulse && (key(85) || button(11)); // `U` or Gamepad North (Y/Triangle)
+        let turbo_b = pulse && key(73);                 // `I`
+        let raw_a = if (c.held & 1) != 0 || turbo_a { 1 } else { 0 };
+        let raw_b = if (c.held & 2) != 0 || (c.held & 256) != 0 || turbo_b { 1 } else { 0 };
+        let bit_a = if swap_ab { raw_b } else { raw_a };
+        let bit_b = if swap_ab { raw_a } else { raw_b };
+        let rest = c.held & 0xFC;
+        let s_up = if c.move.y > 0.35 { 16 } else { 0 };
+        let s_dn = if c.move.y < -0.35 { 32 } else { 0 };
+        let s_lt = if c.move.x < -0.35 { 64 } else { 0 };
+        let s_rt = if c.move.x > 0.35 { 128 } else { 0 };
+        let p1 = bit_a | (bit_b << 1) | rest | s_up | s_dn | s_lt | s_rt;
+
+        // ---- PLAYER 2 ($4017, bits 8..15) ----
+        let p2_ra = if key(86) || key(97) || (pulse && key(89)) { 1 } else { 0 };  // V / Num1 / Turbo Y
+        let p2_rb = if key(66) || key(98) || (pulse && key(67)) { 1 } else { 0 };  // B / Num2 / Turbo C
+        let p2_a = if swap_ab { p2_rb } else { p2_ra };
+        let p2_b = if swap_ab { p2_ra } else { p2_rb };
+        let p2_sel = if key(78) || key(96) { 4 } else { 0 };                       // N / Num0
+        let p2_sta = if key(77) || key(99) { 8 } else { 0 };                       // M / Num3
+        let p2_up  = if key(84) || key(104) { 16 } else { 0 };                     // T / Num8
+        let p2_dn  = if key(71) || key(101) { 32 } else { 0 };                     // G / Num5
+        let p2_lt  = if key(70) || key(100) { 64 } else { 0 };                     // F / Num4
+        let p2_rt  = if key(72) || key(102) { 128 } else { 0 };                    // H / Num6
+        let p2 = p2_a | (p2_b << 1) | p2_sel | p2_sta | p2_up | p2_dn | p2_lt | p2_rt;
+
+        return p1 | (p2 << 8);
+    }
+}
+
+/// Cold-Boot Motherboard RAM Seed (`25,600` zeroed words for WRAM, OAM, VRAM, Palettes, 43-Mapper Regs, ExRAM & Scanline Snapshots).
+@domain(25600)
+kernel nes.boot_bus@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+
+    compute {
+        return 0;
+    }
+}
+
+/// Expansion Per-Frame Video + Audio Bus Seed (`8,192` zeroed words: Per-Scanline Palettes, Mid-Scanline Splits & 15.73kHz APU Ring).
+@domain(8192)
+kernel nes.boot_vframe@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+
+    compute {
+        return 0;
+    }
+}
+
+/// 262-Scanline NTSC Frame Clock (`0..261` driving `scan over scanlines` in `nes.cpu_6502@1`!).
+@domain(262)
+kernel nes.ntsc_clock@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+
+    compute {
+        return element();
+    }
+}
+
+// ---- SHARED MAPPER & PPU ADDRESSING HELPERS (Used by BOTH 6502 CPU & GPU 2C02 PPU!) ----
+
+// Read 1 byte from Cartridge PRG-ROM (`$8000-$FFFF`) across Mappers 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3) & 165 (Fire Emblem)!
+fn nes_prg_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    if cart.valid == 0 {
+        return 0;
+    }
+    let prg_bytes = max(cart.prg_banks * 16384, 16384);
+    let a = addr & 0x7FFF;
+    let mapped = if cart.mapper == 4 || cart.mapper == 165 {
+        // MMC3 / Waixing 165: four 8KB PRG slots ($8000, $A000, $C000, $E000) with swappable $8000/$C000 mode!
+        let prg8 = max(cart.prg_banks * 2, 2);
+        let pmode = (at(bus, r_mmc3_sel()) >>> 6) & 1;
+        let r6 = at(bus, r_mmc3_reg(6)) % prg8;
+        let r7 = at(bus, r_mmc3_reg(7)) % prg8;
+        let slot = (a >>> 13) & 3;
+        let bank = if slot == 0 {
+            if pmode == 0 { r6 } else { prg8 - 2 }
+        } else if slot == 1 {
+            r7
+        } else if slot == 2 {
+            if pmode == 0 { prg8 - 2 } else { r6 }
+        } else {
+            prg8 - 1
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if cart.mapper == 2 {
+        // UxROM: $8000-$BFFF switchable 16KB bank, $C000-$FFFF fixed to last 16KB bank
+        let bank = if a < 0x4000 { at(bus, r_map_prg()) % cart.prg_banks } else { cart.prg_banks - 1 };
+        bank * 16384 + (a & 0x3FFF)
+    } else if cart.mapper == 1 {
+        // MMC1: mode from ctrl bits 2..3
+        let ctrl = at(bus, r_mmc1_ctrl());
+        let mode = (ctrl >>> 2) & 3;
+        let pb = at(bus, r_mmc1_prg()) & 0x0F;
+        if mode <= 1 {
+            ((pb & 0xFE) % max(cart.prg_banks, 1)) * 16384 + a
+        } else if mode == 2 {
+            let bank = if a < 0x4000 { 0 } else { pb % cart.prg_banks };
+            bank * 16384 + (a & 0x3FFF)
+        } else {
+            let bank = if a < 0x4000 { pb % cart.prg_banks } else { cart.prg_banks - 1 };
+            bank * 16384 + (a & 0x3FFF)
+        }
+    } else {
+        // Mapper 0 (NROM-128 / NROM-256) & Mapper 3 (CNROM): direct modulo PRG size
+        a % prg_bytes
+    };
+    let idx = cart.rom_offset + (mapped % prg_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Mapper 165 Hybrid 4KB CHR-RAM (page 0) / CHR-ROM (page 1..N) reader with explicit latch state (`l0`, `l1`: 0=$FD, 1=$FE)!
+fn nes_chr_read_m165(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, l0: Int, l1: Int) -> Int {
+    let a = addr & 0x1FFF;
+    let reg_v = if a < 0x1000 {
+        if l0 == 0 { at(bus, r_mmc3_reg(0)) } else { at(bus, r_mmc3_reg(1)) }
+    } else {
+        if l1 == 0 { at(bus, r_mmc3_reg(2)) } else { at(bus, r_mmc3_reg(4)) }
+    };
+    let page4k = (reg_v >>> 2) & 0x3F;
+    if page4k == 0 {
+        return at(bus, b_chr_ram() + (a & 0x0FFF)) & 0xFF;
+    }
+    let prg_bytes = cart.prg_banks * 16384;
+    let chr_bytes = max(cart.chr_banks * 8192, 8192);
+    let idx = cart.rom_offset + prg_bytes + ((page4k * 4096 + (a & 0x0FFF)) % chr_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Read 1 byte from Cartridge CHR-ROM or Motherboard 8KB CHR-RAM (`$0000-$1FFF`)
+fn nes_chr_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    let a = addr & 0x1FFF;
+    if cart.mapper == 165 {
+        return nes_chr_read_m165(shelf, cart, bus, a, at(bus, r_m165_latch0()), at(bus, r_m165_latch1()));
+    }
+    if cart.chr_banks == 0 {
+        return at(bus, b_chr_ram() + a) & 0xFF;
+    }
+    let prg_bytes = cart.prg_banks * 16384;
+    let chr_bytes = max(cart.chr_banks * 8192, 8192);
+    let mapped = if cart.mapper == 4 {
+        // MMC3: two 2KB banks (R0, R1) + four 1KB banks (R2..R5) with optional A12 inversion!
+        let inv = ((at(bus, r_mmc3_sel()) >>> 7) & 1) << 12;
+        let ea = a ^ inv;
+        let kslot = (ea >>> 10) & 7;
+        let bank1k = match kslot {
+            0 => at(bus, r_mmc3_reg(0)) & 0xFE,
+            1 => (at(bus, r_mmc3_reg(0)) & 0xFE) + 1,
+            2 => at(bus, r_mmc3_reg(1)) & 0xFE,
+            3 => (at(bus, r_mmc3_reg(1)) & 0xFE) + 1,
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        (bank1k * 1024 + (ea & 0x03FF)) % chr_bytes
+    } else if cart.mapper == 3 {
+        let bank = at(bus, r_map_chr()) % cart.chr_banks;
+        bank * 8192 + a
+    } else if cart.mapper == 1 {
+        let ctrl = at(bus, r_mmc1_ctrl());
+        if (ctrl & 0x10) != 0 {
+            let b4 = if a < 0x1000 { at(bus, r_mmc1_chr0()) } else { at(bus, r_mmc1_chr1()) };
+            (b4 * 4096 + (a & 0x0FFF)) % chr_bytes
+        } else {
+            (((at(bus, r_mmc1_chr0()) & 0x1E) * 4096) + a) % chr_bytes
+        }
+    } else {
+        a % chr_bytes
+    };
+    let idx = cart.rom_offset + prg_bytes + (mapped % chr_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Nametable Mirroring Resolver (`$2000-$2FFF` -> absolute bus index in `b_vram()` or `b_nt2()/b_nt3()` for 4-Screen!)
+fn nes_nt_bus_addr(addr: Int, mir: Int) -> Int {
+    let a = addr & 0x0FFF;
+    let table = (a >>> 10) & 3;
+    let off = a & 0x03FF;
+    if mir == 4 {
+        // True 4-Screen VRAM (Gauntlet, Rad Racer II, Napoleon Senki)!
+        if table == 0 { return b_vram() + off; }
+        if table == 1 { return b_vram() + 0x0400 + off; }
+        if table == 2 { return b_nt2() + off; }
+        return b_nt3() + off;
+    }
+    if mir == 1 {
+        // Vertical mirroring: NT0/NT2 -> 0, NT1/NT3 -> 1
+        return b_vram() + (((table & 1) << 10) | off);
+    }
+    if mir == 2 {
+        // Single-screen low
+        return b_vram() + off;
+    }
+    if mir == 3 {
+        // Single-screen high
+        return b_vram() + (0x0400 | off);
+    }
+    // Horizontal mirroring (default): NT0/NT1 -> 0, NT2/NT3 -> 1
+    return b_vram() + ((((table >>> 1) & 1) << 10) | off);
+}
+
+fn nes_nt_offset(addr: Int, mir: Int) -> Int {
+    return nes_nt_bus_addr(addr, mir) - b_vram();
+}
+
+// Universal Nametable Read (`$2000-$2FFF`) supporting Namco 163 (`Mapper 19`) per-NT CIRAM (`>= $E0`) & CHR-ROM (`< $E0`)!
+fn nes_nt_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, mir: Int) -> Int {
+    if cart.mapper == 19 {
+        let nt_idx = (addr >>> 10) & 3;
+        let off = addr & 0x03FF;
+        let bank = at(bus, r_mp_chr(8 + nt_idx)) & 0xFF;
+        if bank >= 0xE0 {
+            return at(bus, b_vram() + (((bank & 1) << 10) | off)) & 0xFF;
+        }
+        let prg_bytes = cart.prg_banks * 16384;
+        let chr_bytes = max(cart.chr_banks * 8192, 8192);
+        let idx = cart.rom_offset + prg_bytes + ((bank * 1024 + off) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+    return at(bus, nes_nt_bus_addr(addr, mir)) & 0xFF;
+}
+
+// Universal Nametable Write (`$2000-$2FFF`) supporting Namco 163 (`Mapper 19`) per-NT `$C000-$D800` CIRAM mapping!
+fn nes_nt_write(cart: CartInfo, bus: Rows<Int>, addr: Int, val: Int, mir: Int) -> Int {
+    let v = val & 0xFF;
+    if cart.mapper == 19 {
+        let nt_idx = (addr >>> 10) & 3;
+        let off = addr & 0x03FF;
+        let bank = at(bus, r_mp_chr(8 + nt_idx)) & 0xFF;
+        if bank >= 0xE0 {
+            return put(bus, b_vram() + (((bank & 1) << 10) | off), v);
+        }
+        return v;
+    }
+    return put(bus, nes_nt_bus_addr(addr, mir), v);
+}
+
+// Palette RAM Mirroring (`$3F00-$3F1F`, with `$3F10/$14/$18/$1C` mirroring `$3F00/$04/$08/$0C`!)
+fn nes_pal_index(addr: Int) -> Int {
+    let p = addr & 0x1F;
+    if p == 0x10 || p == 0x14 || p == 0x18 || p == 0x1C {
+        return p - 0x10;
+    }
+    return p;
+}

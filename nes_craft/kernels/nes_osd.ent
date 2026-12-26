@@ -1,0 +1,406 @@
+// NES Craft — Crisp Procedural 5x7 Bitmap OSD HUD & Visual Famicom EverDrive Cartridge Shelf Menu (`nes_osd.ent`)!
+//   - `nes.osd_hud@1` (`384x16`): Top bezel banner with Slot #, Mapper ID, Size, Clean Title (`cart_titles.csv`) & Hotkeys.
+//   - `nes.cart_menu@1` (`320x240`): Interactive translucent Famicom Burgundy/Gold EverDrive shelf browser (`Tab` key!).
+//     Returns transparent immediately on frame 1 when closed (0.000 ms GPU cost during play!).
+
+use "nes_bus.ent";
+use "nes_menu.ent";
+
+// Compact 5x7 pixel bitmap font (uppercase ASCII + digits + symbols `/:._-[]!>#`)
+fn osd_char_px(ch: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 5 || gy < 0 || gy >= 7 { return false; }
+    let c = if ch >= 97 && ch <= 122 { ch - 32 } else { ch };
+    let row_bits = match c {
+        48 => match gy { 0 => 14, 1 => 17, 2 => 19, 3 => 21, 4 => 25, 5 => 17, _ => 14 }, // 0
+        49 => match gy { 0 => 4,  1 => 12, 2 => 4,  3 => 4,  4 => 4,  5 => 4,  _ => 14 }, // 1
+        50 => match gy { 0 => 14, 1 => 17, 2 => 1,  3 => 6,  4 => 8,  5 => 16, _ => 31 }, // 2
+        51 => match gy { 0 => 30, 1 => 1,  2 => 1,  3 => 14, 4 => 1,  5 => 1,  _ => 30 }, // 3
+        52 => match gy { 0 => 2,  1 => 6,  2 => 10, 3 => 18, 4 => 31, 5 => 2,  _ => 2  }, // 4
+        53 => match gy { 0 => 31, 1 => 16, 2 => 30, 3 => 1,  4 => 1,  5 => 17, _ => 14 }, // 5
+        54 => match gy { 0 => 14, 1 => 16, 2 => 30, 3 => 17, 4 => 17, 5 => 17, _ => 14 }, // 6
+        55 => match gy { 0 => 31, 1 => 1,  2 => 2,  3 => 4,  4 => 8,  5 => 8,  _ => 8  }, // 7
+        56 => match gy { 0 => 14, 1 => 17, 2 => 17, 3 => 14, 4 => 17, 5 => 17, _ => 14 }, // 8
+        57 => match gy { 0 => 14, 1 => 17, 2 => 17, 3 => 15, 4 => 1,  5 => 2,  _ => 12 }, // 9
+        65 => match gy { 0 => 14, 1 => 17, 2 => 17, 3 => 31, 4 => 17, 5 => 17, _ => 17 }, // A
+        66 => match gy { 0 => 30, 1 => 17, 2 => 17, 3 => 30, 4 => 17, 5 => 17, _ => 30 }, // B
+        67 => match gy { 0 => 14, 1 => 17, 2 => 16, 3 => 16, 4 => 16, 5 => 17, _ => 14 }, // C
+        68 => match gy { 0 => 28, 1 => 18, 2 => 17, 3 => 17, 4 => 17, 5 => 18, _ => 28 }, // D
+        69 => match gy { 0 => 31, 1 => 16, 2 => 16, 3 => 30, 4 => 16, 5 => 16, _ => 31 }, // E
+        70 => match gy { 0 => 31, 1 => 16, 2 => 16, 3 => 30, 4 => 16, 5 => 16, _ => 16 }, // F
+        71 => match gy { 0 => 14, 1 => 17, 2 => 16, 3 => 23, 4 => 17, 5 => 17, _ => 14 }, // G
+        72 => match gy { 0 => 17, 1 => 17, 2 => 17, 3 => 31, 4 => 17, 5 => 17, _ => 17 }, // H
+        73 => match gy { 0 => 14, 1 => 4,  2 => 4,  3 => 4,  4 => 4,  5 => 4,  _ => 14 }, // I
+        74 => match gy { 0 => 7,  1 => 2,  2 => 2,  3 => 2,  4 => 18, 5 => 18, _ => 12 }, // J
+        75 => match gy { 0 => 17, 1 => 18, 2 => 20, 3 => 24, 4 => 20, 5 => 18, _ => 17 }, // K
+        76 => match gy { 0 => 16, 1 => 16, 2 => 16, 3 => 16, 4 => 16, 5 => 16, _ => 31 }, // L
+        77 => match gy { 0 => 17, 1 => 27, 2 => 21, 3 => 21, 4 => 17, 5 => 17, _ => 17 }, // M
+        78 => match gy { 0 => 17, 1 => 25, 2 => 21, 3 => 19, 4 => 17, 5 => 17, _ => 17 }, // N
+        79 => match gy { 0 => 14, 1 => 17, 2 => 17, 3 => 17, 4 => 17, 5 => 17, _ => 14 }, // O
+        80 => match gy { 0 => 30, 1 => 17, 2 => 17, 3 => 30, 4 => 16, 5 => 16, _ => 16 }, // P
+        81 => match gy { 0 => 14, 1 => 17, 2 => 17, 3 => 17, 4 => 21, 5 => 18, _ => 13 }, // Q
+        82 => match gy { 0 => 30, 1 => 17, 2 => 17, 3 => 30, 4 => 20, 5 => 18, _ => 17 }, // R
+        83 => match gy { 0 => 15, 1 => 16, 2 => 16, 3 => 14, 4 => 1,  5 => 1,  _ => 30 }, // S
+        84 => match gy { 0 => 31, 1 => 4,  2 => 4,  3 => 4,  4 => 4,  5 => 4,  _ => 4  }, // T
+        85 => match gy { 0 => 17, 1 => 17, 2 => 17, 3 => 17, 4 => 17, 5 => 17, _ => 14 }, // U
+        86 => match gy { 0 => 17, 1 => 17, 2 => 17, 3 => 17, 4 => 10, 5 => 10, _ => 4  }, // V
+        87 => match gy { 0 => 17, 1 => 17, 2 => 17, 3 => 21, 4 => 21, 5 => 27, _ => 17 }, // W
+        88 => match gy { 0 => 17, 1 => 17, 2 => 10, 3 => 4,  4 => 10, 5 => 17, _ => 17 }, // X
+        89 => match gy { 0 => 17, 1 => 17, 2 => 10, 3 => 4,  4 => 4,  5 => 4,  _ => 4  }, // Y
+        90 => match gy { 0 => 31, 1 => 1,  2 => 2,  3 => 4,  4 => 8,  5 => 16, _ => 31 }, // Z
+        47 => match gy { 0 => 1,  1 => 2,  2 => 2,  3 => 4,  4 => 8,  5 => 8,  _ => 16 }, // /
+        58 => match gy { 1 => 4,  2 => 4,  4 => 4,  5 => 4,  _ => 0  },                  // :
+        45 => match gy { 3 => 14, _ => 0 },                                              // -
+        95 => match gy { 6 => 31, _ => 0 },                                              // _
+        46 => match gy { 5 => 4,  6 => 4,  _ => 0 },                                     // .
+        91 => match gy { 0 => 14, 1 => 8,  2 => 8,  3 => 8,  4 => 8,  5 => 8,  _ => 14 }, // [
+        93 => match gy { 0 => 14, 1 => 2,  2 => 2,  3 => 2,  4 => 2,  5 => 2,  _ => 14 }, // ]
+        33 => match gy { 0 => 4,  1 => 4,  2 => 4,  3 => 4,  4 => 4,  6 => 4,  _ => 0  }, // !
+        62 => match gy { 0 => 16, 1 => 24, 2 => 28, 3 => 30, 4 => 28, 5 => 24, _ => 16 }, // >
+        35 => match gy { 0 => 10, 1 => 31, 2 => 10, 3 => 10, 4 => 10, 5 => 31, _ => 10 }, // #
+        _  => 0,
+    };
+    return ((row_bits >>> (4 - gx)) & 1) != 0;
+}
+
+fn osd_digit(n: Int) -> Int { return 48 + clamp(n, 0, 9); }
+
+// Pick ASCII character at column `col` (`0..61`) of the live Famicom OSD Top Banner:
+//   "SLOT 25/28 M249  512K SHUI HU ZHUAN CN     TAB:MENU 1:SV 2:LD"
+fn osd_banner_char(col: Int, c: CartInfo, entry: ShelfEntry, st: ConsoleState) -> Int {
+    let slot1 = c.slot_idx + 1;
+    let total = max(c.cart_count, 1);
+    let m = clamp(c.mapper, 0, 999);
+    let kb = clamp((c.prg_banks * 16) + (c.chr_banks * 8), 0, 9999);
+
+    // 0..9: "SLOT 25/28"
+    if col == 0 { return 83; } // S
+    if col == 1 { return 76; } // L
+    if col == 2 { return 79; } // O
+    if col == 3 { return 84; } // T
+    if col == 4 { return 32; }
+    if col == 5 { return if slot1 >= 10 { osd_digit(slot1 / 10) } else { 32 }; }
+    if col == 6 { return osd_digit(slot1 % 10); }
+    if col == 7 { return 47; } // /
+    if col == 8 { return if total >= 10 { osd_digit(total / 10) } else { osd_digit(total % 10) }; }
+    if col == 9 { return if total >= 10 { osd_digit(total % 10) } else { 32 }; }
+
+    // 11..14: "M249"
+    if col == 11 { return 77; } // M
+    if col == 12 { return if m >= 100 { osd_digit((m / 100) % 10) } else if m >= 10 { osd_digit((m / 10) % 10) } else { osd_digit(m % 10) }; }
+    if col == 13 { return if m >= 100 { osd_digit((m / 10) % 10) } else if m >= 10 { osd_digit(m % 10) } else { 32 }; }
+    if col == 14 { return if m >= 100 { osd_digit(m % 10) } else { 32 }; }
+
+    // 16..20: "2048K"
+    if col == 16 { return if kb >= 1000 { osd_digit((kb / 1000) % 10) } else { 32 }; }
+    if col == 17 { return if kb >= 100 { osd_digit((kb / 100) % 10) } else { 32 }; }
+    if col == 18 { return if kb >= 10 { osd_digit((kb / 10) % 10) } else { 32 }; }
+    if col == 19 { return osd_digit(kb % 10); }
+    if col == 20 { return 75; } // K
+
+    // 22..41: Status Alert or Clean 20-Char Cartridge Title from `data/cart_titles.csv`!
+    if col >= 22 && col <= 41 {
+        let k = col - 22;
+        if st.status_code == 2 && st.osd_timer > 0 {
+            return match k { 0 => 83, 1 => 84, 2 => 65, 3 => 84, 4 => 69, 5 => 32, 6 => 83, 7 => 65, 8 => 86, 9 => 69, 10 => 68, 11 => 33, _ => 32 };
+        }
+        if st.status_code == 3 && st.osd_timer > 0 {
+            return match k { 0 => 83, 1 => 84, 2 => 65, 3 => 84, 4 => 69, 5 => 32, 6 => 76, 7 => 79, 8 => 65, 9 => 68, 10 => 69, 11 => 68, 12 => 33, _ => 32 };
+        }
+        if st.status_code == 4 && st.osd_timer > 0 {
+            return match k { 0 => 72, 1 => 65, 2 => 82, 3 => 68, 4 => 32, 5 => 82, 6 => 69, 7 => 83, 8 => 69, 9 => 84, 10 => 33, _ => 32 };
+        }
+        return shelf_entry_char(entry, k);
+    }
+
+    // 43..60: "TAB:MENU 1:SV 2:LD"
+    return match col - 43 {
+        0 => 84, 1 => 65, 2 => 66, 3 => 58, 4 => 77, 5 => 69, 6 => 78, 7 => 85, 8 => 32,
+        9 => 49, 10 => 58, 11 => 83, 12 => 86, 13 => 32,
+        14 => 50, 15 => 58, 16 => 76, 17 => 68,
+        _ => 32,
+    };
+}
+
+/// Famicom Console OSD Bar Renderer (`384x16` RGBA overlay — drawn on top bezel when switching carts, saving, or pinned with `O`!)
+@domain(384, 16)
+kernel nes.osd_hud@1 {
+    requires { field.read; field.write; }
+    input cart: Rows<CartInfo>;
+    input catalog: Rows<ShelfEntry>;
+    input console: Rows<ConsoleState>;
+    input bus: Rows<Int>;
+    param show_osd: Bool = false;
+    output result: Image;
+
+    compute {
+        let st = at(console, 0);
+        let active = show_osd || st.osd_pinned != 0 || st.osd_timer > 0;
+        if !active {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        let p = icoord();
+        let fade = if show_osd || st.osd_pinned != 0 || st.osd_timer > 30 { 1.0 } else { float(st.osd_timer) / 30.0 };
+        if p.y == 0 || p.y == 15 {
+            return vec4(0.75, 0.16, 0.22, 0.92 * fade);
+        }
+        let c = at(cart, 0);
+        let entry = at(catalog, clamp(c.slot_idx, 0, max(count(catalog) - 1, 0)));
+        let _keep_bus = at(bus, r_sram_loaded());
+        let col = (p.x - 6) / 6;
+        let gx = (p.x - 6) - col * 6;
+        let gy = p.y - 4;
+        if p.x >= 6 && col >= 0 && col < 62 && gx < 5 && gy >= 0 && gy < 7 {
+            let ch = osd_banner_char(col, c, entry, st);
+            if osd_char_px(ch, gx, gy) {
+                let text_col = if col < 10 {
+                    vec3(1.0, 0.86, 0.36)
+                } else if col < 21 {
+                    vec3(0.45, 0.92, 1.0)
+                } else if col < 42 {
+                    if (st.status_code == 2 || st.status_code == 3) && st.osd_timer > 0 { vec3(0.35, 1.0, 0.55) } else { vec3(1.0, 0.96, 0.88) }
+                } else {
+                    vec3(0.68, 0.72, 0.78)
+                };
+                return vec4(text_col, fade);
+            }
+        }
+        return vec4(0.08, 0.06, 0.09, 0.86 * fade);
+    }
+}
+
+// ---- INTERACTIVE FAMICOM EVERDRIVE CARTRIDGE SHELF MENU (`Tab` / `param cart_menu`) ----
+
+fn menu_has_sram(vault: Rows<Int>, hash: Int) -> Bool {
+    if hash == 0 || count(vault) < 65552 { return false; }
+    let hit = loop 8 with found = 0 {
+        if found != 0 { break found; }
+        if at(vault, index() * 8194) == hash { break 1; }
+        found
+    };
+    return hit != 0;
+}
+
+// Header text (`col = 0..49`): "FAMICOM EVERDRIVE   28 CARTS           TAB:CLOSE"
+fn menu_header_char(col: Int, total: Int) -> Int {
+    if col >= 0 && col <= 16 {
+        return match col {
+            0 => 70, 1 => 65, 2 => 77, 3 => 73, 4 => 67, 5 => 79, 6 => 77, 7 => 32,
+            8 => 69, 9 => 86, 10 => 69, 11 => 82, 12 => 68, 13 => 82, 14 => 73, 15 => 86, _ => 69,
+        };
+    }
+    if col == 20 { return if total >= 10 { osd_digit((total / 10) % 10) } else { 32 }; }
+    if col == 21 { return osd_digit(total % 10); }
+    if col >= 23 && col <= 27 {
+        return match col - 23 { 0 => 67, 1 => 65, 2 => 82, 3 => 84, _ => 83 }; // "CARTS"
+    }
+    if col >= 39 && col <= 47 {
+        return match col - 39 { 0 => 84, 1 => 65, 2 => 66, 3 => 58, 4 => 67, 5 => 76, 6 => 79, 7 => 83, _ => 69 }; // "TAB:CLOSE"
+    }
+    return 32;
+}
+
+// Column header sub-bar (`col = 0..49`): " ## TITLE                 MAP  SIZE  TAGS"
+fn menu_subhdr_char(col: Int) -> Int {
+    if col == 1 || col == 2 { return 35; } // ##
+    if col >= 4 && col <= 8 {
+        return match col - 4 { 0 => 84, 1 => 73, 2 => 84, 3 => 76, _ => 69 }; // "TITLE"
+    }
+    if col >= 25 && col <= 27 {
+        return match col - 25 { 0 => 77, 1 => 65, _ => 80 }; // "MAP"
+    }
+    if col >= 31 && col <= 34 {
+        return match col - 31 { 0 => 83, 1 => 73, 2 => 90, _ => 69 }; // "SIZE"
+    }
+    if col >= 36 && col <= 39 {
+        return match col - 36 { 0 => 84, 1 => 65, 2 => 71, _ => 83 }; // "TAGS"
+    }
+    return 32;
+}
+
+// Footer hotkey bar (`col = 0..49`): "UP/DN:SEL  LT/RT:PG  ENT:PLAY  ESC:BACK  P2:TFGH"
+fn menu_footer_char(col: Int) -> Int {
+    return match col {
+        0 => 85, 1 => 80, 2 => 47, 3 => 68, 4 => 78, 5 => 58, 6 => 83, 7 => 69, 8 => 76,
+        11 => 76, 12 => 84, 13 => 47, 14 => 82, 15 => 84, 16 => 58, 17 => 80, 18 => 71,
+        21 => 69, 22 => 78, 23 => 84, 24 => 58, 25 => 80, 26 => 76, 27 => 65, 28 => 89,
+        31 => 69, 32 => 83, 33 => 67, 34 => 58, 35 => 66, 36 => 65, 37 => 67, 38 => 75,
+        41 => 80, 42 => 50, 43 => 58, 44 => 84, 45 => 70, 46 => 71, 47 => 72,
+        _ => 32,
+    };
+}
+
+// Cartridge row text (`col = 0..48`):
+//   ">01 SHUI HU ZHUAN CN     M249  512K SAV GG PLAY"
+fn menu_row_char(col: Int, idx: Int, e: ShelfEntry, is_sel: Bool, is_play: Bool, has_sav: Bool) -> Int {
+    if e.valid == 0 { return 32; }
+    let s1 = idx + 1;
+    if col == 0 { return if is_sel { 62 } else { 32 }; } // '>'
+    if col == 1 { return osd_digit((s1 / 10) % 10); }
+    if col == 2 { return osd_digit(s1 % 10); }
+    if col >= 4 && col <= 23 {
+        return shelf_entry_char(e, col - 4);
+    }
+    let m = clamp(e.mapper, 0, 999);
+    if col == 25 { return 77; } // M
+    if col == 26 { return osd_digit((m / 100) % 10); }
+    if col == 27 { return osd_digit((m / 10) % 10); }
+    if col == 28 { return osd_digit(m % 10); }
+
+    let kb = clamp(e.size_kb, 0, 9999);
+    if col == 30 { return if kb >= 1000 { osd_digit((kb / 1000) % 10) } else { 32 }; }
+    if col == 31 { return if kb >= 100 { osd_digit((kb / 100) % 10) } else { 32 }; }
+    if col == 32 { return if kb >= 10 { osd_digit((kb / 10) % 10) } else { 32 }; }
+    if col == 33 { return osd_digit(kb % 10); }
+    if col == 34 { return 75; } // K
+
+    if has_sav && col >= 36 && col <= 38 {
+        return match col - 36 { 0 => 83, 1 => 65, _ => 86 }; // "SAV"
+    }
+    if (e.flags & 2) != 0 && col >= 40 && col <= 41 {
+        return if col == 40 { 71 } else { 71 }; // "GG"
+    }
+    if is_play && col >= 43 && col <= 46 {
+        return match col - 43 { 0 => 80, 1 => 76, 2 => 65, _ => 89 }; // "PLAY"
+    }
+    return 32;
+}
+
+/// Interactive Visual Famicom EverDrive Cartridge Shelf Browser (`320x240`, toggled with `Tab` or `param cart_menu`)!
+@domain(320, 240)
+kernel nes.cart_menu@1 {
+    requires { field.read; field.write; }
+    input catalog: Rows<ShelfEntry>;
+    input console: Rows<ConsoleState>;
+    input cart_count: Rows<Int>;
+    input sram_vault: Rows<Int>;
+    output result: Image;
+
+    compute {
+        let st = at(console, 0);
+        if st.menu_open == 0 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        let p = icoord();
+        let x = p.x;
+        let y = p.y;
+        let total = max(at(cart_count, 0), 1);
+
+        // Outer Famicom Gold & Deep Crimson Bezel Frame
+        let gold = vec3(0.88, 0.70, 0.28);
+        let crimson = vec3(0.56, 0.10, 0.16);
+        if x < 2 || x >= 318 || y < 2 || y >= 238 {
+            return vec4(gold, 0.98);
+        }
+        if x < 4 || x >= 316 || y < 4 || y >= 236 {
+            return vec4(crimson, 0.96);
+        }
+
+        // ---- 1. TOP TITLE BAR (`y = 4..24`) ----
+        if y <= 24 {
+            if y == 24 { return vec4(gold, 0.96); }
+            let bg = mix(vec3(0.42, 0.07, 0.12), vec3(0.54, 0.10, 0.16), float(24 - y) / 20.0);
+            let col = (x - 10) / 6;
+            let gx = (x - 10) - col * 6;
+            let gy = y - 10;
+            if x >= 10 && col >= 0 && col < 49 && gx < 5 && gy >= 0 && gy < 7 {
+                let ch = menu_header_char(col, total);
+                if osd_char_px(ch, gx, gy) {
+                    let fg = if col < 18 { vec3(1.0, 0.88, 0.38) } else if col < 30 { vec3(0.96, 0.93, 0.86) } else { vec3(0.56, 0.92, 1.0) };
+                    return vec4(fg, 1.0);
+                }
+            }
+            return vec4(bg, 0.96);
+        }
+
+        // ---- 2. COLUMN HEADER SUB-BAR (`y = 25..36`) ----
+        if y <= 36 {
+            if y == 36 { return vec4(0.32, 0.24, 0.30, 0.95); }
+            let col = (x - 10) / 6;
+            let gx = (x - 10) - col * 6;
+            let gy = y - 27;
+            if x >= 10 && col >= 0 && col < 49 && gx < 5 && gy >= 0 && gy < 7 {
+                if osd_char_px(menu_subhdr_char(col), gx, gy) {
+                    return vec4(0.68, 0.64, 0.72, 1.0);
+                }
+            }
+            return vec4(0.11, 0.09, 0.14, 0.94);
+        }
+
+        // ---- 3. BOTTOM FOOTER HOTKEY BAR (`y = 219..235`) ----
+        if y >= 219 {
+            if y == 219 { return vec4(gold * 0.75, 0.92); }
+            let col = (x - 10) / 6;
+            let gx = (x - 10) - col * 6;
+            let gy = y - 224;
+            if x >= 10 && col >= 0 && col < 49 && gx < 5 && gy >= 0 && gy < 7 {
+                if osd_char_px(menu_footer_char(col), gx, gy) {
+                    return vec4(0.84, 0.80, 0.72, 1.0);
+                }
+            }
+            return vec4(0.12, 0.08, 0.12, 0.96);
+        }
+
+        // ---- 4. RIGHT SCROLLBAR (`x = 308..313`, `y = 37..218`) ----
+        if x >= 308 && x <= 313 {
+            let track_h = 180;
+            let thumb_h = clamp((12 * track_h) / max(total, 12), 18, track_h);
+            let max_scr = max(total - 12, 1);
+            let thumb_y = 38 + ((st.menu_scroll * (track_h - thumb_h)) / max_scr);
+            if y >= thumb_y && y < thumb_y + thumb_h {
+                return vec4(gold, 0.95);
+            }
+            return vec4(0.16, 0.14, 0.20, 0.90);
+        }
+
+        // ---- 5. 12 SCROLLABLE CARTRIDGE ROWS (`y = 38..217`, 15px per row) ----
+        let row = (y - 38) / 15;
+        let ry = (y - 38) - row * 15;
+        if y < 38 || row < 0 || row >= 12 {
+            return vec4(0.07, 0.06, 0.09, 0.93);
+        }
+        let idx = st.menu_scroll + row;
+        let in_range = idx >= 0 && idx < total && idx < count(catalog);
+        let e = at(catalog, clamp(idx, 0, max(count(catalog) - 1, 0)));
+        let is_sel = in_range && idx == st.menu_cursor;
+        let is_play = in_range && idx == st.active_slot;
+        let has_sav = in_range && e.valid != 0 && menu_has_sram(sram_vault, e.cart_hash);
+
+        let row_bg = if is_sel {
+            if ry == 0 || ry == 14 { vec3(0.95, 0.78, 0.30) } else { vec3(0.54, 0.12, 0.18) }
+        } else if is_play {
+            vec3(0.17, 0.09, 0.12)
+        } else if (row & 1) == 0 {
+            vec3(0.07, 0.06, 0.10)
+        } else {
+            vec3(0.10, 0.09, 0.14)
+        };
+
+        if in_range && e.valid != 0 {
+            let col = (x - 10) / 6;
+            let gx = (x - 10) - col * 6;
+            let gy = ry - 4;
+            if x >= 10 && col >= 0 && col < 48 && gx < 5 && gy >= 0 && gy < 7 {
+                let ch = menu_row_char(col, idx, e, is_sel, is_play, has_sav);
+                if osd_char_px(ch, gx, gy) {
+                    let fg = if col <= 2 {
+                        if is_sel { vec3(1.0, 0.92, 0.42) } else { vec3(0.92, 0.74, 0.34) }
+                    } else if col <= 23 {
+                        if is_sel { vec3(1.0, 1.0, 1.0) } else { vec3(0.94, 0.92, 0.88) }
+                    } else if col <= 28 {
+                        vec3(0.48, 0.92, 1.0)
+                    } else if col <= 34 {
+                        vec3(0.76, 0.80, 0.88)
+                    } else if col <= 38 {
+                        vec3(0.32, 1.0, 0.54)
+                    } else if col <= 41 {
+                        vec3(0.42, 0.90, 1.0)
+                    } else {
+                        vec3(1.0, 0.86, 0.32)
+                    };
+                    return vec4(fg, 1.0);
+                }
+            }
+        }
+        return vec4(row_bg, 0.93);
+    }
+}

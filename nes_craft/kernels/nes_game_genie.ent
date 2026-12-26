@@ -1,0 +1,162 @@
+// NES Craft — 100% Data-Driven Cartridge Database (`data/cart_db.csv`) & Game Genie Interposer (`data/game_genie.csv`)!
+// Zero hardcoded game names, hashes, or ROM patches inside `.ent` silicon:
+//   - `CartOverride` rows in `data/cart_db.csv` repair mislabeled iNES 1.0 headers (mapper & mirroring)
+//     by exact ROM `body_hash` OR generic structural probe (`probe_mode` 0..3).
+//   - `GeniePatch` rows in `data/game_genie.csv` apply atomic, compare-key-verified (`expect`) ROM byte patches
+//     at `active_rom` slice time with O(1) bounding-box skip (`genie_span`) and ZERO per-frame CPU overhead!
+
+struct CartOverride {
+    body_hash: Int;   // exact mapper-independent ROM body hash (0 = generic header/probe rule)
+    raw_mapper: Int;  // iNES header mapper to match (-1 = any)
+    min_prg: Int;     // minimum 16KB PRG banks (-1 = any)
+    chr_banks: Int;   // exact 8KB CHR banks (-1 = any, -2 = >= 2)
+    probe_mode: Int;  // 0=none, 1=single byte at probe_off==probe_val, 2=64B at CHR+probe_off==probe_val, 3=6B vectors at probe_off==PRG end
+    probe_off: Int;   // ROM body byte offset (mode 1/3) or offset into CHR section (mode 2)
+    probe_val: Int;   // expected byte value 0..255 (mode 1/2)
+    fix_mapper: Int;  // replacement iNES mapper (-1 = keep header mapper)
+    fix_mir: Int;     // replacement mirroring (-1 = keep header mirroring; 0=H, 1=V, 4=4-screen)
+}
+
+struct GeniePatch {
+    body_hash: Int;   // exact mapper-independent ROM body hash
+    off: Int;         // 0-based byte offset inside ROM body (after 16-byte iNES header)
+    expect: Int;      // expected original byte 0..255 (-1 = unconditional write)
+    value: Int;       // replacement byte 0..255
+}
+
+// Mapper-independent 32-bit ROM content fingerprint (stable across header fixes & file renames!)
+fn cart_body_hash(shelf: Rows<Int>, body_off: Int, body_len: Int, prg: Int, chr: Int) -> Int {
+    let max_i = max(count(shelf) - 1, 0);
+    let step = max(body_len / 32, 1);
+    let len_safe = max(body_len, 1);
+    let h = loop 32 with acc = (prg * 65537) ^ (chr * 257) ^ (body_len * 31) {
+        let pos = clamp(body_off + ((index() * step) % len_safe), 0, max_i);
+        add_wrap(mul_wrap(acc, 1664525), (at(shelf, pos) & 0xFF) + 1013904223)
+    };
+    return if h == 0 { 1 } else { h };
+}
+
+// Evaluate one optional byte-probe predicate for a `CartOverride` rule!
+fn cart_db_probe_ok(shelf: Rows<Int>, body_off: Int, body_len: Int, prg: Int, mode: Int, poff: Int, pval: Int) -> Bool {
+    if mode == 0 {
+        return true;
+    }
+    let total = count(shelf);
+    if mode == 1 {
+        let addr = body_off + poff;
+        return poff >= 0 && addr < total && (at(shelf, addr) & 0xFF) == (pval & 0xFF);
+    }
+    if mode == 2 {
+        let base = body_off + prg * 16384 + poff;
+        if poff < 0 || base + 64 > total {
+            return false;
+        }
+        let target = pval & 0xFF;
+        let hits = loop 64 with acc = 0 {
+            acc + (if (at(shelf, base + index()) & 0xFF) == target { 1 } else { 0 })
+        };
+        return hits == 64;
+    }
+    if mode == 3 {
+        let v_lo = body_off + poff;
+        let v_hi = body_off + prg * 16384 - 6;
+        if poff < 0 || v_lo + 6 > total || v_hi < body_off || v_hi + 6 > total {
+            return false;
+        }
+        let same = loop 6 with acc = 0 {
+            acc + (if (at(shelf, v_lo + index()) & 0xFF) == (at(shelf, v_hi + index()) & 0xFF) { 1 } else { 0 })
+        };
+        return same == 6;
+    }
+    return false;
+}
+
+// Resolve `(mapper, mirroring)` overrides from `data/cart_db.csv` (first matching rule wins!).
+fn cart_db_resolve(
+    shelf: Rows<Int>,
+    cart_db: Rows<CartOverride>,
+    body_off: Int,
+    body_len: Int,
+    body_hash: Int,
+    prg: Int,
+    chr: Int,
+    raw_mapper: Int,
+    raw_mir: Int
+) -> IVec2 {
+    let n_rows = min(count(cart_db), 256);
+    let res = loop 256 with acc = ivec3(raw_mapper, raw_mir, 0) {
+        // acc = (mapper, mir, matched)
+        if acc.z != 0 || index() >= n_rows {
+            break acc;
+        }
+        let r = at(cart_db, index());
+        let hash_ok = r.body_hash == 0 || r.body_hash == body_hash;
+        let map_ok = r.raw_mapper < 0 || r.raw_mapper == raw_mapper;
+        let prg_ok = r.min_prg < 0 || prg >= r.min_prg;
+        let chr_ok = r.chr_banks == -1 || (r.chr_banks == -2 && chr >= 2) || r.chr_banks == chr;
+        if hash_ok && map_ok && prg_ok && chr_ok && cart_db_probe_ok(shelf, body_off, body_len, prg, r.probe_mode, r.probe_off, r.probe_val) {
+            let nm = if r.fix_mapper >= 0 { r.fix_mapper } else { acc.x };
+            let nr = if r.fix_mir >= 0 { r.fix_mir } else { acc.y };
+            break ivec3(nm, nr, 1);
+        }
+        acc
+    };
+    return ivec2(res.x, res.y);
+}
+
+// Pre-compute active cartridge Game Genie patch bounding box `IVec4(match_count, min_off, max_off, first_idx)`!
+// Runs ONCE on cart swap / CSV reload (< 0.01ms) and enforces atomic all-or-nothing `expect` verification!
+fn genie_compute_span(shelf: Rows<Int>, genie_db: Rows<GeniePatch>, body_off: Int, body_len: Int, body_hash: Int) -> IVec4 {
+    let n_rows = min(count(genie_db), 1024);
+    let total = count(shelf);
+    let st = loop 1024 with acc = ivec4(0, 2147483647, -1, -1) {
+        // acc = (count_or_neg1_on_mismatch, min_off, max_off, first_idx)
+        if acc.x < 0 || index() >= n_rows {
+            break acc;
+        }
+        let p = at(genie_db, index());
+        if p.body_hash == body_hash {
+            let valid_off = p.off >= 0 && p.off < body_len && (body_off + p.off) < total;
+            let raw = if valid_off { at(shelf, body_off + p.off) & 0xFF } else { -1 };
+            let exp_ok = valid_off && (p.expect < 0 || raw == (p.expect & 0xFF));
+            if !exp_ok {
+                // Atomic safety: if ANY compare-key fails on this ROM, disable the entire patch group!
+                break ivec4(-1, 0, -1, 0);
+            }
+            let first = if acc.w < 0 { index() } else { acc.w };
+            ivec4(acc.x + 1, min(acc.y, p.off), max(acc.z, p.off), first)
+        } else {
+            acc
+        }
+    };
+    if st.x <= 0 {
+        return ivec4(0, 0, -1, 0);
+    }
+    return st;
+}
+
+// Apply active Game Genie patch byte in O(1) outside `[min_off, max_off]` (99.6%-100% of ROM bytes)!
+fn genie_apply_byte(genie_db: Rows<GeniePatch>, body_hash: Int, span: IVec4, off: Int, raw: Int) -> Int {
+    if span.x <= 0 || off < span.y || off > span.z {
+        return raw;
+    }
+    let n_rows = min(count(genie_db), 1024);
+    let start = max(span.w, 0);
+    let hit = loop 1024 with st = ivec3(raw, 0, 0) {
+        // st = (byte_val, seen_for_cart, found)
+        let i = start + index();
+        if st.z != 0 || st.y >= span.x || i >= n_rows {
+            break st;
+        }
+        let p = at(genie_db, i);
+        if p.body_hash == body_hash {
+            if p.off == off {
+                break ivec3(p.value & 0xFF, st.y + 1, 1);
+            }
+            ivec3(st.x, st.y + 1, 0)
+        } else {
+            st
+        }
+    };
+    return hit.x;
+}

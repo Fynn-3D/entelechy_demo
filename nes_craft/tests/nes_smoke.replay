@@ -1,0 +1,106 @@
+scene ../scene.esn
+allow file.write ../saves/
+window 640 400
+
+# ---- 1. CARTRIDGE 0: 01_star_patrol.nes (Active ROM Slice + Pixel-Accurate Sprite-0 Split + 240Hz APU) ----
+frame 0.0 to 0.32 every 0.016667
+
+expect cart.result[0].valid = 1
+expect cart.result[0].cart_count >= 2
+expect cart.result[0].slot_idx = 0
+expect cart.result[0].prg_banks = 1
+expect cart.result[0].chr_banks = 1
+# Verify 6502 ran frames (`r_frame` at 0x1127 = 4391) & VBlank NMI fired (`r_nmis` at 0x112A = 4394)!
+expect cpu_6502.bus[4391] > 15
+expect cpu_6502.bus[4394] > 10
+
+# Verify zero A/B crosstalk on both keyboard & gamepad South/East + Turbo A (`U` = 85)!
+pads 1
+button south down
+key 90 down
+frame 0.34
+expect joypad.result[0] = 1
+button south up
+key 90 up
+button east down
+key 88 down
+frame 0.36
+expect joypad.result[0] = 2
+button east up
+key 88 up
+
+# Move Starfighter right (`39`) + Fire (`90`) and Quick Save State (`49` = key `1`)!
+key 39 down
+key 90 down
+frame 0.38 to 0.62 every 0.016667
+key 39 up
+key 90 up
+key 49 down
+frame 0.64
+key 49 up
+frame 0.66 to 0.72 every 0.016667
+
+# Verify zero-page `ship_x` ($05) moved right from initial 120 (> 136) AND Quick State captured it!
+expect cpu_6502.bus[5] > 136
+expect quickstate.result[5] > 136
+
+# Move further right, then press `2` (`50` = Quick Load State) and verify exact rewind!
+key 39 down
+frame 0.74 to 0.90 every 0.016667
+key 39 up
+expect cpu_6502.bus[5] > 160
+key 50 down
+frame 0.92
+key 50 up
+frame 0.94
+expect cpu_6502.bus[5] < 160
+
+# ---- 2. HOTKEY NEXT CARTRIDGE (`]` = 221 -> Cartridge 1: 02_brick_dash.nes!) ----
+key 221 down
+frame 0.96
+key 221 up
+frame 0.98 to 1.45 every 0.016667
+
+expect cart.result[0].slot_idx = 1
+expect cpu_6502.bus[4394] > 10
+
+# Move Paddle Left (37) and verify movement!
+key 37 down
+frame 1.47 to 1.65 every 0.016667
+key 37 up
+frame 1.67 to 1.80 every 0.016667
+
+expect cpu_6502.bus[3] < 96
+
+# ---- 3. HOTKEY NEXT CARTRIDGE (`]` = 221 -> Cartridge 2: 03_sunblade.nes!) ----
+key 221 down
+frame 1.82
+key 221 up
+frame 1.84 to 2.20 every 0.016667
+
+expect cart.result[0].slot_idx = 2
+expect cart.result[0].prg_banks = 2
+expect cpu_6502.bus[4394] > 10
+
+# Press Start (13) on Sunblade Title Screen -> Stage 1 Intro (`$0D` = 1)!
+key 13 down
+frame 2.22 to 2.28 every 0.016667
+key 13 up
+frame 2.30 to 2.45 every 0.016667
+expect cpu_6502.bus[13] = 1
+
+# ---- 4. EVERDRIVE SHELF MENU (`Tab` = 9) ----
+key 9 down
+frame 2.47
+key 9 up
+frame 2.49
+expect console_ctrl.result[0].menu_open = 1
+key 9 down
+frame 2.51
+key 9 up
+frame 2.53
+expect console_ctrl.result[0].menu_open = 0
+
+show cpu_6502.bus[13]
+show cpu_6502.bus[4394]
+save crt_tv.result nes_smoke_crt.png

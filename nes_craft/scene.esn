@@ -1,0 +1,226 @@
+// NES Craft — 100% Pure Entelechy Modular Famicom / NES Hardware Simulator!
+// Every silicon chip on the Famicom motherboard is a live, inspectable, rewireable Entelechy Node:
+//   [roms/ Shelf + cart_db.csv + game_genie.csv + cart_titles.csv] -> [EverDrive Shelf Catalog & Visual Menu (`Tab`)]
+//   [Keyboard/Gamepad] -> [Dual P1 ($4016) + P2 ($4017) Famicom Controllers + 15Hz Turbo A/B]
+//   [NTSC 262-Line Clock] + [Active ROM] + [Joypad] + [SRAM Vault] + [QuickState] -> [RP2A03 6502 CPU Core <~ Bus + VFrame]
+//   [Motherboard Bus + VFrame] -> [RP2C02 Dot-Split PPU (256x240)] + [CHR Viewer] + [Phase-Continuous 48kHz 2A03 APU -> to sound]
+//   [Multi-Cart Battery SRAM Vault -> saves/sram_vault.field] + [Quick Save State -> saves/quickstate.field]
+//   [PPU + CHR + Scope + OSD Banner + EverDrive Menu] -> [Retro Trinitron CRT Television -> Screen]
+
+use "controls.entpkg";
+use "kernels/";
+
+// ---- 1. EXTERNAL HARDWARE INPUTS (ROM Cartridge Shelf, Data Tables, Controller & Disk Saves) ----
+input roms: Rows<Int> = files "roms/";
+input cart_db: Rows<CartOverride> = "data/cart_db.csv";
+input genie_db: Rows<GeniePatch> = "data/game_genie.csv";
+input cart_titles: Rows<CartTitle> = "data/cart_titles.csv";
+input action_map: Rows<ActionBinding> = "data/actions.csv";
+input saved_sram: Rows<Int> = "saves/sram_vault.field" else sram_empty.result;
+input saved_qstate: Rows<Int> = "saves/quickstate.field" else boot_bus.result;
+
+// ---- 2. LIVE CONSOLE SWITCHES (Expose on Panel & Studio Inspector!) ----
+param cart_slot: Int = 0;
+param cart_menu: Bool = false;
+param game_genie: Bool = true;
+param swap_ab: Bool = false;
+param hard_reset: Bool = false;
+param quick_save: Bool = false;
+param quick_load: Bool = false;
+param pause: Bool = false;
+param crt_mode: Int = 0;
+param curvature: Float = 0.08;
+param scanline_dark: Float = 0.16;
+param show_osd: Bool = false;
+param show_debug_pip: Bool = false;
+param chr_palette: Int = 0;
+param volume: Float = 0.30;
+param mute: Bool = false;
+
+// ---- 3. CONSOLE HOTKEY CONTROLLER, EVERDRIVE SHELF CATALOG & ACTIVE ROM SLICER ----
+node shelf_count: nes.shelf_count@1 {
+    domain = 1;
+    shelf <- roms;
+}
+
+node shelf_catalog: nes.shelf_catalog@1 {
+    domain = 128;
+    shelf <- roms;
+    cart_db <- cart_db;
+    genie_db <- genie_db;
+    cart_titles <- cart_titles;
+}
+
+node console_seed: nes.console_seed@1 {
+    domain = 1;
+    cart_slot = cart_slot;
+}
+
+node console_ctrl: nes.console_ctrl@1 {
+    domain = 1;
+    prev <~ console_ctrl.result from console_seed.result;
+    cart_count <- shelf_count.result;
+    cart_slot = cart_slot;
+    cart_menu = cart_menu;
+    hard_reset = hard_reset;
+    quick_save = quick_save;
+    quick_load = quick_load;
+}
+
+node cart: nes.cart_slot@1 {
+    domain = 1;
+    shelf <- roms;
+    console <- console_ctrl.result;
+    cart_db <- cart_db;
+}
+
+node cart_size: nes.cart_size@1 {
+    domain = 1;
+    cart <- cart.result;
+}
+
+node genie_span: nes.genie_span@1 {
+    domain = 1;
+    shelf <- roms;
+    cart <- cart.result;
+    genie_db <- genie_db;
+}
+
+// Slices ONLY the single active cartridge (24KB..2MB) out of `roms/` + applies `data/game_genie.csv` in O(1)!
+node active_rom: nes.active_rom@1 {
+    domain = value(rom_len);
+    shelf <- roms;
+    cart <- cart.result;
+    rom_len <- cart_size.result;
+    genie_db <- genie_db;
+    genie_span <- genie_span.result;
+    game_genie = game_genie;
+}
+
+node active_cart: nes.active_cart@1 {
+    domain = 1;
+    cart <- cart.result;
+}
+
+// ---- 4. DUAL P1 ($4016) + P2 ($4017) FAMICOM CONTROLLERS + 15Hz TURBO A/B ----
+node ctrl_seed: controls.start@1 { domain = 1; }
+node ctrl_read: controls.read@1 {
+    domain = 1;
+    previous <~ ctrl_read.result from ctrl_seed.result;
+    actions <- action_map;
+}
+
+node joypad: nes.joypad@1 {
+    domain = 1;
+    controls <- ctrl_read.result;
+    console <- console_ctrl.result;
+    swap_ab = swap_ab;
+}
+
+// ---- 5. PERSISTENT BATTERY SRAM VAULT, VFRAME & QUICK SAVE STATE SEEDS ----
+node boot_bus: nes.boot_bus@1 { domain = 25600; }
+node boot_vframe: nes.boot_vframe@1 { domain = 8192; }
+node sram_empty: nes.sram_empty@1 { domain = 65552; }
+node ntsc_clock: nes.ntsc_clock@1 { domain = 262; }
+
+// ---- 6. RP2A03 / MOS 6502 CPU CORE (262 Scanlines/Frame, 100KB Bus + 32KB VFrame!) ----
+node cpu_6502: nes.cpu_6502@1 {
+    scanlines <- ntsc_clock.result;
+    rom <- active_rom.result;
+    cart <- active_cart.result;
+    joypad <- joypad.result;
+    console <- console_ctrl.result;
+    sram_vault <~ sram_vault.result from saved_sram;
+    quickstate <~ quickstate.result from saved_qstate;
+    bus <~ cpu_6502.bus from boot_bus.result;
+    vframe <~ cpu_6502.vframe from boot_vframe.result;
+    pause = pause;
+}
+
+// Multi-Cart Battery SRAM Vault (8 RPG saves auto-persisted!) & Instant Quick Save State!
+node sram_vault: nes.sram_vault@1 {
+    domain = 65552;
+    prev <~ sram_vault.result from saved_sram;
+    bus <- cpu_6502.bus;
+}
+
+node quickstate: nes.quickstate@1 {
+    domain = 25600;
+    prev <~ quickstate.result from saved_qstate;
+    bus <- cpu_6502.bus;
+    console <- console_ctrl.result;
+}
+
+// ---- 7. RP2C02 GPU PICTURE PROCESSING UNIT (256x240 Mid-Scanline Splits + Per-Scanline Palettes!) ----
+node ppu_2c02: nes.ppu_2c02@1 {
+    domain = vec2(256, 240);
+    shelf <- active_rom.result;
+    cart <- active_cart.result;
+    bus <- cpu_6502.bus;
+    vframe <- cpu_6502.vframe;
+}
+
+node chr_viewer: nes.chr_viewer@1 {
+    domain = vec2(256, 128);
+    shelf <- active_rom.result;
+    cart <- active_cart.result;
+    bus <- cpu_6502.bus;
+    palette_slot = chr_palette;
+}
+
+// ---- 8. PHASE-CONTINUOUS 48kHz + 15.73kHz RICOH 2A03 5-CHANNEL APU (`to sound`) & OSCILLOSCOPE ----
+node audio_ticks: nes.audio_ticks@1 { domain = 800; }
+node apu_state_seed: nes.apu_state_seed@1 { domain = 16; }
+
+node apu_2a03: nes.apu_2a03@1 {
+    samples <- audio_ticks.result;
+    bus <- cpu_6502.bus;
+    vframe <- cpu_6502.vframe;
+    console <- console_ctrl.result;
+    apu_st <~ apu_2a03.apu_st from apu_state_seed.result;
+    volume = volume;
+    mute = mute;
+    pause = pause;
+}
+
+node apu_scope: nes.apu_scope@1 {
+    domain = vec2(256, 64);
+    audio <- apu_2a03.result;
+}
+
+// ---- 9. CRISP FAMICOM OSD BANNER, EVERDRIVE CARTRIDGE SHELF MENU & SONY TRINITRON CRT ----
+node osd_hud: nes.osd_hud@1 {
+    domain = vec2(384, 16);
+    cart <- cart.result;
+    catalog <- shelf_catalog.result;
+    console <- console_ctrl.result;
+    bus <- cpu_6502.bus;
+    show_osd = show_osd;
+}
+
+node cart_menu_ui: nes.cart_menu@1 {
+    domain = vec2(320, 240);
+    catalog <- shelf_catalog.result;
+    console <- console_ctrl.result;
+    cart_count <- shelf_count.result;
+    sram_vault <- sram_vault.result;
+}
+
+node crt_tv: nes.crt_tv@1 {
+    domain = window();
+    ppu <- ppu_2c02.result;
+    chr_view <- chr_viewer.result;
+    apu_scope <- apu_scope.result;
+    osd <- osd_hud.result;
+    menu <- cart_menu_ui.result;
+    crt_mode = crt_mode;
+    curvature = curvature;
+    scanline_dark = scanline_dark;
+    show_debug_pip = show_debug_pip;
+}
+
+// ---- 10. CONSOLE VIDEO, AUDIO & PERSISTENT DISK SAVE OUTPUTS ----
+output picture <- crt_tv.result;
+output audio <- apu_2a03.result to sound;
+output persist_sram <- sram_vault.result to "saves/sram_vault.field";
+output persist_qstate <- quickstate.result to "saves/quickstate.field";

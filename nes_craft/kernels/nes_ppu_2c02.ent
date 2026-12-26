@@ -1,0 +1,491 @@
+// NES Craft — Ricoh RP2C02 GPU Picture Processing Unit (256x240), CHR Tile Viewer & Retro CRT Television!
+// Runs 100% in parallel on the GPU across all 61,440 native NES pixels (`256x240`):
+//   - Authentic 64-Color 2C02 NTSC Master Palette
+//   - Per-Scanline Scroll/Ctrl/Mask Split-Screen Background Renderer (Nametables + Attribute Tables + 2bpp CHR)
+//   - All 64 Hardware OAM Sprites (8x8 & 8x16 modes, H/V Flip, BG Priority, Transparent Index 0)
+//   - Live 256x128 CHR Pattern Table Viewer Chip (`nes.chr_viewer@1`) for inspecting any cartridge ROM!
+//   - Sony Trinitron / Famicom Retro CRT Television Shader (`nes.crt_tv@1`)!
+
+use "nes_bus.ent";
+use "nes_mappers.ent";
+
+// Authentic 64-Color Ricoh 2C02 NTSC Master Palette (calibrated sRGB!)
+fn nes_ntsc_palette(idx: Int) -> Vec3 {
+    let c = idx & 0x3F;
+    return match c {
+        0x00 => vec3(0.38, 0.38, 0.38),
+        0x01 => vec3(0.00, 0.14, 0.55),
+        0x02 => vec3(0.10, 0.06, 0.62),
+        0x03 => vec3(0.28, 0.00, 0.54),
+        0x04 => vec3(0.45, 0.00, 0.34),
+        0x05 => vec3(0.52, 0.00, 0.08),
+        0x06 => vec3(0.48, 0.08, 0.00),
+        0x07 => vec3(0.36, 0.18, 0.00),
+        0x08 => vec3(0.22, 0.26, 0.00),
+        0x09 => vec3(0.04, 0.33, 0.00),
+        0x0A => vec3(0.00, 0.35, 0.00),
+        0x0B => vec3(0.00, 0.32, 0.18),
+        0x0C => vec3(0.00, 0.26, 0.40),
+        0x0D | 0x0E | 0x0F => vec3(0.02, 0.02, 0.03),
+
+        0x10 => vec3(0.66, 0.66, 0.66),
+        0x11 => vec3(0.00, 0.36, 0.86),
+        0x12 => vec3(0.18, 0.22, 0.94),
+        0x13 => vec3(0.48, 0.12, 0.88),
+        0x14 => vec3(0.72, 0.08, 0.64),
+        0x15 => vec3(0.82, 0.12, 0.28),
+        0x16 => vec3(0.78, 0.24, 0.04),
+        0x17 => vec3(0.64, 0.38, 0.00),
+        0x18 => vec3(0.44, 0.48, 0.00),
+        0x19 => vec3(0.14, 0.56, 0.00),
+        0x1A => vec3(0.00, 0.60, 0.06),
+        0x1B => vec3(0.00, 0.55, 0.36),
+        0x1C => vec3(0.00, 0.48, 0.66),
+        0x1D | 0x1E | 0x1F => vec3(0.02, 0.02, 0.03),
+
+        0x20 => vec3(0.98, 0.98, 0.98),
+        0x21 => vec3(0.24, 0.72, 1.00),
+        0x22 => vec3(0.42, 0.56, 1.00),
+        0x23 => vec3(0.66, 0.46, 1.00),
+        0x24 => vec3(0.92, 0.42, 0.96),
+        0x25 => vec3(1.00, 0.42, 0.64),
+        0x26 => vec3(1.00, 0.52, 0.32),
+        0x27 => vec3(0.96, 0.66, 0.14),
+        0x28 => vec3(0.82, 0.78, 0.08),
+        0x29 => vec3(0.50, 0.88, 0.12),
+        0x2A => vec3(0.26, 0.90, 0.32),
+        0x2B => vec3(0.18, 0.88, 0.64),
+        0x2C => vec3(0.18, 0.82, 0.92),
+        0x2D => vec3(0.26, 0.26, 0.28),
+        0x2E | 0x2F => vec3(0.02, 0.02, 0.03),
+
+        0x30 => vec3(1.00, 1.00, 1.00),
+        0x31 => vec3(0.66, 0.88, 1.00),
+        0x32 => vec3(0.76, 0.80, 1.00),
+        0x33 => vec3(0.86, 0.74, 1.00),
+        0x34 => vec3(0.98, 0.74, 1.00),
+        0x35 => vec3(1.00, 0.76, 0.86),
+        0x36 => vec3(1.00, 0.82, 0.70),
+        0x37 => vec3(1.00, 0.88, 0.58),
+        0x38 => vec3(0.96, 0.94, 0.54),
+        0x39 => vec3(0.78, 0.98, 0.56),
+        0x3A => vec3(0.66, 0.98, 0.72),
+        0x3B => vec3(0.62, 0.96, 0.88),
+        0x3C => vec3(0.62, 0.94, 0.98),
+        0x3D => vec3(0.68, 0.68, 0.70),
+        _ => vec3(0.02, 0.02, 0.03),
+    };
+}
+
+// Per-Scanline Nametable Read (`$2000-$2FFF`) using snapshotted Namco 163 (`$C000-$D800`) banks & per-scanline mirroring!
+fn nes_nt_read_scanline(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sb: Int, addr: Int, mir: Int) -> Int {
+    if cart.mapper == 19 {
+        let nt_idx = (addr >>> 10) & 3;
+        let off = addr & 0x03FF;
+        let bank = match nt_idx {
+            0 => (at(bus, sb) >>> 8) & 0xFF,
+            1 => (at(bus, sb) >>> 16) & 0xFF,
+            2 => (at(bus, sb + 3) >>> 8) & 0xFF,
+            _ => (at(bus, sb + 3) >>> 16) & 0xFF,
+        };
+        if bank >= 0xE0 {
+            return at(bus, b_vram() + (((bank & 1) << 10) | off)) & 0xFF;
+        }
+        let prg_bytes = cart.prg_banks * 16384;
+        let chr_bytes = max(cart.chr_banks * 8192, 8192);
+        let idx = cart.rom_offset + prg_bytes + ((bank * 1024 + off) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+    return at(bus, nes_nt_bus_addr(addr, mir)) & 0xFF;
+}
+
+// Read 1 byte from Per-Scanline Snapshotted CHR Bank Table (`b_scan_chr()`) -> exact mid-frame IRQ CHR swaps!
+fn nes_chr_read_scanline(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, y: Int, addr: Int) -> Int {
+    let a = addr & 0x1FFF;
+    let slot1k = (a >>> 10) & 7;
+    let word = at(bus, b_scan_chr() + y * 4 + (slot1k >>> 1));
+    let desc = if (slot1k & 1) == 0 { word & 0xFFFF } else { (word >>> 16) & 0xFFFF };
+    if (desc & 0x8000) != 0 {
+        return at(bus, b_chr_ram() + (((desc & 7) << 10) | (a & 0x03FF))) & 0xFF;
+    }
+    let prg_bytes = cart.prg_banks * 16384;
+    let chr_bytes = max(cart.chr_banks * 8192, 8192);
+    let idx = cart.rom_offset + prg_bytes + (((desc & 0x7FFF) * 1024 + (a & 0x03FF)) % chr_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Decode 2bpp planar NES tile pixel (`0..3`) using exact per-scanline CHR bank snapshot!
+fn nes_chr_pixel_scanline(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, y: Int, table_base: Int, tile: Int, fx: Int, fy: Int) -> Int {
+    let base = table_base + ((tile & 0xFF) << 4) + (fy & 7);
+    let lo = nes_chr_read_scanline(shelf, cart, bus, y, base);
+    let hi = nes_chr_read_scanline(shelf, cart, bus, y, base + 8);
+    let bit = 7 - (fx & 7);
+    return ((lo >>> bit) & 1) | (((hi >>> bit) & 1) << 1);
+}
+
+// Read 1 byte for Latch Mappers (9 MMC2, 10 MMC4, 165 Fire Emblem CN) using Per-Scanline Snapshotted Latch Regs (`b_scan_chr()`)!
+fn nes_chr_read_latched_scanline(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, y: Int, addr: Int, l0: Int, l1: Int) -> Int {
+    let a = addr & 0x1FFF;
+    let slot = if a < 0x1000 { l0 & 1 } else { 2 + (l1 & 1) };
+    let word = at(bus, b_scan_chr() + y * 4 + (slot >>> 1));
+    let reg_v = if (slot & 1) == 0 { word & 0xFFFF } else { (word >>> 16) & 0xFFFF };
+    let prg_bytes = cart.prg_banks * 16384;
+    let chr_bytes = max(cart.chr_banks * 8192, 8192);
+    if cart.mapper == 165 {
+        let page4k = (reg_v >>> 2) & 0x3F;
+        if page4k == 0 {
+            return at(bus, b_chr_ram() + (a & 0x0FFF)) & 0xFF;
+        }
+        let idx = cart.rom_offset + prg_bytes + ((page4k * 4096 + (a & 0x0FFF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+    if cart.chr_banks == 0 {
+        return at(bus, b_chr_ram() + a) & 0xFF;
+    }
+    let idx = cart.rom_offset + prg_bytes + ((reg_v * 4096 + (a & 0x0FFF)) % chr_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Decode 2bpp planar NES tile pixel (`0..3`) with per-scanline snapshotted MMC2/MMC4/Mapper-165 latch banks!
+fn nes_chr_pixel_latched_scanline(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, y: Int, table_base: Int, tile: Int, fx: Int, fy: Int, l0: Int, l1: Int) -> Int {
+    let base = table_base + ((tile & 0xFF) << 4) + (fy & 7);
+    let lo = nes_chr_read_latched_scanline(shelf, cart, bus, y, base, l0, l1);
+    let hi = nes_chr_read_latched_scanline(shelf, cart, bus, y, base + 8, l0, l1);
+    let bit = 7 - (fx & 7);
+    return ((lo >>> bit) & 1) | (((hi >>> bit) & 1) << 1);
+}
+
+// Decode 2bpp planar NES tile pixel (`0..3`) with explicit MMC2/MMC4/Mapper-165 latch state (`l0`, `l1`)!
+fn nes_chr_pixel_latched(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, table_base: Int, tile: Int, fx: Int, fy: Int, l0: Int, l1: Int) -> Int {
+    let base = table_base + ((tile & 0xFF) << 4) + (fy & 7);
+    let lo = mapper_chr_read_latched(shelf, cart, bus, base, l0, l1);
+    let hi = mapper_chr_read_latched(shelf, cart, bus, base + 8, l0, l1);
+    let bit = 7 - (fx & 7);
+    return ((lo >>> bit) & 1) | (((hi >>> bit) & 1) << 1);
+}
+
+// Decode 2bpp planar NES tile pixel (`0..3`) from CHR-ROM / CHR-RAM!
+fn nes_chr_pixel(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, table_base: Int, tile: Int, fx: Int, fy: Int) -> Int {
+    return nes_chr_pixel_latched(shelf, cart, bus, table_base, tile, fx, fy, at(bus, r_m165_latch0()), at(bus, r_m165_latch1()));
+}
+
+/// Ricoh RP2C02 GPU Picture Processing Unit (`256x240` Native NES Framebuffer)!
+/// Renders Per-Scanline + Mid-Scanline Split Scroll/Ctrl/Mask/Mir, Per-Scanline 32-Color Palettes & 64 Hardware OAM Sprites!
+@domain(256, 240)
+kernel nes.ppu_2c02@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input cart: Rows<CartInfo>;
+    input bus: Rows<Int>;
+    input vframe: Rows<Int>;
+    output result: Image;
+
+    compute {
+        let p = icoord();
+        let x = clamp(p.x, 0, 255);
+        let y = clamp(p.y, 0, 239);
+        let c = at(cart, 0);
+        if c.valid == 0 {
+            // Friendly "INSERT .NES CARTRIDGE IN roms/" classic Famicom blue test bars
+            let bar = (x / 32) & 7;
+            let col = nes_ntsc_palette(0x11 + bar);
+            return vec4(col * 0.45, 1.0);
+        }
+
+        // Fetch per-scanline PPU scroll/ctrl/mask + exact Loopy `wy` + per-scanline mirroring & Namco 163 NT banks!
+        let sb = b_scan() + y * 4;
+        let sx0 = at(bus, sb) & 0xFF;
+        let wy0 = at(bus, sb + 1) % 480;
+        let ctrl_pack = at(bus, sb + 2);
+        let ctrl0 = ctrl_pack & 0xFF;
+        let row_l0 = (ctrl_pack >>> 8) & 1;
+        let row_l1 = (ctrl_pack >>> 9) & 1;
+        let m163_0 = (ctrl_pack >>> 10) & 1;
+        let mir0 = (ctrl_pack >>> 12) & 7;
+        let mask0 = at(bus, sb + 3) & 0xFF;
+
+        // Apply Dot-Accurate Mid-Scanline X-Splits (`vframe[vf_split() + y*8]`, up to 2 splits per scanline!)
+        let vsp = vf_split() + y * 8;
+        let sp0_a = at(vframe, vsp);
+        let sp0_x = sp0_a & 0x3FF;
+        let hit0 = x >= sp0_x;
+        let sp1_a = at(vframe, vsp + 4);
+        let sp1_x = sp1_a & 0x3FF;
+        let hit1 = hit0 && x >= sp1_x;
+        let sp_a = if hit1 { sp1_a } else if hit0 { sp0_a } else { 0 };
+        let sp_b = if hit1 { at(vframe, vsp + 5) } else if hit0 { at(vframe, vsp + 1) } else { 0 };
+        let sx = if hit0 { (sp_a >>> 10) & 0xFF } else { sx0 };
+        let wy = if hit0 { sp_b & 0x3FF } else { wy0 };
+        let ctrl = if hit0 { (sp_b >>> 10) & 0xFF } else { ctrl0 };
+        let mask = if hit0 { (sp_b >>> 18) & 0xFF } else { mask0 };
+        let mir = if hit0 { (sp_a >>> 18) & 7 } else { mir0 };
+        let m163_auto = if hit0 { (sp_a >>> 21) & 1 } else { m163_0 };
+
+        let bg_en = (mask & 0x08) != 0 && (x >= 8 || (mask & 0x02) != 0);
+        let spr_en = (mask & 0x10) != 0 && (x >= 8 || (mask & 0x04) != 0);
+
+        // ---- 1. HARDWARE BACKGROUND LAYER (Scrolling Nametables + 2-bit Attribute Table + Per-Tile MMC2/4/165 Latch!) ----
+        let bg_px_pal = if bg_en {
+            let base_nt_x = (ctrl & 1) * 256;
+            let wx = (base_nt_x + sx + x) % 512;
+            let nt_idx = (if wx >= 256 { 1 } else { 0 }) + (if wy >= 240 { 2 } else { 0 });
+            let lx = wx & 255;
+            let ly = wy % 240;
+            let tx = lx >>> 3;
+            let ty = ly >>> 3;
+            let nt_base = nt_idx << 10;
+            let tile = nes_nt_read_scanline(shelf, c, bus, sb, nt_base + ty * 32 + tx, mir);
+            let attr_addr = nt_base + 0x03C0 + ((ty >>> 2) << 3) + (tx >>> 2);
+            let attr_byte = nes_nt_read_scanline(shelf, c, bus, sb, attr_addr, mir);
+            let shift = ((ty & 2) << 1) | (tx & 2);
+            let pal_id = (attr_byte >>> shift) & 3;
+            let bg_tbl_raw = if (ctrl & 0x10) != 0 { 0x1000 } else { 0x0000 };
+            // Nanjing Mapper 163 (`$5000` bit 7): per-scanline automatic scanline-128 4KB CHR-RAM half-screen switch!
+            let bg_tbl = if c.mapper == 163 && m163_auto != 0 {
+                if y >= 128 { 0x1000 } else { 0x0000 }
+            } else {
+                bg_tbl_raw
+            };
+            let px = if has_chr_latch(c.mapper) {
+                // Compute exact per-column `$FD`/`$FE` MMC2/MMC4/Waixing-165 latch across current screen row `0..screen_col`!
+                let col_now = x >>> 3;
+                let bg_hi = (ctrl & 0x10) != 0;
+                let nty = if wy >= 240 { 2 } else { 0 };
+                let lat = loop 32 with lv = ivec2(row_l0, row_l1) {
+                    if index() >= col_now {
+                        break lv;
+                    }
+                    let twx = (base_nt_x + sx + index() * 8) % 512;
+                    let tnt = (if twx >= 256 { 1 } else { 0 }) + nty;
+                    let ttx = (twx & 255) >>> 3;
+                    let tt = at(bus, nes_nt_bus_addr((tnt << 10) + ty * 32 + ttx, mir)) & 0xFF;
+                    if tt == 0xFD {
+                        if bg_hi { ivec2(lv.x, 0) } else { ivec2(0, lv.y) }
+                    } else if tt == 0xFE {
+                        if bg_hi { ivec2(lv.x, 1) } else { ivec2(1, lv.y) }
+                    } else {
+                        lv
+                    }
+                };
+                nes_chr_pixel_latched_scanline(shelf, c, bus, y, bg_tbl, tile, lx & 7, ly & 7, lat.x, lat.y)
+            } else {
+                nes_chr_pixel_scanline(shelf, c, bus, y, bg_tbl, tile, lx & 7, ly & 7)
+            };
+            ivec2(px, pal_id)
+        } else {
+            ivec2(0, 0)
+        };
+
+        // ---- 2. ALL 64 HARDWARE OAM SPRITES (8x8 & 8x16, H/V Flip, Priority Bit!) ----
+        let spr_h = if (ctrl & 0x20) != 0 { 16 } else { 8 };
+        let spr_tbl_8 = if (ctrl & 0x08) != 0 { 0x1000 } else { 0x0000 };
+        let spr_hit = if spr_en {
+            loop 64 with found = ivec3(0, 0, 0) {
+                // found: (pixel 0..3, palette 0..3, behind_bg 0/1)
+                if found.x != 0 {
+                    break found;
+                }
+                let oi = b_oam() + index() * 4;
+                let sy0 = (at(bus, oi) & 0xFF) + 1;
+                if y >= sy0 && y < sy0 + spr_h {
+                    let sx0 = at(bus, oi + 3) & 0xFF;
+                    if x >= sx0 && x < sx0 + 8 {
+                        let tile = at(bus, oi + 1) & 0xFF;
+                        let attr = at(bus, oi + 2) & 0xFF;
+                        let hflip = (attr & 0x40) != 0;
+                        let vflip = (attr & 0x80) != 0;
+                        let fx = if hflip { 7 - (x - sx0) } else { x - sx0 };
+                        let row = if vflip { (spr_h - 1) - (y - sy0) } else { y - sy0 };
+                        let tbl = if spr_h == 16 { (tile & 1) << 12 } else { spr_tbl_8 };
+                        let t_id = if spr_h == 16 { (tile & 0xFE) + (if row >= 8 { 1 } else { 0 }) } else { tile };
+                        let spx = if has_chr_latch(c.mapper) {
+                            nes_chr_pixel_latched_scanline(shelf, c, bus, y, tbl, t_id, fx, row & 7, row_l0, row_l1)
+                        } else {
+                            nes_chr_pixel_scanline(shelf, c, bus, y, tbl, t_id, fx, row & 7)
+                        };
+                        if spx != 0 {
+                            break ivec3(spx, attr & 3, (attr >>> 5) & 1);
+                        }
+                    }
+                }
+                found
+            }
+        } else {
+            ivec3(0, 0, 0)
+        };
+
+        // ---- 3. HARDWARE PRIORITY MULTIPLEXER + 2C02 PALETTE LOOKUP ----
+        let bg_px = bg_px_pal.x;
+        let sp_px = spr_hit.x;
+        let pal_addr = if bg_px == 0 && sp_px == 0 {
+            0
+        } else if bg_px == 0 {
+            0x10 + (spr_hit.y << 2) + sp_px
+        } else if sp_px == 0 {
+            (bg_px_pal.y << 2) + bg_px
+        } else if spr_hit.z == 0 {
+            0x10 + (spr_hit.y << 2) + sp_px
+        } else {
+            (bg_px_pal.y << 2) + bg_px
+        };
+
+        // Per-Scanline 32-Byte Palette Lookup (`vframe[vf_pal() + y*8]` -> exact mid-frame palette swaps!)
+        let pi = nes_pal_index(pal_addr);
+        let pword = at(vframe, vf_pal() + y * 8 + (pi >>> 2));
+        let color_idx = (pword >>> ((pi & 3) * 8)) & 0x3F;
+        return vec4(nes_ntsc_palette(color_idx), 1.0);
+    }
+}
+
+/// Live Hardware CHR Pattern Table Debugger Chip (`256x128` — previews BOTH 256-tile CHR banks live in Studio!).
+@domain(256, 128)
+kernel nes.chr_viewer@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input cart: Rows<CartInfo>;
+    input bus: Rows<Int>;
+    @param(min = 0, max = 7, step = 1)
+    param palette_slot: Int = 0;
+    output result: Image;
+
+    compute {
+        let p = icoord();
+        let c = at(cart, 0);
+        if c.valid == 0 {
+            return vec4(0.06, 0.07, 0.10, 1.0);
+        }
+        let bank = if p.x >= 128 { 0x1000 } else { 0x0000 };
+        let lx = p.x & 127;
+        let ly = p.y & 127;
+        let tile = ((ly >>> 3) << 4) | (lx >>> 3);
+        let px = nes_chr_pixel(shelf, c, bus, bank, tile, lx & 7, ly & 7);
+        let pal_base = (clamp(palette_slot, 0, 7) << 2);
+        let cidx = if px == 0 { at(bus, b_pal()) } else { at(bus, b_pal() + nes_pal_index(pal_base + px)) };
+        return vec4(nes_ntsc_palette(cidx), 1.0);
+    }
+}
+
+/// Retro Famicom / Sony Trinitron CRT Television Output Chip (`window()` Image)!
+///   `crt_mode = 0`: Authentic Trinitron CRT (Curvature, Scanlines, Phosphor Grille, Tube Glow & Famicom Bezel)
+///   `crt_mode = 1`: Sharp Crisp Pixel-Perfect LCD (Zero blur, clean scanlines optional)
+///   `show_debug_pip = true`: Live Picture-in-Picture CHR Pattern Table & APU Oscilloscope Monitor on right bezel!
+///   `cart_menu`: Translucent Famicom EverDrive Cartridge Shelf Overlay (`Tab` key!)
+kernel nes.crt_tv@1 {
+    requires { field.read; field.write; }
+    input ppu: Image;
+    input chr_view: Image;
+    input apu_scope: Image;
+    input osd: Image;
+    input menu: Image;
+    @param(min = 0, max = 1, step = 1)
+    param crt_mode: Int = 0;
+    @param(min = 0.0, max = 0.25, step = 0.02)
+    param curvature: Float = 0.08;
+    @param(min = 0.0, max = 0.55, step = 0.05)
+    param scanline_dark: Float = 0.16;
+    param show_debug_pip: Bool = false;
+    output result: Image;
+
+    compute {
+        let p = icoord();
+        let d = max(domain(), vec2(1.0, 1.0));
+        let uv_win = (vec2(float(p.x), float(p.y)) + vec2(0.5, 0.5)) / d;
+
+        // Fit 4:3 NTSC CRT screen cleanly inside window (shifts left smoothly when Hardware Debugger PiP is active!)
+        let aspect = d.x / d.y;
+        let target_a = 1.3333333;
+        let scale_x = if aspect > target_a { target_a / aspect } else { 1.0 };
+        let scale_y = if aspect > target_a { 1.0 } else { aspect / target_a };
+        let margin = if show_debug_pip { 0.86 } else { 0.92 };
+        let cx = if show_debug_pip { 0.39 } else { 0.50 };
+        let s_uv = (uv_win - vec2(cx, 0.5)) / vec2(scale_x * margin, scale_y * margin) + vec2(0.5, 0.5);
+
+        // Composite Crisp Top Famicom OSD Cartridge & Save Status Banner when visible!
+        if uv_win.y < 0.048 && uv_win.x > 0.05 && uv_win.x < 0.95 {
+            let ou = (uv_win.x - 0.05) / 0.90;
+            let ov = uv_win.y / 0.048;
+            let op = ivec2(clamp(int(floor(ou * 384.0)), 0, 383), clamp(int(floor(ov * 16.0)), 0, 15));
+            let oc = at(osd, op);
+            if oc.w > 0.02 {
+                let bg_hint = vec3(0.08, 0.06, 0.09);
+                return vec4(mix(bg_hint, oc.xyz, oc.w), 1.0);
+            }
+        }
+
+        // Optional Live Hardware Debugger Picture-in-Picture (CHR Pattern Table + APU Scope) on right side panel!
+        if show_debug_pip && uv_win.x > 0.745 && uv_win.x < 0.980 {
+            if uv_win.y > 0.08 && uv_win.y < 0.44 {
+                let cu = (uv_win.x - 0.752) / 0.221;
+                let cv = (uv_win.y - 0.09) / 0.34;
+                if cu < 0.0 || cu > 1.0 || cv < 0.0 || cv > 1.0 {
+                    return vec4(0.18, 0.42, 0.48, 1.0);
+                }
+                let cp = ivec2(clamp(int(floor(cu * 256.0)), 0, 255), clamp(int(floor(cv * 128.0)), 0, 127));
+                return vec4(at(chr_view, cp).xyz, 1.0);
+            }
+            if uv_win.y > 0.49 && uv_win.y < 0.71 {
+                let su = (uv_win.x - 0.752) / 0.221;
+                let sv = (uv_win.y - 0.50) / 0.20;
+                if su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0 {
+                    return vec4(0.16, 0.46, 0.32, 1.0);
+                }
+                let sp = ivec2(clamp(int(floor(su * 256.0)), 0, 255), clamp(int(floor(sv * 64.0)), 0, 63));
+                let sc = at(apu_scope, sp);
+                return vec4(mix(vec3(0.03, 0.05, 0.07), sc.xyz, sc.w), 1.0);
+            }
+        }
+
+        // Apply subtle CRT glass barrel curvature
+        let c_off = s_uv - vec2(0.5, 0.5);
+        let r2 = dot(c_off, c_off);
+        let k = if crt_mode == 0 { clamp(curvature, 0.0, 0.25) } else { 0.0 };
+        let crt_uv = c_off * (1.0 + r2 * k * 2.2) + vec2(0.5, 0.5);
+
+        // Famicom Crimson-Burgundy & Warm Charcoal Tabletop Bezel outside CRT glass
+        let base_rgb = if crt_uv.x < 0.0 || crt_uv.x > 1.0 || crt_uv.y < 0.0 || crt_uv.y > 1.0 {
+            let b_dist = max(abs(crt_uv.x - 0.5) - 0.5, abs(crt_uv.y - 0.5) - 0.5);
+            let frame_lip = clamp(1.0 - b_dist * 26.0, 0.0, 1.0);
+            let famicom_dark = vec3(0.09, 0.07, 0.09);
+            let famicom_red = vec3(0.45, 0.07, 0.11);
+            let stripe = if abs(uv_win.y - 0.965) < 0.012 { 1.0 } else { 0.0 };
+            let bezel = mix(famicom_dark, vec3(0.20, 0.18, 0.21), frame_lip * 0.65);
+            mix(bezel, famicom_red, stripe * 0.85)
+        } else {
+            let px_f = crt_uv * vec2(256.0, 240.0);
+            let ix = clamp(int(floor(px_f.x)), 0, 255);
+            let iy = clamp(int(floor(px_f.y)), 0, 239);
+            let c0 = at(ppu, ivec2(ix, iy)).xyz;
+            if crt_mode == 1 {
+                c0
+            } else {
+                let cl = at(ppu, ivec2(max(ix - 1, 0), iy)).xyz;
+                let cr = at(ppu, ivec2(min(ix + 1, 255), iy)).xyz;
+                let phosphor = c0 * 0.84 + (cl + cr) * 0.08;
+                let scan_w = 0.5 + 0.5 * cos((fract(px_f.y) - 0.5) * 6.2831853);
+                let scan = 1.0 - clamp(scanline_dark, 0.0, 0.55) * (1.0 - scan_w);
+                let sub = p.x % 3;
+                let grille = if sub == 0 {
+                    vec3(1.03, 0.97, 0.97)
+                } else if sub == 1 {
+                    vec3(0.97, 1.03, 0.97)
+                } else {
+                    vec3(0.97, 0.97, 1.03)
+                };
+                let vig = clamp(1.0 - r2 * 0.34, 0.74, 1.0);
+                clamp(phosphor * grille * scan * vig * 1.06, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+            }
+        };
+
+        // Composite Interactive Famicom EverDrive Cartridge Shelf Menu (`Tab` key!) cleanly over centered 4:3 frame!
+        if s_uv.x >= 0.03 && s_uv.x <= 0.97 && s_uv.y >= 0.04 && s_uv.y <= 0.96 {
+            let mu = (s_uv.x - 0.03) / 0.94;
+            let mv = (s_uv.y - 0.04) / 0.92;
+            let mp = ivec2(clamp(int(floor(mu * 320.0)), 0, 319), clamp(int(floor(mv * 240.0)), 0, 239));
+            let mc = at(menu, mp);
+            if mc.w > 0.01 {
+                return vec4(mix(base_rgb * 0.35, mc.xyz, mc.w), 1.0);
+            }
+        }
+        return vec4(base_rgb, 1.0);
+    }
+}

@@ -1,0 +1,31 @@
+#name,body_hash,off,expect,value,#note
+fe2_c099_jsr,16256656,508057,72,32,FE Gaiden CN $C099: JSR $C0A4 (write R0 then fall into R1)
+fe2_c09a_lo,16256656,508058,10,164,FE Gaiden CN $C09A: JSR target lo ($A4)
+fe2_c09b_hi,16256656,508059,10,192,FE Gaiden CN $C09B: JSR target hi ($C0)
+fe2_c09d_asl1,16256656,508061,169,10,FE Gaiden CN $C09D: [R1-only after $C09C PHA] ASL A
+fe2_c09e_asl2,16256656,508062,0,10,FE Gaiden CN $C09E: ASL A
+fe2_c09f_pha,16256656,508063,141,72,FE Gaiden CN $C09F: PHA
+fe2_c0a0_lda,16256656,508064,0,169,FE Gaiden CN $C0A0: LDA #$01 op
+fe2_c0a1_imm,16256656,508065,128,1,FE Gaiden CN $C0A1: LDA #$01 (MMC3 R1 = $0000 $FE bank)
+fe2_c0a2_bne,16256656,508066,104,208,FE Gaiden CN $C0A2: BNE +6 op
+fe2_c0a3_rel,16256656,508067,72,6,FE Gaiden CN $C0A3: BNE +6 -> $C0AA
+fe2_c0a4_pha,16256656,508068,141,72,FE Gaiden CN $C0A4: [R0-only] PHA
+fe2_c0a5_asl1,16256656,508069,1,10,FE Gaiden CN $C0A5: ASL A
+fe2_c0a6_asl2,16256656,508070,128,10,FE Gaiden CN $C0A6: ASL A
+fe2_c0a7_pha,16256656,508071,169,72,FE Gaiden CN $C0A7: PHA
+fe2_c0a8_lda,16256656,508072,1,169,FE Gaiden CN $C0A8: LDA #$00 op
+fe2_c0a9_imm,16256656,508073,141,0,FE Gaiden CN $C0A9: LDA #$00 (MMC3 R0 = $0000 $FD bank)
+fe2_c0aa_sta,16256656,508074,0,141,FE Gaiden CN $C0AA: [shared tail] STA $8000 op
+fe2_c0ab_lo,16256656,508075,128,0,FE Gaiden CN $C0AB: STA $8000 lo
+fe2_c0ac_hi,16256656,508076,104,128,FE Gaiden CN $C0AC: STA $8000 hi
+fe2_c0ad_pla,16256656,508077,24,104,FE Gaiden CN $C0AD: PLA (bank << 2)
+fe2_c0ae_sta,16256656,508078,105,141,FE Gaiden CN $C0AE: STA $8001 op
+fe2_c0af_lo,16256656,508079,0,1,FE Gaiden CN $C0AF: STA $8001 lo
+fe2_c0b0_hi,16256656,508080,141,128,FE Gaiden CN $C0B0: STA $8001 hi
+fe2_c0b1_pla,16256656,508081,1,104,FE Gaiden CN $C0B1: PLA (restore original A)
+fe2_c0b2_rts,16256656,508082,128,96,FE Gaiden CN $C0B2: RTS
+fe2_c0b3_nop,16256656,508083,104,234,FE Gaiden CN $C0B3: NOP
+fe2_c0b4_nop,16256656,508084,96,234,FE Gaiden CN $C0B4: NOP
+fe2_ca4c_jsr,16256656,510540,96,32,FE Gaiden CN $CA4C: restore RTS -> JSR $C0A4 (R0-only)
+fe2_ca4d_lo,16256656,510541,153,164,FE Gaiden CN $CA4D: JSR target lo ($A4)
+fe2_ca55_lo,16256656,510549,153,156,FE Gaiden CN $CA55: redirect JSR $C099 -> $C09C (R1-only)

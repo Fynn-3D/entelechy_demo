@@ -14,6 +14,7 @@ Interactive showcase worlds, games, and real-time simulations built purely in **
 | **[Nimbus](./nimbus/README.md)** | 5-Pillar SOTA closed-loop real-time volumetric cloudscape & alpine fjord (`64×64×24` live 3D JFA SDF + 3D multi-bounce radiance GI + incompressible 3D Navier-Stokes with rain/virga & shockwave carving, planar-mirrored ocean cloud reflections, Hillaire planetary atmosphere LUTs, 48 kHz spatial wind & thunder audio, zero external assets) | [`nimbus_clouds.entpkg`](https://github.com/entpkg/nimbus_clouds.entpkg), [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`nimbus/scene.esn`](./nimbus/scene.esn) |
 | **[Megacity](./megacity/README.md)** | Playable zero-asset hardware-RT aerial cyberpunk street-racing metropolis (**Megacity Overdrive**: complete Title/Options/Countdown/Pause/Results loop, aerial 3D Need-for-Speed drift flight with 6-speed gearbox & NOS, 32 destructible floating targets + 512 ballistic shards, native GPU Differentiable World IR `node tune_grads: grad` + `neural.adam_step@1` + 30-step BPTT probe, 4 shared RT passes with Quantum Phase-Breach wall disintegration, zero-loop WebGPU UI, 48 kHz procedural synth audio) | [`rt_cinema.entpkg`](https://github.com/entpkg/rt_cinema.entpkg), [`orbit_camera.entpkg`](https://github.com/entpkg/orbit_camera.entpkg) | [`megacity/scene.esn`](./megacity/scene.esn) |
 | **[Arcade 30](./arcade30/README.md)** | **30-Universe playable mini-game multiverse** across 5 genres (Snake, Breakout, Pong, Flappy, Invaders, Asteroids, Dino Run, Doodle Jump, Fruit Slice, Whack-a-Mole, Stack Tower, Knife Hit, 2048, Tetris, Minesweeper, Match-3, Lights Out, Memory Flip, Vampire Survivors, Danmaku Bullet Hell, Pac-Man, Tower Defense, Tank Battle, Roguelike Dungeon, OutRun Racer, Mini-Golf, Rhythm Beat, Gomoku AI, Stardew Fishing, Geometry Dash) — zero external assets, verified across JIT & Vulkan GPU, shipped with **30 ML-DSA-65 signed `.entc` capsules (366.8 KB total, 148 IR proofs)** | None (pure standalone `.ent`/`.esn`) | [`arcade30/capsules/`](./arcade30/capsules/) |
+| **[NES Craft](./nes_craft/README.md)** | **Modular Famicom / NES hardware console built purely in `.ent`/`.esn`** — cycle-scheduled 151-opcode MOS 6502 CPU, **43 Mappers** (Nintendo Core, MMC5, Konami VRC, Namco 163, Sunsoft, Waixing/Nanjing), parallel GPU RP2C02 PPU with mid-scanline dot splits & per-scanline palettes, **48 kHz phase-continuous 5-channel Ricoh 2A03 APU**, dual P1+P2 controllers, visual **EverDrive Cartridge Shelf Menu (`Tab`)**, 8-slot Battery SRAM vault + Quick Save/Load, and **3 original MIT-licensed 6502 homebrew `.nes` cartridges** (`Star Patrol`, `Brick Dash`, `Sunblade`) | Built-in `controls.entpkg` only | [`nes_craft/scene.esn`](./nes_craft/scene.esn) |
 
 ---
 
@@ -59,13 +60,14 @@ entelechy-player eden/scene.esn --backend gpu --window 1280x720
 entelechy-player nimbus/scene.esn --backend gpu --window 1280x720 --memory 2048
 entelechy-player megacity/scene.esn --backend gpu --window 1280x720
 entelechy-player arcade30/capsules/*.entc
+entelechy-player nes_craft/scene.esn --allow file.write=nes_craft/saves --window 1280x760
 ```
 
 ### 4. Verify Deterministically
 
 ```sh
-entelechy check eden/scene.esn nimbus/scene.esn megacity/scene.esn arcade30/*/scene.esn
-entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay megacity/tests/megacity.replay
+entelechy check eden/scene.esn nimbus/scene.esn megacity/scene.esn arcade30/*/scene.esn nes_craft/scene.esn
+entelechy replay --backend gpu eden/tests/atlas.replay nimbus/tests/nimbus.replay megacity/tests/megacity.replay nes_craft/tests/nes_smoke.replay
 ```
 
 ---

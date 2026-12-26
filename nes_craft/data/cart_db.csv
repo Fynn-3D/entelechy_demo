@@ -1,0 +1,4 @@
+#name,body_hash,raw_mapper,min_prg,chr_banks,probe_mode,probe_off,probe_val,fix_mapper,fix_mir,#note
+waixing_m74_to_194,0,74,-1,-2,2,1024,255,194,-1,Waixing Mapper 194 carts mislabeled as iNES Mapper 74 (64x 0xFF at CHR bank 1; e.g. SRW2 CN)
+jncota_kt008_m4_to_224,0,4,64,0,3,524282,0,224,-1,Jncota KT-008 1MB+ CHR-RAM carts mislabeled as Mapper 4 (mirrored 512KB vectors; e.g. Ys Felghana CN)
+waixing_tsubasa2_m74_to_195,879335791,74,-1,-1,0,0,0,195,-1,Captain Tsubasa Vol. 2 CN mislabeled as Mapper 74 -> Waixing Mapper 195 (4KB CHR-RAM banks 0..3)

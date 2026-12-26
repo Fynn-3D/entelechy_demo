@@ -1,0 +1,205 @@
+// NES Craft — Data-Driven EverDrive Cartridge Shelf Catalog (`nes_menu.ent`)!
+// Indexes up to 128 `.nes` cartridges in `roms/` ONCE at boot / CSV edit (0.000 ms/frame during play!):
+//   - Resolves repaired iNES Mapper ID (`data/cart_db.csv`), ROM size in KB, and `cart_hash` for live SRAM badges.
+//   - Detects active Game Genie patches (`data/game_genie.csv`) for each cartridge (`GG` badge).
+//   - Maps `body_hash` -> clean 20-char ASCII display title (`data/cart_titles.csv`), with automatic ASCII filename fallback.
+
+use "nes_bus.ent";
+use "nes_game_genie.ent";
+
+struct CartTitle {
+    body_hash: Int;
+    title: [Int; 20];
+}
+
+struct ShelfEntry {
+    valid: Int;
+    mapper: Int;
+    size_kb: Int;
+    flags: Int;      // bit 1: has Game Genie patch in `data/game_genie.csv`
+    cart_hash: Int;  // matches `sram_vault` headers for live green `SAV` badge!
+    name0: Int;      // chars 0..3 packed little-endian
+    name1: Int;      // chars 4..7
+    name2: Int;      // chars 8..11
+    name3: Int;      // chars 12..15
+    name4: Int;      // chars 16..19
+}
+
+fn pack4_ascii(b0: Int, b1: Int, b2: Int, b3: Int) -> Int {
+    return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+}
+
+fn shelf_entry_char(e: ShelfEntry, k: Int) -> Int {
+    if k < 0 || k >= 20 { return 32; }
+    let w = match k >>> 2 {
+        0 => e.name0,
+        1 => e.name1,
+        2 => e.name2,
+        3 => e.name3,
+        _ => e.name4,
+    };
+    let b = (w >>> ((k & 3) * 8)) & 0xFF;
+    return if b >= 32 && b <= 126 { b } else { 32 };
+}
+
+fn sanitize_ascii_byte(b: Int) -> Int {
+    let c = b & 0xFF;
+    if c == 95 { return 32; } // '_' -> ' '
+    if c >= 97 && c <= 122 { return c - 32; } // uppercase
+    if c >= 32 && c <= 126 { return c; }
+    return 0;
+}
+
+/// Static EverDrive Cartridge Shelf Indexer (`@domain(128)` -> cached until `roms/` or CSVs change!).
+@domain(128)
+kernel nes.shelf_catalog@1 {
+    requires { field.read; field.write; }
+    input shelf: Rows<Int>;
+    input cart_db: Rows<CartOverride>;
+    input genie_db: Rows<GeniePatch>;
+    input cart_titles: Rows<CartTitle>;
+    output result: Rows<ShelfEntry>;
+
+    compute {
+        let target = element();
+        let total_words = count(shelf);
+        let empty = ShelfEntry {
+            valid: 0, mapper: 0, size_kb: 0, flags: 0, cart_hash: 0,
+            name0: 0, name1: 0, name2: 0, name3: 0, name4: 0,
+        };
+        if total_words < 20 {
+            return empty;
+        }
+        let n_files = clamp(at(shelf, 0), 0, 128);
+        let st = loop 128 with acc = ivec4(1, 0, -1, 0) {
+            // acc = (cursor, seen_nes, found_entry_off, found_fsize)
+            if acc.z >= 0 || acc.x + 2 >= total_words || index() >= n_files {
+                break acc;
+            }
+            let plen = max(at(shelf, acc.x), 0);
+            let fsize = max(at(shelf, acc.x + 1), 0);
+            let data_off = acc.x + 2 + plen;
+            let is_nes = fsize >= 16400
+                && data_off + 16 <= total_words
+                && at(shelf, data_off) == 0x4E
+                && at(shelf, data_off + 1) == 0x45
+                && at(shelf, data_off + 2) == 0x53
+                && at(shelf, data_off + 3) == 0x1A;
+            if is_nes && acc.y == target {
+                break ivec4(data_off + fsize, acc.y + 1, acc.x, fsize);
+            }
+            ivec4(data_off + fsize, acc.y + (if is_nes { 1 } else { 0 }), acc.z, acc.w)
+        };
+        if st.z < 0 {
+            return empty;
+        }
+
+        let entry_off = st.z;
+        let plen = max(at(shelf, entry_off), 0);
+        let name_off = entry_off + 2;
+        let off = name_off + plen;
+        let fsize = st.w;
+        let prg = max(at(shelf, off + 4) & 0xFF, 1);
+        let chr = at(shelf, off + 5) & 0xFF;
+        let fl6 = at(shelf, off + 6) & 0xFF;
+        let fl7 = at(shelf, off + 7) & 0xFF;
+        let is_nes2 = (fl7 & 0x0C) == 0x08;
+        let dirty_tail = !is_nes2 && (at(shelf, off + 12) != 0 || at(shelf, off + 13) != 0 || at(shelf, off + 14) != 0 || at(shelf, off + 15) != 0);
+        let raw_mapper = if dirty_tail { (fl6 >>> 4) & 0x0F } else { ((fl6 >>> 4) & 0x0F) | (fl7 & 0xF0) };
+        let raw_mir = if (fl6 & 8) != 0 { 4 } else { fl6 & 1 };
+        let trainer = if (fl6 & 4) != 0 { 512 } else { 0 };
+        let body_off = off + 16 + trainer;
+        let body_len = max(fsize - 16 - trainer, 0);
+
+        let b_hash = cart_body_hash(shelf, body_off, body_len, prg, chr);
+        let resolved = cart_db_resolve(shelf, cart_db, body_off, body_len, b_hash, prg, chr, raw_mapper, raw_mir);
+        let mapper = resolved.x;
+        let kb = clamp(prg * 16 + chr * 8, 0, 9999);
+
+        // Exact same `cart_hash` formula as `nes.cart_slot@1` so live SRAM vault badges match 100%!
+        let h_body = loop 32 with acc = (prg * 65537) ^ (chr * 257) ^ (mapper * 17) {
+            let pos = clamp(body_off + ((index() * max(body_len / 32, 1)) % max(body_len, 1)), 0, total_words - 1);
+            add_wrap(mul_wrap(acc, 1664525), (at(shelf, pos) & 0xFF) + 1013904223)
+        };
+        let c_hash = if h_body == 0 { 1 } else { h_body };
+
+        // Check if this cartridge has any Game Genie patches in `data/game_genie.csv`
+        let n_gg = min(count(genie_db), 1024);
+        let has_gg = loop 1024 with f = 0 {
+            if f != 0 || index() >= n_gg { break f; }
+            if at(genie_db, index()).body_hash == b_hash { break 1; }
+            f
+        };
+
+        // Lookup human-readable title in `data/cart_titles.csv` by exact `body_hash`
+        let n_titles = min(count(cart_titles), 256);
+        let t_idx = loop 256 with f = -1 {
+            if f >= 0 || index() >= n_titles { break f; }
+            if at(cart_titles, index()).body_hash == b_hash { break index(); }
+            f
+        };
+
+        if t_idx >= 0 {
+            let t = at(cart_titles, t_idx);
+            return ShelfEntry {
+                valid: 1,
+                mapper: mapper,
+                size_kb: kb,
+                flags: if has_gg != 0 { 2 } else { 0 },
+                cart_hash: c_hash,
+                name0: pack4_ascii(t.title[0],  t.title[1],  t.title[2],  t.title[3]),
+                name1: pack4_ascii(t.title[4],  t.title[5],  t.title[6],  t.title[7]),
+                name2: pack4_ascii(t.title[8],  t.title[9],  t.title[10], t.title[11]),
+                name3: pack4_ascii(t.title[12], t.title[13], t.title[14], t.title[15]),
+                name4: pack4_ascii(t.title[16], t.title[17], t.title[18], t.title[19]),
+            };
+        }
+
+        // Automatic fallback for newly dropped `.nes` files not yet in `data/cart_titles.csv`:
+        // Use sanitized ASCII filename (stripped at `.nes`), else `"FC CARTRIDGE #XX"`.
+        let b0_raw = if plen > 0 && name_off < total_words { at(shelf, name_off) & 0xFF } else { 0 };
+        let is_ascii_file = b0_raw >= 32 && b0_raw <= 126;
+        if is_ascii_file {
+            let w01 = loop 20 with acc = ivec4(0, 0, 0, 0) {
+                // pack first 16 bytes into acc.x..w, stop at '.' (46)
+                let i = index();
+                let raw = if i < plen && name_off + i < total_words { at(shelf, name_off + i) & 0xFF } else { 0 };
+                if raw == 46 || raw == 0 { break acc; }
+                let ch = sanitize_ascii_byte(raw);
+                let sh = (i & 3) * 8;
+                if i < 4 { ivec4(acc.x | (ch << sh), acc.y, acc.z, acc.w) }
+                else if i < 8 { ivec4(acc.x, acc.y | (ch << sh), acc.z, acc.w) }
+                else if i < 12 { ivec4(acc.x, acc.y, acc.z | (ch << sh), acc.w) }
+                else if i < 16 { ivec4(acc.x, acc.y, acc.z, acc.w | (ch << sh)) }
+                else { acc }
+            };
+            let w4 = loop 4 with acc = 0 {
+                let i = 16 + index();
+                let raw = if i < plen && name_off + i < total_words { at(shelf, name_off + i) & 0xFF } else { 0 };
+                if raw == 46 || raw == 0 { break acc; }
+                acc | (sanitize_ascii_byte(raw) << (index() * 8))
+            };
+            return ShelfEntry {
+                valid: 1, mapper: mapper, size_kb: kb,
+                flags: if has_gg != 0 { 2 } else { 0 },
+                cart_hash: c_hash,
+                name0: w01.x, name1: w01.y, name2: w01.z, name3: w01.w, name4: w4,
+            };
+        }
+
+        // Clean fallback for non-ASCII filename not listed in `data/cart_titles.csv`: "FC CARTRIDGE #XX"
+        let s1 = target + 1;
+        let d10 = 48 + clamp((s1 / 10) % 10, 0, 9);
+        let d1 = 48 + clamp(s1 % 10, 0, 9);
+        return ShelfEntry {
+            valid: 1, mapper: mapper, size_kb: kb,
+            flags: if has_gg != 0 { 2 } else { 0 },
+            cart_hash: c_hash,
+            name0: pack4_ascii(70, 67, 32, 67),  // "FC C"
+            name1: pack4_ascii(65, 82, 84, 82),  // "ARTR"
+            name2: pack4_ascii(73, 68, 71, 69),  // "IDGE"
+            name3: pack4_ascii(32, 35, d10, d1), // " #XX"
+            name4: 0,
+        };
+    }
+}

@@ -1,0 +1,359 @@
+// NES Craft — Cycle-Accurate Ricoh 2A03 5-Channel Audio Processing Unit (`to sound`) & Live Phosphor Oscilloscope!
+// Holy-Grail Hardware Audio Pipeline:
+//   - 15.73 kHz Per-Scanline Register Ring (`262 scanlines/frame` via `vframe`) capturing fast arpeggios & `$4011` PCM!
+//   - True 1.79 MHz Hardware DMC Bit-Rate Accumulator ticked on EVERY scanline (accurate drums & Sunsoft bass)!
+//   - Sample-by-Sample Phase-Continuous 48 kHz Synthesizer (`scan over audio_ticks`, persistent `memory apu_st`):
+//       * Zero-click continuous 24-bit fixed-point Pulse 1/2 & frozen-step 32-step Triangle accumulators!
+//       * Authentic `$4003/$4007` Pulse phase reset sequencers!
+//       * Authentic 15-bit Galois LFSR Noise Shift Register (32,767-step white & 93-step short metallic mode)!
+//       * Authentic Ricoh 2A03 Non-Linear DAC Mixing Curve + 90 Hz AC-Coupling DC Blocker + 14 kHz Famicom RC Filter!
+
+use "nes_bus.ent";
+use "nes_mappers.ent";
+
+// Authentic 32-entry Ricoh 2A03 Hardware Length Counter Lookup Table (in 120 Hz half-frame units)
+fn apu_length_table(idx: Int) -> Int {
+    return match idx & 31 {
+        0 => 10,  1 => 254, 2 => 20,  3 => 2,   4 => 40,  5 => 4,   6 => 80,  7 => 6,
+        8 => 160, 9 => 8,   10 => 60, 11 => 10, 12 => 14, 13 => 12, 14 => 26, 15 => 14,
+        16 => 12, 17 => 16, 18 => 24, 19 => 18, 20 => 48, 21 => 20, 22 => 96, 23 => 22,
+        24 => 192,25 => 24, 26 => 72, 27 => 26, 28 => 16, 29 => 28, 30 => 32, _ => 30,
+    };
+}
+
+// Authentic 16-entry NTSC Ricoh 2A03 DMC Hardware Rate Table (CPU cycles per DPCM bit!)
+fn apu_dmc_period(idx: Int) -> Int {
+    return match idx & 15 {
+        0 => 428, 1 => 380, 2 => 340, 3 => 320,
+        4 => 286, 5 => 254, 6 => 226, 7 => 214,
+        8 => 190, 9 => 160, 10 => 142, 11 => 128,
+        12 => 106, 13 => 84, 14 => 72, _ => 54,
+    };
+}
+
+// Authentic 16-entry NTSC Ricoh 2A03 Noise Hardware Period Table (CPU cycles per LFSR clock!)
+fn apu_noise_period(idx: Int) -> Int {
+    return match idx & 15 {
+        0 => 4,   1 => 8,   2 => 16,  3 => 32,
+        4 => 64,  5 => 96,  6 => 128, 7 => 160,
+        8 => 202, 9 => 254, 10 => 380, 11 => 508,
+        12 => 762, 13 => 1016, 14 => 2034, _ => 4068,
+    };
+}
+
+// Authentic 8-step Ricoh 2A03 Pulse Duty Waveform Table
+fn apu_pulse_duty_high(duty: Int, step8: Int) -> Bool {
+    let s = step8 & 7;
+    return match duty & 3 {
+        0 => s == 1,
+        1 => s == 1 || s == 2,
+        2 => s >= 1 && s <= 4,
+        _ => s == 0 || s >= 3,
+    };
+}
+
+// Tick Hardware Envelope for channel `ch` (`0`=P1, `1`=P2, `3`=Noise) at 240 Hz!
+fn apu_step_env(bus: Rows<Int>, ch: Int, reg0: Int) -> Int {
+    let e = at(bus, r_apu_env(ch));
+    let start = (e >>> 8) & 1;
+    let period = reg0 & 15;
+    let loop_f = (reg0 & 0x20) != 0;
+    if start != 0 {
+        return put(bus, r_apu_env(ch), 15 | (period << 4));
+    }
+    let div = (e >>> 4) & 15;
+    let lvl = e & 15;
+    if div > 0 {
+        return put(bus, r_apu_env(ch), lvl | ((div - 1) << 4));
+    }
+    let next_lvl = if lvl > 0 { lvl - 1 } else if loop_f { 15 } else { 0 };
+    return put(bus, r_apu_env(ch), next_lvl | (period << 4));
+}
+
+// Tick Hardware Sweep Unit for Pulse `ch` (`0` or `1`) at 120 Hz!
+fn apu_step_sweep(bus: Rows<Int>, ch: Int) -> Int {
+    let base = if ch == 0 { 0x00 } else { 0x04 };
+    let r1 = at(bus, r_apu(base + 1));
+    let en = (r1 & 0x80) != 0;
+    let period = (r1 >>> 4) & 7;
+    let neg = (r1 & 0x08) != 0;
+    let shift = r1 & 7;
+    let sw = at(bus, r_apu_swp(ch));
+    let div = sw & 15;
+    let rel = (sw >>> 4) & 1;
+
+    let cur_t = (at(bus, r_apu(base + 2)) & 0xFF) | ((at(bus, r_apu(base + 3)) & 7) << 8);
+    let delta = cur_t >>> shift;
+    let target = if neg { cur_t - delta - (if ch == 0 { 1 } else { 0 }) } else { cur_t + delta };
+
+    if div == 0 && en && shift > 0 && cur_t >= 8 && target >= 8 && target <= 0x7FF {
+        let _w2 = put(bus, r_apu(base + 2), target & 0xFF);
+        let _w3 = put(bus, r_apu(base + 3), (at(bus, r_apu(base + 3)) & 0xF8) | ((target >>> 8) & 7));
+    }
+    let next_div = if div == 0 || rel != 0 { period } else { div - 1 };
+    return put(bus, r_apu_swp(ch), next_div);
+}
+
+// 240 Hz Quarter-Frame Clock (Envelopes + Triangle Linear Counter)
+fn apu_tick_quarter(bus: Rows<Int>) -> Int {
+    let _e0 = apu_step_env(bus, 0, at(bus, r_apu(0x00)));
+    let _e1 = apu_step_env(bus, 1, at(bus, r_apu(0x04)));
+    let _e3 = apu_step_env(bus, 3, at(bus, r_apu(0x0C)));
+    let tr_r0 = at(bus, r_apu(0x08));
+    let tl = at(bus, r_apu_tri_lin());
+    let cnt = tl & 0x7F;
+    let rel = (tl >>> 8) & 1;
+    let next_cnt = if rel != 0 { tr_r0 & 0x7F } else if cnt > 0 { cnt - 1 } else { 0 };
+    let next_rel = if (tr_r0 & 0x80) == 0 { 0 } else { rel };
+    return put(bus, r_apu_tri_lin(), next_cnt | (next_rel << 8));
+}
+
+// 120 Hz Half-Frame Clock (Length Counters + Pulse 1 & 2 Sweep Units)
+fn apu_tick_half(bus: Rows<Int>) -> Int {
+    if (at(bus, r_apu(0x00)) & 0x20) == 0 { let _l0 = put(bus, r_apu_len(0), max(at(bus, r_apu_len(0)) - 1, 0)); }
+    if (at(bus, r_apu(0x04)) & 0x20) == 0 { let _l1 = put(bus, r_apu_len(1), max(at(bus, r_apu_len(1)) - 1, 0)); }
+    if (at(bus, r_apu(0x08)) & 0x80) == 0 { let _l2 = put(bus, r_apu_len(2), max(at(bus, r_apu_len(2)) - 1, 0)); }
+    if (at(bus, r_apu(0x0C)) & 0x20) == 0 { let _l3 = put(bus, r_apu_len(3), max(at(bus, r_apu_len(3)) - 1, 0)); }
+    let _s0 = apu_step_sweep(bus, 0);
+    return apu_step_sweep(bus, 1);
+}
+
+// Exact Per-Scanline 1.79 MHz Hardware DMC Bit-Rate Clock (`cyc` = 113 or 114 CPU cycles/scanline)!
+fn apu_tick_dmc_scanline(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, cyc: Int) -> Int {
+    let status = at(bus, r_apu(0x15));
+    if (status & 0x10) == 0 || at(bus, r_apu_dmc_rem()) <= 0 {
+        return 0;
+    }
+    let r10 = at(bus, r_apu(0x10));
+    let per = apu_dmc_period(r10 & 15);
+    let acc0 = at(bus, r_apu_dmc_cyc()) + cyc;
+    let rem_cyc = loop 4 with a = acc0 {
+        if a < per || at(bus, r_apu_dmc_rem()) <= 0 {
+            break a;
+        }
+        let cur_rem = at(bus, r_apu_dmc_rem());
+        let bstate = at(bus, r_apu_dmc_bit());
+        let bleft = bstate & 15;
+        let sh = if bleft == 0 {
+            let addr = at(bus, r_apu_dmc_addr()) & 0xFFFF;
+            let byte = mapper_prg_read(rom, cart, bus, addr);
+            let naddr = if addr == 0xFFFF { 0x8000 } else { addr + 1 };
+            let _wa = put(bus, r_apu_dmc_addr(), naddr);
+            let nrem = cur_rem - 1;
+            if nrem == 0 && (r10 & 0x40) != 0 {
+                let _ra = put(bus, r_apu_dmc_addr(), 0xC000 + ((at(bus, r_apu(0x12)) & 0xFF) << 6));
+                let _rl = put(bus, r_apu_dmc_rem(), ((at(bus, r_apu(0x13)) & 0xFF) << 4) + 1);
+            } else {
+                let _rl = put(bus, r_apu_dmc_rem(), nrem);
+            }
+            byte
+        } else {
+            (bstate >>> 8) & 0xFF
+        };
+        let bit = sh & 1;
+        let nleft = if bleft == 0 { 7 } else { bleft - 1 };
+        let _wb = put(bus, r_apu_dmc_bit(), nleft | ((sh >>> 1) << 8));
+        let lv = at(bus, r_apu_dmc_out()) & 0x7F;
+        let nlv = if bit != 0 { min(lv + 2, 127) } else { max(lv - 2, 0) };
+        let _wo = put(bus, r_apu_dmc_out(), nlv);
+        a - per
+    };
+    return put(bus, r_apu_dmc_cyc(), rem_cyc);
+}
+
+// Snapshot Live 2A03 Hardware Channel State on EVERY Scanline (`sl = 0..261` -> 15.73 kHz ring in `vframe`!)
+fn apu_snapshot_scanline(bus: Rows<Int>, vframe: Rows<Int>, sl: Int) -> Int {
+    let status = at(bus, r_apu(0x15)) & 0xFF;
+
+    // Pulse 1 + `$4003` phase-reset counter
+    let p1_r0 = at(bus, r_apu(0x00));
+    let p1_t = (at(bus, r_apu(0x02)) & 0xFF) | ((at(bus, r_apu(0x03)) & 7) << 8);
+    let p1_on = (status & 1) != 0 && p1_t >= 8 && p1_t <= 0x7FF && at(bus, r_apu_len(0)) > 0;
+    let p1_vol = if (p1_r0 & 0x10) != 0 { p1_r0 & 15 } else { at(bus, r_apu_env(0)) & 15 };
+    let p1_w = (p1_t & 0x7FF) | ((p1_vol & 15) << 12) | (((p1_r0 >>> 6) & 3) << 16)
+             | (if p1_on { 1 << 18 } else { 0 }) | ((at(bus, r_p1_rst()) & 15) << 20);
+
+    // Pulse 2 + `$4007` phase-reset counter
+    let p2_r0 = at(bus, r_apu(0x04));
+    let p2_t = (at(bus, r_apu(0x06)) & 0xFF) | ((at(bus, r_apu(0x07)) & 7) << 8);
+    let p2_on = (status & 2) != 0 && p2_t >= 8 && p2_t <= 0x7FF && at(bus, r_apu_len(1)) > 0;
+    let p2_vol = if (p2_r0 & 0x10) != 0 { p2_r0 & 15 } else { at(bus, r_apu_env(1)) & 15 };
+    let p2_w = (p2_t & 0x7FF) | ((p2_vol & 15) << 12) | (((p2_r0 >>> 6) & 3) << 16)
+             | (if p2_on { 1 << 18 } else { 0 }) | ((at(bus, r_p2_rst()) & 15) << 20);
+
+    // Triangle
+    let tr_t = (at(bus, r_apu(0x0A)) & 0xFF) | ((at(bus, r_apu(0x0B)) & 7) << 8);
+    let tr_lin = at(bus, r_apu_tri_lin()) & 0x7F;
+    let tr_on = (status & 4) != 0 && tr_t >= 2 && at(bus, r_apu_len(2)) > 0 && tr_lin > 0;
+    let tr_w = (tr_t & 0x7FF) | (if tr_on { 1 << 18 } else { 0 });
+
+    // Noise
+    let ns_r0 = at(bus, r_apu(0x0C));
+    let ns_r2 = at(bus, r_apu(0x0E));
+    let ns_on = (status & 8) != 0 && at(bus, r_apu_len(3)) > 0;
+    let ns_vol = if (ns_r0 & 0x10) != 0 { ns_r0 & 15 } else { at(bus, r_apu_env(3)) & 15 };
+    let ns_w = (ns_r2 & 15) | (((ns_r2 >>> 7) & 1) << 4) | ((ns_vol & 15) << 8) | (if ns_on { 1 << 18 } else { 0 });
+
+    // DMC (1-bit DPCM & direct `$4011` 7-bit PCM writes captured every 63.5 microseconds!)
+    let dmc_lv = at(bus, r_apu_dmc_out()) & 0x7F;
+    let dmc_w = dmc_lv | (if dmc_lv > 0 { 1 << 18 } else { 0 });
+
+    let base = vf_apu() + sl * 6;
+    let _w0 = put(vframe, base, p1_w);
+    let _w1 = put(vframe, base + 1, p2_w);
+    let _w2 = put(vframe, base + 2, tr_w);
+    let _w3 = put(vframe, base + 3, ns_w);
+    return put(vframe, base + 4, dmc_w);
+}
+
+/// 800-Sample Audio Block Clock (`0..799` driving `scan over samples` in `nes.apu_2a03@1`!).
+@domain(800)
+kernel nes.audio_ticks@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return element(); }
+}
+
+/// Persistent 2A03 Hardware Synthesizer State Seed (`16` words: phases, 15-bit LFSR = 1, RC filter states).
+@domain(16)
+kernel nes.apu_state_seed@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute {
+        return if element() == 3 { 1 } else { 0 };
+    }
+}
+
+/// Phase-Continuous 48 kHz Ricoh 2A03 5-Channel Hardware Audio Synthesizer (`scan over samples` -> `to sound`)!
+/// Persistent `memory apu_st` carries exact 24-bit fixed-point phases, 15-bit Galois LFSR, and Famicom analog RC filters!
+@domain(800)
+kernel nes.apu_2a03@1 {
+    budget 65536;
+    requires { field.read; field.write; time.read; }
+    input samples: Rows<Int>;
+    input bus: Rows<Int>;
+    input vframe: Rows<Int>;
+    input console: Rows<ConsoleState>;
+    memory apu_st: Rows<Int>;
+    @param(min = 0.0, max = 0.8, step = 0.02)
+    param volume: Float = 0.30;
+    param mute: Bool = false;
+    param pause: Bool = false;
+    output result: Rows<Vec2>;
+
+    scan over samples with acc = vec2(0.0, 0.0) {
+        let i = sample(samples);
+        if mute || pause || at(console, 0).menu_open != 0 || at(bus, r_init()) == 0 {
+            return vec2(0.0, 0.0);
+        }
+        let sr = max(if rate() > 1000.0 { rate() } else { 48000.0 }, 8000.0);
+        let sl = clamp((i * 262) / 800, 0, 261);
+        let base = vf_apu() + sl * 6;
+
+        // ---- 1. PULSE 1 (24-bit Phase-Continuous + Authentic `$4003` Phase Reset!) ----
+        let p1_w = at(vframe, base);
+        let p1_on = ((p1_w >>> 18) & 1) != 0;
+        let p1_t = p1_w & 0x7FF;
+        let p1_vol = float((p1_w >>> 12) & 15);
+        let p1_rst = (p1_w >>> 20) & 15;
+        let p1_ph0 = if p1_rst != at(apu_st, 5) { 0 } else { at(apu_st, 0) & 0xFFFFFF };
+        let _r1 = put(apu_st, 5, p1_rst);
+        let p1_step = if p1_on { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p1_t, 8) + 1)))) } else { 0 };
+        let p1_ph = (p1_ph0 + p1_step) & 0xFFFFFF;
+        let _wp1 = put(apu_st, 0, p1_ph);
+        let p1_out = if p1_on && apu_pulse_duty_high((p1_w >>> 16) & 3, p1_ph >>> 21) { p1_vol } else { 0.0 };
+
+        // ---- 2. PULSE 2 (24-bit Phase-Continuous + Authentic `$4007` Phase Reset!) ----
+        let p2_w = at(vframe, base + 1);
+        let p2_on = ((p2_w >>> 18) & 1) != 0;
+        let p2_t = p2_w & 0x7FF;
+        let p2_vol = float((p2_w >>> 12) & 15);
+        let p2_rst = (p2_w >>> 20) & 15;
+        let p2_ph0 = if p2_rst != at(apu_st, 6) { 0 } else { at(apu_st, 1) & 0xFFFFFF };
+        let _r2 = put(apu_st, 6, p2_rst);
+        let p2_step = if p2_on { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p2_t, 8) + 1)))) } else { 0 };
+        let p2_ph = (p2_ph0 + p2_step) & 0xFFFFFF;
+        let _wp2 = put(apu_st, 1, p2_ph);
+        let p2_out = if p2_on && apu_pulse_duty_high((p2_w >>> 16) & 3, p2_ph >>> 21) { p2_vol } else { 0.0 };
+
+        // ---- 3. TRIANGLE (32-step Quantized Bass; freezes cleanly on silence -> ZERO stop clicks!) ----
+        let tr_w = at(vframe, base + 2);
+        let tr_on = ((tr_w >>> 18) & 1) != 0;
+        let tr_t = tr_w & 0x7FF;
+        let tr_ph0 = at(apu_st, 2) & 0xFFFFFF;
+        let tr_step = if tr_on { int(floor(16777216.0 * 1789773.0 / (sr * 32.0 * float(max(tr_t, 2) + 1)))) } else { 0 };
+        let tr_ph = (tr_ph0 + tr_step) & 0xFFFFFF;
+        let _wtr = put(apu_st, 2, tr_ph);
+        let tr_s32 = (tr_ph >>> 19) & 31;
+        let tr_out = if tr_s32 < 16 { float(15 - tr_s32) } else { float(tr_s32 - 16) };
+
+        // ---- 4. NOISE (Authentic 15-bit Ricoh 2A03 Galois LFSR — 32,767-step White & 93-step Metallic!) ----
+        let ns_w = at(vframe, base + 3);
+        let ns_on = ((ns_w >>> 18) & 1) != 0;
+        let ns_vol = float((ns_w >>> 8) & 15);
+        let short_m = ((ns_w >>> 4) & 1) != 0;
+        let n_per_q8 = apu_noise_period(ns_w & 15) << 8;
+        let cyc_q8 = int(floor((1789773.0 / sr) * 256.0));
+        let lfsr0 = max(at(apu_st, 3) & 0x7FFF, 1);
+        let n_acc0 = at(apu_st, 4) + cyc_q8;
+        let n_res = loop 10 with st = ivec2(lfsr0, n_acc0) {
+            if st.y < n_per_q8 {
+                break st;
+            }
+            let lf = st.x;
+            let tap = if short_m { (lf >>> 6) & 1 } else { (lf >>> 1) & 1 };
+            let fb = (lf & 1) ^ tap;
+            let nlf = (lf >>> 1) | (fb << 14);
+            ivec2(if nlf == 0 { 1 } else { nlf }, st.y - n_per_q8)
+        };
+        let _wlf = put(apu_st, 3, n_res.x);
+        let _wna = put(apu_st, 4, n_res.y);
+        let ns_out = if ns_on && (n_res.x & 1) == 0 { ns_vol } else { 0.0 };
+
+        // ---- 5. DMC (15.73 kHz Hardware-Rate DPCM + Direct `$4011` 7-bit PCM DAC!) ----
+        let dmc_w = at(vframe, base + 4);
+        let dmc_out = float(dmc_w & 0x7F);
+
+        // ---- 6. AUTHENTIC RICOH 2A03 NON-LINEAR DAC + 90 Hz AC DC-BLOCKER + 14 kHz ANALOG RC FILTER ----
+        let p_sum = p1_out + p2_out;
+        let pulse_mix = if p_sum > 0.001 { 95.88 / (8128.0 / p_sum + 100.0) } else { 0.0 };
+        let tnd_den = tr_out / 8227.0 + ns_out / 12241.0 + dmc_out / 22638.0;
+        let tnd_mix = if tnd_den > 0.00001 { 159.79 / (1.0 / tnd_den + 100.0) } else { 0.0 };
+        let dac_in = pulse_mix + tnd_mix;
+
+        // 90 Hz 1-pole high-pass AC coupling (smoothly removes Triangle/DMC DC offset with ZERO pops!)
+        let x_prev = float(at(apu_st, 7)) / 65536.0;
+        let y_prev = float(at(apu_st, 8)) / 65536.0;
+        let hp = 0.988 * (y_prev + dac_in - x_prev);
+        let _wx = put(apu_st, 7, int(floor(dac_in * 65536.0)));
+        let _wy = put(apu_st, 8, int(floor(hp * 65536.0)));
+
+        // 14 kHz warm Famicom analog RC low-pass filter
+        let lp_prev = float(at(apu_st, 9)) / 65536.0;
+        let lp = lp_prev + 0.68 * (hp - lp_prev);
+        let _wl = put(apu_st, 9, int(floor(lp * 65536.0)));
+
+        let s = clamp(lp * clamp(volume, 0.0, 0.8) * 2.1, -0.88, 0.88);
+        return vec2(s, s);
+    }
+}
+
+/// Live 256x64 Retro Phosphor Audio Oscilloscope Chip (`Rows<Vec2>` -> `Image`)!
+@domain(256, 64)
+kernel nes.apu_scope@1 {
+    requires { field.read; field.write; }
+    input audio: Rows<Vec2>;
+    output result: Image;
+
+    compute {
+        let p = icoord();
+        let n = max(count(audio), 1);
+        let idx = clamp(int(floor((float(p.x) / 256.0) * float(n))), 0, n - 1);
+        let s = at(audio, idx).x;
+        let wy = 32.0 - clamp(s * 2.2, -0.95, 0.95) * 26.0;
+        let dy = abs(float(p.y) - wy);
+        if dy <= 1.1 { return vec4(0.28, 1.0, 0.56, 1.0); }
+        if dy <= 2.4 { return vec4(0.10, 0.45, 0.24, 0.6); }
+        return vec4(0.02, 0.04, 0.06, 0.0);
+    }
+}

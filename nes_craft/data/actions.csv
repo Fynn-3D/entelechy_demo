@@ -1,0 +1,10 @@
+#name,key,key2,pad
+nes_a,90,74,8
+nes_b,88,75,9
+nes_select,32,16,17
+nes_start,13,-1,16
+nes_up,38,87,-1
+nes_down,40,83,-1
+nes_left,37,65,-1
+nes_right,39,68,-1
+nes_b_alt,-1,-1,10

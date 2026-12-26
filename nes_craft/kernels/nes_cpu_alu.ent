@@ -1,0 +1,362 @@
+// NES Craft — Ricoh RP2A03 / MOS 6502 Bus Memory Access, ALU & Flag Helpers!
+// Clean, bit-exact 8-bit 6502 arithmetic (`ADC`, `SBC`, `CMP`, `BIT`, shifts, stack) & PPU/APU/Mapper I/O!
+
+use "nes_bus.ent";
+use "nes_mappers.ent";
+use "nes_mappers_io.ent";
+use "nes_apu_2a03.ent";
+
+// ---- 6502 STATUS FLAGS (`NV-BDIZC`) ----
+fn f_c() -> Int { return 0x01; }
+fn f_z() -> Int { return 0x02; }
+fn f_i() -> Int { return 0x04; }
+fn f_d() -> Int { return 0x08; }
+fn f_b() -> Int { return 0x10; }
+fn f_u() -> Int { return 0x20; }
+fn f_v() -> Int { return 0x40; }
+fn f_n() -> Int { return 0x80; }
+
+fn set_zn(bus: Rows<Int>, val: Int) -> Int {
+    let v = val & 0xFF;
+    let p0 = at(bus, r_p()) & 0x7D;
+    let z = if v == 0 { 0x02 } else { 0 };
+    let n = v & 0x80;
+    let _w = put(bus, r_p(), p0 | z | n);
+    return v;
+}
+
+// MMC2 / MMC4 / Mapper 165 `$FD` / `$FE` CHR Latch trigger on PPU pattern-table access (`$0FD0-$0FEF`, `$1FD0-$1FEF`)!
+fn m165_check_latch(cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    if !has_chr_latch(cart.mapper) {
+        return 0;
+    }
+    let hi = addr & 0x1FF0;
+    if hi == 0x0FD0 { return put(bus, r_m165_latch0(), 0); }
+    if hi == 0x0FE0 { return put(bus, r_m165_latch0(), 1); }
+    if hi == 0x1FD0 { return put(bus, r_m165_latch1(), 0); }
+    if hi == 0x1FE0 { return put(bus, r_m165_latch1(), 1); }
+    return 0;
+}
+
+// ---- PPU INTERNAL VRAM READ / WRITE (`$0000-$3FFF`) ----
+fn ppu_vram_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    let a = addr & 0x3FFF;
+    if a < 0x2000 {
+        let val = mapper_chr_read_latched(shelf, cart, bus, a, at(bus, r_m165_latch0()), at(bus, r_m165_latch1()));
+        let _lt = m165_check_latch(cart, bus, a);
+        return val;
+    }
+    if a < 0x3F00 {
+        let mir = at(bus, r_map_mir());
+        return nes_nt_read(shelf, cart, bus, a, mir);
+    }
+    return at(bus, b_pal() + nes_pal_index(a)) & 0x3F;
+}
+
+fn ppu_vram_write(cart: CartInfo, bus: Rows<Int>, addr: Int, val: Int) -> Int {
+    let a = addr & 0x3FFF;
+    let v = val & 0xFF;
+    if a < 0x2000 {
+        let _w = mapper_chr_write(cart, bus, a, v);
+        let _lt = m165_check_latch(cart, bus, a);
+        return v;
+    }
+    if a < 0x3F00 {
+        let mir = at(bus, r_map_mir());
+        return nes_nt_write(cart, bus, a, v, mir);
+    }
+    return put(bus, b_pal() + nes_pal_index(a), v & 0x3F);
+}
+
+// ---- CPU MEMORY MAP READ (`$0000-$FFFF`) ----
+fn cpu_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    let a = addr & 0xFFFF;
+    if a < 0x2000 {
+        return at(bus, a & 0x07FF) & 0xFF;
+    }
+    if a < 0x4000 {
+        let reg = a & 7;
+        if reg == 2 {
+            // $2002 PPUSTATUS: reading clears VBlank flag (bit 7) & resets scroll/addr latch `w`!
+            let st = at(bus, r_ppustatus()) & 0xFF;
+            let _c1 = put(bus, r_ppustatus(), st & 0x7F);
+            let _c2 = put(bus, r_ppu_w(), 0);
+            return st;
+        }
+        if reg == 4 {
+            return at(bus, b_oam() + (at(bus, r_oamaddr()) & 0xFF)) & 0xFF;
+        }
+        if reg == 7 {
+            // $2007 PPUDATA: buffered read below $3F00, immediate for palette RAM!
+            let v = at(bus, r_ppu_v()) & 0x3FFF;
+            let inc = if (at(bus, r_ppuctrl()) & 0x04) != 0 { 32 } else { 1 };
+            let _nv = put(bus, r_ppu_v(), (v + inc) & 0x7FFF);
+            if v >= 0x3F00 {
+                let _nb = put(bus, r_ppu_buf(), ppu_vram_read(shelf, cart, bus, v - 0x1000));
+                return at(bus, b_pal() + nes_pal_index(v)) & 0x3F;
+            }
+            let prev = at(bus, r_ppu_buf()) & 0xFF;
+            let _nb = put(bus, r_ppu_buf(), ppu_vram_read(shelf, cart, bus, v));
+            return prev;
+        }
+        return 0;
+    }
+    if a == 0x4015 {
+        let s0 = if at(bus, r_apu_len(0)) > 0 { 1 } else { 0 };
+        let s1 = if at(bus, r_apu_len(1)) > 0 { 2 } else { 0 };
+        let s2 = if at(bus, r_apu_len(2)) > 0 { 4 } else { 0 };
+        let s3 = if at(bus, r_apu_len(3)) > 0 { 8 } else { 0 };
+        let s4 = if at(bus, r_apu_dmc_rem()) > 0 { 16 } else { 0 };
+        return s0 | s1 | s2 | s3 | s4;
+    }
+    if a == 0x4016 {
+        // $4016 Joypad 1 Shift Register Read!
+        if (at(bus, r_joy_strobe()) & 1) != 0 {
+            return (at(bus, r_joy_live()) & 1) | 0x40;
+        }
+        let sh = at(bus, r_joy_shift());
+        let bit = sh & 1;
+        let _ns = put(bus, r_joy_shift(), ((sh >>> 1) | 0x80) & 0xFF);
+        return bit | 0x40;
+    }
+    if a == 0x4017 {
+        // $4017 Joypad 2 Shift Register Read (Dual-Player Famicom `$4017`!)
+        if (at(bus, r_joy_strobe()) & 1) != 0 {
+            return (at(bus, r_joy2_live()) & 1) | 0x40;
+        }
+        let sh2 = at(bus, r_joy2_shift());
+        let bit2 = sh2 & 1;
+        let _ns2 = put(bus, r_joy2_shift(), ((sh2 >>> 1) | 0x80) & 0xFF);
+        return bit2 | 0x40;
+    }
+    if a < 0x6000 {
+        return mapper_read_low(cart, bus, a);
+    }
+    if a < 0x8000 {
+        return at(bus, b_prg_ram() + (a - 0x6000)) & 0xFF;
+    }
+    return mapper_prg_read(shelf, cart, bus, a);
+}
+
+fn cpu_read16(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    let lo = cpu_read(shelf, cart, bus, addr);
+    let hi = cpu_read(shelf, cart, bus, (addr + 1) & 0xFFFF);
+    return lo | (hi << 8);
+}
+
+// ---- CPU MEMORY MAP WRITE (`$0000-$FFFF`, including Loopy Scroll, OAM DMA, APU & Mappers 1/2/3!) ----
+fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: Int) -> Int {
+    let a = addr & 0xFFFF;
+    let v = val & 0xFF;
+    if a < 0x2000 {
+        return put(bus, a & 0x07FF, v);
+    }
+    if a < 0x4000 {
+        let reg = a & 7;
+        if reg == 0 {
+            // $2000 PPUCTRL: update base nametable bits in Loopy `t` (`bits 10..11`)!
+            let _w0 = put(bus, r_ppuctrl(), v);
+            let t0 = at(bus, r_ppu_t()) & 0xF3FF;
+            if at(bus, r_in_frame()) != 0 { let _md = put(bus, r_mid_dirty(), 1); }
+            return put(bus, r_ppu_t(), t0 | ((v & 3) << 10));
+        }
+        if reg == 1 {
+            if at(bus, r_in_frame()) != 0 { let _md = put(bus, r_mid_dirty(), 1); }
+            return put(bus, r_ppumask(), v);
+        }
+        if reg == 3 {
+            return put(bus, r_oamaddr(), v);
+        }
+        if reg == 4 {
+            let oa = at(bus, r_oamaddr()) & 0xFF;
+            let _w = put(bus, b_oam() + oa, v);
+            return put(bus, r_oamaddr(), (oa + 1) & 0xFF);
+        }
+        if reg == 5 {
+            // $2005 PPUSCROLL (Loopy 2-write latch: first X, second Y!)
+            if at(bus, r_ppu_w()) == 0 {
+                let _sx = put(bus, r_scroll_x(), v);
+                let _fx = put(bus, r_ppu_fx(), v & 7);
+                let t0 = at(bus, r_ppu_t()) & 0xFFE0;
+                let _nt = put(bus, r_ppu_t(), t0 | ((v >>> 3) & 0x1F));
+                if at(bus, r_in_frame()) != 0 { let _md = put(bus, r_mid_dirty(), 1); }
+                return put(bus, r_ppu_w(), 1);
+            }
+            let _sy = put(bus, r_scroll_y(), v);
+            let t0 = at(bus, r_ppu_t()) & 0x0C1F;
+            let fine_y = (v & 7) << 12;
+            let coarse_y = ((v >>> 3) & 0x1F) << 5;
+            let _nt = put(bus, r_ppu_t(), t0 | fine_y | coarse_y);
+            return put(bus, r_ppu_w(), 0);
+        }
+        if reg == 6 {
+            // $2006 PPUADDR (Loopy 2-write latch: first high byte, second low byte -> commits `v = t`!)
+            if at(bus, r_ppu_w()) == 0 {
+                let t0 = at(bus, r_ppu_t()) & 0x00FF;
+                let _nt = put(bus, r_ppu_t(), t0 | ((v & 0x3F) << 8));
+                return put(bus, r_ppu_w(), 1);
+            }
+            let t1 = (at(bus, r_ppu_t()) & 0xFF00) | v;
+            let _nt = put(bus, r_ppu_t(), t1);
+            let _nv = put(bus, r_ppu_v(), t1);
+            let _lt = m165_check_latch(cart, bus, t1 & 0x3FFF);
+            // Sync visible scroll & base NT for mid-frame `$2006` splits, NEVER clobber on `$3F00` palette writes!
+            if (t1 & 0x3FFF) < 0x3000 {
+                let sy_v = (((t1 >>> 5) & 0x1F) << 3) | ((t1 >>> 12) & 7);
+                let _sx = put(bus, r_scroll_x(), ((t1 & 0x1F) << 3) | (at(bus, r_ppu_fx()) & 7));
+                let _sy = put(bus, r_scroll_y(), sy_v);
+                let _nt = put(bus, r_ppuctrl(), (at(bus, r_ppuctrl()) & 0xFC) | ((t1 >>> 10) & 3));
+                if at(bus, r_in_frame()) != 0 {
+                    let nty_v = ((t1 >>> 11) & 1) * 240;
+                    let _rwy = put(bus, r_render_wy(), nty_v + (if sy_v >= 240 { 0 } else { sy_v }));
+                    let _md = put(bus, r_mid_dirty(), 1);
+                }
+            }
+            return put(bus, r_ppu_w(), 0);
+        }
+        if reg == 7 {
+            let pv = at(bus, r_ppu_v()) & 0x3FFF;
+            let _vw = ppu_vram_write(cart, bus, pv, v);
+            let inc = if (at(bus, r_ppuctrl()) & 0x04) != 0 { 32 } else { 1 };
+            return put(bus, r_ppu_v(), (pv + inc) & 0x7FFF);
+        }
+        return v;
+    }
+    if a == 0x4014 {
+        // $4014 OAM DMA: copies 256 bytes from CPU page `v * 0x100` straight into PPU OAM!
+        let base = v << 8;
+        let oa0 = at(bus, r_oamaddr()) & 0xFF;
+        let _dma = loop 256 with k = 0 {
+            let byte = cpu_read(shelf, cart, bus, (base + k) & 0xFFFF);
+            let _w = put(bus, b_oam() + ((oa0 + k) & 0xFF), byte);
+            k + 1
+        };
+        return v;
+    }
+    if a == 0x4016 {
+        let _st = put(bus, r_joy_strobe(), v & 1);
+        if (v & 1) != 0 {
+            let _j1 = put(bus, r_joy_shift(), at(bus, r_joy_live()) & 0xFF);
+            return put(bus, r_joy2_shift(), at(bus, r_joy2_live()) & 0xFF);
+        }
+        return v;
+    }
+    if a >= 0x4000 && a <= 0x4015 {
+        let _aw = put(bus, r_apu(a - 0x4000), v);
+        let st = at(bus, r_apu(0x15));
+        // Hardware Sweep reload flags ($4001 / $4005)
+        if a == 0x4001 { return put(bus, r_apu_swp(0), (at(bus, r_apu_swp(0)) & 15) | 16); }
+        if a == 0x4005 { return put(bus, r_apu_swp(1), (at(bus, r_apu_swp(1)) & 15) | 16); }
+        // Authentic 32-entry Hardware Length Counter + Envelope Start Flag ($4003, $4007, $400B, $400F)!
+        if a == 0x4003 {
+            let _e = put(bus, r_apu_env(0), at(bus, r_apu_env(0)) | 0x100);
+            let _pr = put(bus, r_p1_rst(), (at(bus, r_p1_rst()) + 1) & 15);
+            if (st & 1) != 0 { return put(bus, r_apu_len(0), apu_length_table(v >>> 3)); }
+            return v;
+        }
+        if a == 0x4007 {
+            let _e = put(bus, r_apu_env(1), at(bus, r_apu_env(1)) | 0x100);
+            let _pr = put(bus, r_p2_rst(), (at(bus, r_p2_rst()) + 1) & 15);
+            if (st & 2) != 0 { return put(bus, r_apu_len(1), apu_length_table(v >>> 3)); }
+            return v;
+        }
+        if a == 0x400B {
+            let _tl = put(bus, r_apu_tri_lin(), at(bus, r_apu_tri_lin()) | 0x100);
+            if (st & 4) != 0 { return put(bus, r_apu_len(2), apu_length_table(v >>> 3)); }
+            return v;
+        }
+        if a == 0x400F {
+            let _e = put(bus, r_apu_env(3), at(bus, r_apu_env(3)) | 0x100);
+            if (st & 8) != 0 { return put(bus, r_apu_len(3), apu_length_table(v >>> 3)); }
+            return v;
+        }
+        if a == 0x4011 {
+            return put(bus, r_apu_dmc_out(), v & 0x7F);
+        }
+        if a == 0x4015 {
+            if (v & 1) == 0 { let _c = put(bus, r_apu_len(0), 0); }
+            if (v & 2) == 0 { let _c = put(bus, r_apu_len(1), 0); }
+            if (v & 4) == 0 { let _c = put(bus, r_apu_len(2), 0); }
+            if (v & 8) == 0 { let _c = put(bus, r_apu_len(3), 0); }
+            if (v & 16) == 0 {
+                let _c = put(bus, r_apu_dmc_rem(), 0);
+            } else if at(bus, r_apu_dmc_rem()) == 0 {
+                let _ra = put(bus, r_apu_dmc_addr(), 0xC000 + ((at(bus, r_apu(0x12)) & 0xFF) << 6));
+                let _rl = put(bus, r_apu_dmc_rem(), ((at(bus, r_apu(0x13)) & 0xFF) << 4) + 1);
+                let _rb = put(bus, r_apu_dmc_bit(), 0);
+            }
+        }
+        return v;
+    }
+    if a >= 0x4020 && a < 0x6000 {
+        return mapper_write_low(cart, bus, a, v);
+    }
+    if a >= 0x6000 && a < 0x8000 {
+        if cart.mapper == 87 {
+            return put(bus, r_mp_chr(0), ((v & 1) << 1) | ((v >>> 1) & 1));
+        }
+        if cart.mapper == 16 {
+            return mapper_write_high(cart, bus, a, v);
+        }
+        if cart.mapper == 34 {
+            if a == 0x7FFD { return put(bus, r_mp_prg(0), v & 0x0F); }
+            if a == 0x7FFE { return put(bus, r_mp_chr(0), v & 0x0F); }
+            if a == 0x7FFF { return put(bus, r_mp_chr(1), v & 0x0F); }
+        }
+        let s_addr = b_prg_ram() + (a - 0x6000);
+        if at(bus, s_addr) != v {
+            let _d = put(bus, r_sram_dirty(), 1);
+        }
+        return put(bus, s_addr, v);
+    }
+    // Cartridge Mapper Register Writes (`$8000-$FFFF` across all 38 Mappers!)
+    if a >= 0x8000 {
+        return mapper_write_high(cart, bus, a, v);
+    }
+    return v;
+}
+
+// ---- 6502 HARDWARE STACK & ALU HELPERS ----
+fn cpu_push(bus: Rows<Int>, val: Int) -> Int {
+    let sp = at(bus, r_sp()) & 0xFF;
+    let _w = put(bus, 0x0100 + sp, val & 0xFF);
+    return put(bus, r_sp(), (sp - 1) & 0xFF);
+}
+
+fn cpu_pull(bus: Rows<Int>) -> Int {
+    let sp = (at(bus, r_sp()) + 1) & 0xFF;
+    let _w = put(bus, r_sp(), sp);
+    return at(bus, 0x0100 + sp) & 0xFF;
+}
+
+fn cpu_adc(bus: Rows<Int>, m: Int) -> Int {
+    let a = at(bus, r_a()) & 0xFF;
+    let p = at(bus, r_p());
+    let c_in = p & 1;
+    let sum = a + (m & 0xFF) + c_in;
+    let res = sum & 0xFF;
+    let c_out = if sum > 0xFF { 0x01 } else { 0 };
+    let v_out = if (((a ^ res) & ((m & 0xFF) ^ res)) & 0x80) != 0 { 0x40 } else { 0 };
+    let _wp = put(bus, r_p(), (p & 0x3C) | c_out | v_out | (if res == 0 { 2 } else { 0 }) | (res & 0x80));
+    return put(bus, r_a(), res);
+}
+
+fn cpu_cmp(bus: Rows<Int>, reg_val: Int, m: Int) -> Int {
+    let rv = reg_val & 0xFF;
+    let mv = m & 0xFF;
+    let diff = (rv - mv) & 0xFF;
+    let c_out = if rv >= mv { 1 } else { 0 };
+    let p0 = at(bus, r_p()) & 0x7C;
+    return put(bus, r_p(), p0 | c_out | (if diff == 0 { 2 } else { 0 }) | (diff & 0x80));
+}
+
+fn cpu_branch(bus: Rows<Int>, pc_next: Int, rel: Int, cond: Bool) -> Int {
+    if !cond {
+        let _w = put(bus, r_pc(), pc_next & 0xFFFF);
+        return 2;
+    }
+    let off = if (rel & 0x80) != 0 { rel - 256 } else { rel };
+    let dst = (pc_next + off) & 0xFFFF;
+    let _w = put(bus, r_pc(), dst);
+    return if (dst & 0xFF00) != (pc_next & 0xFF00) { 4 } else { 3 };
+}

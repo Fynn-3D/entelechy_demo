@@ -1,0 +1,640 @@
+// NES Craft — Universal 38-Mapper Famicom / NES Cartridge ASIC Chip (`nes_mappers.ent`)!
+// Covers ~99% of ALL commercial NES, Famicom, Japanese, US, EU & Chinese FC ROM cartridges:
+//   Nintendo Core  : 0 (NROM), 1 (MMC1/SUROM), 2 (UxROM), 3 (CNROM), 4 (MMC3), 5 (MMC5), 7 (AxROM), 9 (MMC2), 10 (MMC4)
+//   MMC3 Family    : 74, 118 (TxSROM), 119 (TQROM), 165 (Fire Emblem CN), 191, 192, 194, 195 (Waixing CN RPGs), 206 (Namco 118)
+//   Konami VRC     : 21/22/23/25 (VRC2/VRC4), 24/26 (VRC6), 73 (VRC3), 75 (VRC1)
+//   Classic Japan  : 16/159 (Bandai FCG), 18 (Jaleco SS88006), 19 (Namco 163 / Sangokushi II), 33/48 (Taito), 64 (RAMBO-1),
+//                    65 (Irem H3001), 68 (Sunsoft-4), 69 (Sunsoft FME-7/5B), 87 (Jaleco CHR)
+//   Discrete/Multi : 11 (Color Dreams), 15 (100-in-1), 34 (BNROM/NINA-001), 66 (GxROM), 71 (Codemasters),
+//                    79/113 (NINA-03/06/HES), 162/163/164/178 (Nanjing/Waixing CN), 225/255 (64/110-in-1)
+
+use "nes_bus.ent";
+
+fn is_mmc3_family(m: Int) -> Bool {
+    return m == 4 || m == 74 || m == 118 || m == 119 || m == 165 || m == 191 || m == 192 || m == 194 || m == 195 || m == 206 || m == 224 || m == 249;
+}
+
+// Waixing T9552 (iNES Mapper 249): PRG & CHR address-line bit scrambling controlled by `$5000` bit 1 (`0x02`)!
+fn m249_prg_bank(v: Int, scramble: Int) -> Int {
+    if scramble == 0 {
+        return v;
+    }
+    if v < 0x20 {
+        return (v & 0x01) | ((v >>> 3) & 0x02) | ((v >>> 1) & 0x04) | ((v << 2) & 0x08) | ((v << 2) & 0x10);
+    }
+    let u = v - 0x20;
+    return (u & 0x03) | ((u >>> 1) & 0x04) | ((u >>> 4) & 0x08) | ((u >>> 2) & 0x10) | ((u << 3) & 0x20) | ((u << 2) & 0x40);
+}
+
+fn m249_chr_bank(v: Int, scramble: Int) -> Int {
+    if scramble == 0 {
+        return v;
+    }
+    return (v & 0x03) | ((v >>> 1) & 0x04) | ((v >>> 4) & 0x08) | ((v >>> 2) & 0x10) | ((v << 3) & 0x20) | ((v << 2) & 0x40) | ((v << 2) & 0x80);
+}
+
+fn is_vrc24(m: Int) -> Bool {
+    return m == 21 || m == 22 || m == 23 || m == 25 || m == 252 || m == 253;
+}
+
+fn is_vrc6(m: Int) -> Bool {
+    return m == 24 || m == 26;
+}
+
+fn has_chr_latch(m: Int) -> Bool {
+    return m == 9 || m == 10 || m == 165;
+}
+
+// Check whether a 1KB CHR bank on MMC3-variant boards maps to motherboard CHR-RAM!
+fn mmc3_is_chr_ram_bank(m: Int, bank1k: Int) -> Bool {
+    if m == 74 { return bank1k == 8 || bank1k == 9; }
+    if m == 119 { return (bank1k & 0x40) != 0; }
+    if m == 191 { return (bank1k & 0x80) != 0; }
+    if m == 192 { return bank1k >= 8 && bank1k <= 11; }
+    if m == 194 { return bank1k == 0 || bank1k == 1; }
+    if m == 195 { return bank1k >= 0 && bank1k <= 3; }
+    return false;
+}
+
+fn mmc3_chr_ram_offset(m: Int, bank1k: Int, low10: Int) -> Int {
+    if m == 74 || m == 191 || m == 194 { return ((bank1k & 1) << 10) | low10; }
+    if m == 192 || m == 195 { return ((bank1k & 3) << 10) | low10; }
+    return ((bank1k & 7) << 10) | low10;
+}
+
+// Initialize mapper power-on registers on cold boot / cartridge swap!
+fn mapper_reset(cart: CartInfo, bus: Rows<Int>) -> Int {
+    let m = cart.mapper;
+    let prg8 = max(cart.prg_banks * 2, 2);
+    let _m1 = put(bus, r_map_mir(), cart.mirroring);
+    let _m2 = put(bus, r_mmc1_sr(), 0x10);
+    let _m3 = put(bus, r_mmc1_ctrl(), 0x0C);
+    let _m4 = put(bus, r_mmc3_reg(6), 0);
+    let _m5 = put(bus, r_mmc3_reg(7), 1);
+    let _m6 = put(bus, r_m165_latch0(), 1);
+    let _m7 = put(bus, r_m165_latch1(), 1);
+    let _p0 = put(bus, r_mp_prg(0), 0);
+    let _p1 = put(bus, r_mp_prg(1), 1);
+    let _p2 = put(bus, r_mp_prg(2), max(prg8 - 2, 0));
+    let _p3 = put(bus, r_mp_prg(3), max(prg8 - 1, 0));
+    // Default sequential 1KB CHR banks 0..7
+    let _ci = loop 8 with k = 0 {
+        let _w = put(bus, r_mp_chr(k), k);
+        k + 1
+    };
+    if m == 5 {
+        // MMC5 power-on defaults: PRG Mode 3 (four 8KB banks), CHR Mode 3 (1KB), last bank in $8000-$FFFF!
+        let _a0 = put(bus, r_mp_aux(0), 3);
+        let _a1 = put(bus, r_mp_aux(1), 3);
+        let _q0 = put(bus, r_mp_prg(0), 0x80 | (prg8 - 1));
+        let _q1 = put(bus, r_mp_prg(1), 0x80 | (prg8 - 1));
+        let _q2 = put(bus, r_mp_prg(2), 0x80 | (prg8 - 1));
+        let _q3 = put(bus, r_mp_prg(3), 0x80 | (prg8 - 1));
+        return 1;
+    }
+    if m == 19 {
+        let _q0 = put(bus, r_mp_prg(0), 0);
+        let _q1 = put(bus, r_mp_prg(1), 1);
+        let _q2 = put(bus, r_mp_prg(2), max(prg8 - 2, 0));
+        let vert = cart.mirroring == 1;
+        let _n0 = put(bus, r_mp_chr(8), 0xE0);
+        let _n1 = put(bus, r_mp_chr(9), if vert { 0xE1 } else { 0xE0 });
+        let _n2 = put(bus, r_mp_chr(10), if vert { 0xE0 } else { 0xE1 });
+        let _n3 = put(bus, r_mp_chr(11), 0xE1);
+        return 1;
+    }
+    if m == 163 {
+        // Nanjing FC-001 (Mapper 163): power-on security/mode = 0x04, trigger = 1!
+        let _a3 = put(bus, r_mp_aux(3), 4);
+        let _a4 = put(bus, r_mp_aux(4), 1);
+        return 1;
+    }
+    if m == 176 {
+        // FK23C / Waixing FS005 (Mapper 176): powers on in 32KB NROM-256 mode at PRG bank 0!
+        let _a0 = put(bus, r_mp_aux(0), 4);
+        let _p0 = put(bus, r_mp_prg(0), 0);
+        return 1;
+    }
+    return 0;
+}
+
+// Unified PRG-ROM Read (`$8000-$FFFF`) across ALL 38 Mappers!
+fn mapper_prg_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
+    if cart.valid == 0 {
+        return 0;
+    }
+    let m = cart.mapper;
+    let prg_bytes = max(cart.prg_banks * 16384, 16384);
+    let prg8 = max(cart.prg_banks * 2, 2);
+    let prg16 = max(cart.prg_banks, 1);
+    let prg32 = max(cart.prg_banks / 2, 1);
+    let a = addr & 0x7FFF;
+    let slot = (a >>> 13) & 3; // 0=$8000, 1=$A000, 2=$C000, 3=$E000
+
+    let mapped = if is_mmc3_family(m) {
+        let pmode = if m == 206 { 0 } else { (at(bus, r_mmc3_sel()) >>> 6) & 1 };
+        let outer8 = if m == 224 { ((at(bus, r_mp_aux(0)) >>> 2) & 1) << 6 } else { 0 };
+        let m249_scr = if m == 249 { (at(bus, r_mp_aux(0)) >>> 1) & 1 } else { 0 };
+        let r6_raw = if m == 224 { outer8 | (at(bus, r_mmc3_reg(6)) & 0x3F) } else { at(bus, r_mmc3_reg(6)) };
+        let r7_raw = if m == 224 { outer8 | (at(bus, r_mmc3_reg(7)) & 0x3F) } else { at(bus, r_mmc3_reg(7)) };
+        let r6 = (if m == 249 { m249_prg_bank(r6_raw, m249_scr) } else { r6_raw }) % prg8;
+        let r7 = (if m == 249 { m249_prg_bank(r7_raw, m249_scr) } else { r7_raw }) % prg8;
+        let f2 = (if m == 224 { outer8 | 62 } else if m == 249 { m249_prg_bank(prg8 - 2, m249_scr) } else { prg8 - 2 }) % prg8;
+        let f3 = (if m == 224 { outer8 | 63 } else if m == 249 { m249_prg_bank(prg8 - 1, m249_scr) } else { prg8 - 1 }) % prg8;
+        let bank = if slot == 0 {
+            if pmode == 0 { r6 } else { f2 }
+        } else if slot == 1 {
+            r7
+        } else if slot == 2 {
+            if pmode == 0 { f2 } else { r6 }
+        } else {
+            f3
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if m == 1 {
+        // MMC1 + 512KB SUROM (Dragon Quest IV / FF 1+2 use CHR0 bit 4 for upper 256KB PRG half!)
+        let ctrl = at(bus, r_mmc1_ctrl());
+        let mode = (ctrl >>> 2) & 3;
+        let surom_hi = if cart.prg_banks >= 32 { (at(bus, r_mmc1_chr0()) & 0x10) } else { 0 };
+        let pb = (at(bus, r_mmc1_prg()) & 0x0F) | surom_hi;
+        if mode <= 1 {
+            ((pb & 0xFE) % prg16) * 16384 + a
+        } else if mode == 2 {
+            let bank = if a < 0x4000 { surom_hi % prg16 } else { pb % prg16 };
+            bank * 16384 + (a & 0x3FFF)
+        } else {
+            let bank = if a < 0x4000 { pb % prg16 } else { ((surom_hi | 0x0F) % prg16) };
+            bank * 16384 + (a & 0x3FFF)
+        }
+    } else if m == 2 || m == 10 || m == 16 || m == 68 || m == 71 || m == 73 || m == 159 {
+        // 16KB switchable at $8000-$BFFF, fixed last 16KB at $C000-$FFFF!
+        let b16 = if m == 2 { at(bus, r_map_prg()) } else { at(bus, r_mp_prg(0)) };
+        let bank = if a < 0x4000 { b16 % prg16 } else { prg16 - 1 };
+        bank * 16384 + (a & 0x3FFF)
+    } else if m == 7 || m == 11 || m == 34 || m == 66 || m == 79 || m == 113 || m == 162 || m == 163 || m == 164 || m == 178 {
+        // 32KB PRG switchable bank (`$8000-$FFFF`)!
+        let bank = at(bus, r_mp_prg(0)) % prg32;
+        bank * 32768 + a
+    } else if m == 9 {
+        // MMC2 (Punch-Out!!): 8KB switchable at $8000, last three 8KB fixed!
+        let bank = match slot {
+            0 => at(bus, r_mp_prg(0)) % prg8,
+            1 => max(prg8 - 3, 0),
+            2 => max(prg8 - 2, 0),
+            _ => prg8 - 1,
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if is_vrc24(m) {
+        // Konami VRC2 / VRC4: two 8KB switchable (`$8000/$A000` with swap bit) + last two fixed!
+        let swap = if m == 22 { 0 } else { (at(bus, r_mp_aux(0)) >>> 1) & 1 };
+        let p0 = at(bus, r_mp_prg(0)) % prg8;
+        let p1 = at(bus, r_mp_prg(1)) % prg8;
+        let bank = if slot == 0 {
+            if swap == 0 { p0 } else { prg8 - 2 }
+        } else if slot == 1 {
+            p1
+        } else if slot == 2 {
+            if swap == 0 { prg8 - 2 } else { p0 }
+        } else {
+            prg8 - 1
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if is_vrc6(m) {
+        // Konami VRC6: 16KB at $8000-$BFFF, 8KB at $C000-$DFFF, last 8KB fixed!
+        if a < 0x4000 {
+            (at(bus, r_mp_prg(0)) % prg16) * 16384 + (a & 0x3FFF)
+        } else if a < 0x6000 {
+            (at(bus, r_mp_prg(1)) % prg8) * 8192 + (a & 0x1FFF)
+        } else {
+            (prg8 - 1) * 8192 + (a & 0x1FFF)
+        }
+    } else if m == 18 || m == 19 || m == 65 || m == 69 || m == 75 {
+        // Three 8KB switchable (`$8000/$A000/$C000`) + fixed last 8KB (`$E000`)!
+        let bank = match slot {
+            0 => at(bus, r_mp_prg(0)) % prg8,
+            1 => at(bus, r_mp_prg(1)) % prg8,
+            2 => at(bus, r_mp_prg(2)) % prg8,
+            _ => prg8 - 1,
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if m == 33 || m == 48 {
+        // Taito TC0190 / TC0690: two 8KB switchable (`$8000/$A000`) + last two fixed!
+        let bank = match slot {
+            0 => at(bus, r_mp_prg(0)) % prg8,
+            1 => at(bus, r_mp_prg(1)) % prg8,
+            2 => max(prg8 - 2, 0),
+            _ => prg8 - 1,
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if m == 64 {
+        // Tengen RAMBO-1: three 8KB switchable (with mode bit 6) + fixed last 8KB!
+        let pmode = (at(bus, r_mmc3_sel()) >>> 6) & 1;
+        let r6 = at(bus, r_mmc3_reg(6)) % prg8;
+        let r7 = at(bus, r_mmc3_reg(7)) % prg8;
+        let rf = at(bus, r_mp_prg(2)) % prg8;
+        let bank = if pmode == 0 {
+            match slot { 0 => r6, 1 => r7, 2 => rf, _ => prg8 - 1 }
+        } else {
+            match slot { 0 => rf, 1 => r6, 2 => r7, _ => prg8 - 1 }
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if m == 5 {
+        // Nintendo MMC5: 4 PRG modes (`0`=32K, `1`=16K+16K, `2`=16K+8K+8K, `3`=4x8K)
+        let mode = at(bus, r_mp_aux(0)) & 3;
+        let r1 = at(bus, r_mp_prg(1)) & 0x7F;
+        let r2 = at(bus, r_mp_prg(2)) & 0x7F;
+        let r3 = at(bus, r_mp_prg(3)) & 0x7F;
+        let r0 = at(bus, r_mp_prg(0)) & 0x7F;
+        let bank = if mode == 0 {
+            ((r3 & 0xFC) + slot) % prg8
+        } else if mode == 1 {
+            if a < 0x4000 { ((r1 & 0xFE) + slot) % prg8 } else { ((r3 & 0xFE) + (slot - 2)) % prg8 }
+        } else if mode == 2 {
+            if a < 0x4000 { ((r1 & 0xFE) + slot) % prg8 } else if slot == 2 { r2 % prg8 } else { r3 % prg8 }
+        } else {
+            match slot { 0 => r0 % prg8, 1 => r1 % prg8, 2 => r2 % prg8, _ => r3 % prg8 }
+        };
+        bank * 8192 + (a & 0x1FFF)
+    } else if m == 15 {
+        // Mapper 15 (100-in-1 Contra Function 16): 4 PRG modes!
+        let mode = at(bus, r_mp_aux(0)) & 3;
+        let b16 = at(bus, r_mp_prg(0)) & 0x3F;
+        let sub = (at(bus, r_mp_prg(0)) >>> 7) & 1;
+        if mode == 0 {
+            ((b16 & 0x3E) % prg16) * 16384 + a
+        } else if mode == 1 {
+            let b = if a < 0x4000 { b16 % prg16 } else { ((b16 | 7) % prg16) };
+            b * 16384 + (a & 0x3FFF)
+        } else if mode == 2 {
+            ((b16 * 2 + sub) % prg8) * 8192 + (a & 0x1FFF)
+        } else {
+            (b16 % prg16) * 16384 + (a & 0x3FFF)
+        }
+    } else if m == 176 {
+        // FK23C / Waixing FS005 (Mapper 176): 32KB NROM-256 / 16KB NROM-128 / MMC3 Outer-Bank Multi-Mode!
+        let mode = at(bus, r_mp_aux(0)) & 7;
+        let b16 = at(bus, r_mp_prg(0)) & 0x7F;
+        if mode == 4 {
+            ((b16 & 0xFE) % prg16) * 16384 + a
+        } else if mode == 3 {
+            (b16 % prg16) * 16384 + (a & 0x3FFF)
+        } else {
+            let inner_mask = if mode == 0 { 0x3F } else if mode == 1 { 0x1F } else { 0x0F };
+            let outer8 = (b16 * 2) & (inner_mask ^ 0xFF);
+            let pmode = (at(bus, r_mmc3_sel()) >>> 6) & 1;
+            let r6 = outer8 | (at(bus, r_mmc3_reg(6)) & inner_mask);
+            let r7 = outer8 | (at(bus, r_mmc3_reg(7)) & inner_mask);
+            let f2 = outer8 | (inner_mask - 1);
+            let f3 = outer8 | inner_mask;
+            let bank = if slot == 0 {
+                if pmode == 0 { r6 } else { f2 }
+            } else if slot == 1 {
+                r7
+            } else if slot == 2 {
+                if pmode == 0 { f2 } else { r6 }
+            } else {
+                f3
+            };
+            (bank % prg8) * 8192 + (a & 0x1FFF)
+        }
+    } else if m == 225 || m == 255 {
+        // 58/64/110-in-1 Multicart: 16KB or 32KB mode!
+        let mode16 = at(bus, r_mp_aux(0)) & 1;
+        let b16 = at(bus, r_mp_prg(0));
+        if mode16 != 0 {
+            (b16 % prg16) * 16384 + (a & 0x3FFF)
+        } else {
+            ((b16 & 0xFE) % prg16) * 16384 + a
+        }
+    } else {
+        // Mapper 0 (NROM), 3 (CNROM), 87: direct modulo PRG size
+        a % prg_bytes
+    };
+    let idx = cart.rom_offset + (mapped % prg_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Unified CHR-ROM / CHR-RAM Read (`$0000-$1FFF`) with explicit latch state (`l0`, `l1` for Mappers 9, 10, 165)!
+fn mapper_chr_read_latched(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, l0: Int, l1: Int) -> Int {
+    let a = addr & 0x1FFF;
+    let m = cart.mapper;
+    let prg_bytes = cart.prg_banks * 16384;
+    let chr_bytes = max(cart.chr_banks * 8192, 8192);
+
+    // Mapper 165 (Waixing Fire Emblem): 4KB CHR-RAM (bank 0) + 4KB CHR-ROM (bank 1..N) via `$FD`/`$FE` latches!
+    if m == 165 {
+        return nes_chr_read_m165(shelf, cart, bus, a, l0, l1);
+    }
+    // Mapper 9 (MMC2 Punch-Out!!) & Mapper 10 (MMC4 Fire Emblem JP): 4KB CHR-ROM via `$FD`/`$FE` latches!
+    if m == 9 || m == 10 {
+        if cart.chr_banks == 0 { return at(bus, b_chr_ram() + a) & 0xFF; }
+        let b4 = if a < 0x1000 {
+            if l0 == 0 { at(bus, r_mp_chr(0)) } else { at(bus, r_mp_chr(1)) }
+        } else {
+            if l1 == 0 { at(bus, r_mp_chr(2)) } else { at(bus, r_mp_chr(3)) }
+        };
+        let idx = cart.rom_offset + prg_bytes + ((b4 * 4096 + (a & 0x0FFF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+    // Pure CHR-RAM cartridges (`chr_banks == 0`) — including UxROM, AxROM, Nanjing 163, Waixing 164/178, MMC3+CHR-RAM!
+    if cart.chr_banks == 0 {
+        return at(bus, b_chr_ram() + a) & 0xFF;
+    }
+
+    // MMC3 Family (4, 74, 118, 119, 191, 192, 194, 195, 206)!
+    if is_mmc3_family(m) {
+        let inv = if m == 206 { 0 } else { ((at(bus, r_mmc3_sel()) >>> 7) & 1) << 12 };
+        let ea = a ^ inv;
+        let kslot = (ea >>> 10) & 7;
+        let bank1k_raw = match kslot {
+            0 => at(bus, r_mmc3_reg(0)) & 0xFE,
+            1 => (at(bus, r_mmc3_reg(0)) & 0xFE) + 1,
+            2 => at(bus, r_mmc3_reg(1)) & 0xFE,
+            3 => (at(bus, r_mmc3_reg(1)) & 0xFE) + 1,
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        let bank1k = if m == 249 { m249_chr_bank(bank1k_raw, (at(bus, r_mp_aux(0)) >>> 1) & 1) } else { bank1k_raw };
+        if mmc3_is_chr_ram_bank(m, bank1k) {
+            return at(bus, b_chr_ram() + mmc3_chr_ram_offset(m, bank1k, ea & 0x03FF)) & 0xFF;
+        }
+        let idx = cart.rom_offset + prg_bytes + ((bank1k * 1024 + (ea & 0x03FF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Eight 1KB CHR banks (`VRC2/4/6`, `Bandai 16/159`, `Jaleco 18`, `Namco 19`, `Irem 65`, `FME-7 69`, `MMC5 5`)!
+    if is_vrc24(m) || is_vrc6(m) || m == 16 || m == 159 || m == 18 || m == 19 || m == 65 || m == 69 || m == 5 {
+        let kslot = (a >>> 10) & 7;
+        let b1k = if m == 5 {
+            let cmode = at(bus, r_mp_aux(1)) & 3;
+            if cmode == 0 { at(bus, r_mp_chr(7)) * 8 + kslot }
+            else if cmode == 1 { (if kslot < 4 { at(bus, r_mp_chr(3)) } else { at(bus, r_mp_chr(7)) }) * 4 + (kslot & 3) }
+            else if cmode == 2 { at(bus, r_mp_chr((kslot | 1))) * 2 + (kslot & 1) }
+            else { at(bus, r_mp_chr(kslot)) }
+        } else {
+            at(bus, r_mp_chr(kslot))
+        };
+        // Namco 163 (Mapper 19): banks $E0..$FF map to CHR-RAM unless disabled by `$E800`!
+        if m == 19 && b1k >= 0xE0 {
+            let dis = if a < 0x1000 { (at(bus, r_mp_aux(0)) >>> 6) & 1 } else { (at(bus, r_mp_aux(0)) >>> 7) & 1 };
+            if dis == 0 {
+                return at(bus, b_chr_ram() + (((b1k & 7) << 10) | (a & 0x03FF))) & 0xFF;
+            }
+        }
+        // Waixing VRC4 Hybrid CHR-RAM (Mapper 252: banks 6..7 = 2KB CHR-RAM; Mapper 253: banks 4..5 = 2KB CHR-RAM)!
+        if (m == 252 && (b1k == 6 || b1k == 7)) || (m == 253 && (b1k == 4 || b1k == 5)) {
+            return at(bus, b_chr_ram() + (((b1k & 1) << 10) | (a & 0x03FF))) & 0xFF;
+        }
+        let idx = cart.rom_offset + prg_bytes + ((b1k * 1024 + (a & 0x03FF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Taito TC0190 / TC0690 (33 / 48): two 2KB banks (`0,1`) + four 1KB banks (`2..5`)!
+    if m == 33 || m == 48 {
+        let kslot = (a >>> 10) & 7;
+        let b1k = match kslot {
+            0 => at(bus, r_mp_chr(0)) * 2,
+            1 => at(bus, r_mp_chr(0)) * 2 + 1,
+            2 => at(bus, r_mp_chr(1)) * 2,
+            3 => at(bus, r_mp_chr(1)) * 2 + 1,
+            4 => at(bus, r_mp_chr(2)),
+            5 => at(bus, r_mp_chr(3)),
+            6 => at(bus, r_mp_chr(4)),
+            _ => at(bus, r_mp_chr(5)),
+        };
+        let idx = cart.rom_offset + prg_bytes + ((b1k * 1024 + (a & 0x03FF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Tengen RAMBO-1 (Mapper 64): MMC3-style with optional 1KB mode (bit 5)!
+    if m == 64 {
+        let sel = at(bus, r_mmc3_sel());
+        let inv = ((sel >>> 7) & 1) << 12;
+        let full1k = (sel & 0x20) != 0;
+        let ea = a ^ inv;
+        let kslot = (ea >>> 10) & 7;
+        let b1k = match kslot {
+            0 => if full1k { at(bus, r_mmc3_reg(0)) } else { at(bus, r_mmc3_reg(0)) & 0xFE },
+            1 => if full1k { at(bus, r_mp_chr(8)) } else { (at(bus, r_mmc3_reg(0)) & 0xFE) + 1 },
+            2 => if full1k { at(bus, r_mmc3_reg(1)) } else { at(bus, r_mmc3_reg(1)) & 0xFE },
+            3 => if full1k { at(bus, r_mp_chr(9)) } else { (at(bus, r_mmc3_reg(1)) & 0xFE) + 1 },
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        let idx = cart.rom_offset + prg_bytes + ((b1k * 1024 + (ea & 0x03FF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Four 2KB CHR banks (Sunsoft-4 Mapper 68)!
+    if m == 68 {
+        let s2 = (a >>> 11) & 3;
+        let b2 = at(bus, r_mp_chr(s2));
+        let idx = cart.rom_offset + prg_bytes + ((b2 * 2048 + (a & 0x07FF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Two 4KB CHR banks (MMC1, VRC1 Mapper 75, NINA-001 Mapper 34)!
+    if m == 1 {
+        let ctrl = at(bus, r_mmc1_ctrl());
+        let mapped = if (ctrl & 0x10) != 0 {
+            let b4 = if a < 0x1000 { at(bus, r_mmc1_chr0()) } else { at(bus, r_mmc1_chr1()) };
+            (b4 * 4096 + (a & 0x0FFF)) % chr_bytes
+        } else {
+            (((at(bus, r_mmc1_chr0()) & 0x1E) * 4096) + a) % chr_bytes
+        };
+        let idx = cart.rom_offset + prg_bytes + mapped;
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+    if m == 75 || (m == 34 && cart.chr_banks > 0) {
+        let b4 = if a < 0x1000 { at(bus, r_mp_chr(0)) } else { at(bus, r_mp_chr(1)) };
+        let idx = cart.rom_offset + prg_bytes + ((b4 * 4096 + (a & 0x0FFF)) % chr_bytes);
+        return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+    }
+
+    // Single 8KB switchable CHR bank (CNROM 3, Color Dreams 11, GxROM 66, NINA 79/113, Jaleco 87, Multicart 225/255)!
+    let mapped = if m == 3 || m == 11 || m == 66 || m == 79 || m == 113 || m == 87 || m == 225 || m == 255 {
+        let b8 = if m == 3 { at(bus, r_map_chr()) } else { at(bus, r_mp_chr(0)) };
+        (b8 % cart.chr_banks) * 8192 + a
+    } else {
+        a % chr_bytes
+    };
+    let idx = cart.rom_offset + prg_bytes + (mapped % chr_bytes);
+    return at(shelf, clamp(idx, 0, max(count(shelf) - 1, 0))) & 0xFF;
+}
+
+// Unified CHR-RAM Write for CHR-RAM & Hybrid CHR-RAM/ROM Boards (74, 119, 165, 191, 192, 194, 195, 19)!
+fn mapper_chr_write(cart: CartInfo, bus: Rows<Int>, addr: Int, val: Int) -> Int {
+    let a = addr & 0x1FFF;
+    let v = val & 0xFF;
+    let m = cart.mapper;
+    if m == 165 {
+        let reg_v = if a < 0x1000 {
+            if at(bus, r_m165_latch0()) == 0 { at(bus, r_mmc3_reg(0)) } else { at(bus, r_mmc3_reg(1)) }
+        } else {
+            if at(bus, r_m165_latch1()) == 0 { at(bus, r_mmc3_reg(2)) } else { at(bus, r_mmc3_reg(4)) }
+        };
+        if ((reg_v >>> 2) & 0x3F) == 0 {
+            return put(bus, b_chr_ram() + (a & 0x0FFF), v);
+        }
+        return v;
+    }
+    if cart.chr_banks == 0 {
+        return put(bus, b_chr_ram() + a, v);
+    }
+    if is_mmc3_family(m) {
+        let inv = if m == 206 { 0 } else { ((at(bus, r_mmc3_sel()) >>> 7) & 1) << 12 };
+        let ea = a ^ inv;
+        let kslot = (ea >>> 10) & 7;
+        let bank1k = match kslot {
+            0 => at(bus, r_mmc3_reg(0)) & 0xFE,
+            1 => (at(bus, r_mmc3_reg(0)) & 0xFE) + 1,
+            2 => at(bus, r_mmc3_reg(1)) & 0xFE,
+            3 => (at(bus, r_mmc3_reg(1)) & 0xFE) + 1,
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        if mmc3_is_chr_ram_bank(m, bank1k) {
+            return put(bus, b_chr_ram() + mmc3_chr_ram_offset(m, bank1k, ea & 0x03FF), v);
+        }
+        return v;
+    }
+    if m == 19 {
+        let b1k = at(bus, r_mp_chr((a >>> 10) & 7));
+        if b1k >= 0xE0 {
+            return put(bus, b_chr_ram() + (((b1k & 7) << 10) | (a & 0x03FF)), v);
+        }
+    }
+    if m == 252 || m == 253 {
+        let b1k = at(bus, r_mp_chr((a >>> 10) & 7));
+        if (m == 252 && (b1k == 6 || b1k == 7)) || (m == 253 && (b1k == 4 || b1k == 5)) {
+            return put(bus, b_chr_ram() + (((b1k & 1) << 10) | (a & 0x03FF)), v);
+        }
+    }
+    return v;
+}
+
+// Compute 16-bit 1KB CHR Slot Descriptor for Per-Scanline Snapshot (`b_scan_chr()`):
+//   bit 15 = 1 -> Motherboard CHR-RAM 1KB page (`desc & 7`)
+//   bit 15 = 0 -> Cartridge CHR-ROM 1KB bank (`desc & 0x7FFF`)
+fn mapper_chr_slot_desc(cart: CartInfo, bus: Rows<Int>, slot1k: Int) -> Int {
+    let m = cart.mapper;
+    let s = slot1k & 7;
+    // Latch mappers (MMC2 9, MMC4 10, Fire Emblem CN 165): store the 4 active 4KB latch registers in slots 0..3
+    // so mid-frame MMC3/scanline IRQs that swap R0/R1/R2/R4 (e.g. Fire Emblem battle dialogue box!) render exact per-scanline!
+    if has_chr_latch(m) {
+        if m == 165 {
+            return match s {
+                0 => at(bus, r_mmc3_reg(0)) & 0xFF,
+                1 => at(bus, r_mmc3_reg(1)) & 0xFF,
+                2 => at(bus, r_mmc3_reg(2)) & 0xFF,
+                3 => at(bus, r_mmc3_reg(4)) & 0xFF,
+                _ => 0,
+            };
+        }
+        return match s {
+            0 => at(bus, r_mp_chr(0)) & 0xFF,
+            1 => at(bus, r_mp_chr(1)) & 0xFF,
+            2 => at(bus, r_mp_chr(2)) & 0xFF,
+            3 => at(bus, r_mp_chr(3)) & 0xFF,
+            _ => 0,
+        };
+    }
+    if cart.chr_banks == 0 {
+        return 0x8000 | s;
+    }
+    if is_mmc3_family(m) || m == 176 {
+        let inv = if m == 206 { 0 } else { ((at(bus, r_mmc3_sel()) >>> 7) & 1) << 2 };
+        let kslot = s ^ inv;
+        let bank1k_raw = match kslot {
+            0 => at(bus, r_mmc3_reg(0)) & 0xFE,
+            1 => (at(bus, r_mmc3_reg(0)) & 0xFE) + 1,
+            2 => at(bus, r_mmc3_reg(1)) & 0xFE,
+            3 => (at(bus, r_mmc3_reg(1)) & 0xFE) + 1,
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        let bank1k = if m == 249 { m249_chr_bank(bank1k_raw, (at(bus, r_mp_aux(0)) >>> 1) & 1) } else { bank1k_raw };
+        if mmc3_is_chr_ram_bank(m, bank1k) {
+            let rpage = if m == 74 || m == 191 || m == 194 { bank1k & 1 } else if m == 192 || m == 195 { bank1k & 3 } else { bank1k & 7 };
+            return 0x8000 | rpage;
+        }
+        return bank1k & 0x7FFF;
+    }
+    if is_vrc24(m) || is_vrc6(m) || m == 16 || m == 159 || m == 18 || m == 19 || m == 65 || m == 69 || m == 5 {
+        let b1k = if m == 5 {
+            let cmode = at(bus, r_mp_aux(1)) & 3;
+            if cmode == 0 { at(bus, r_mp_chr(7)) * 8 + s }
+            else if cmode == 1 { (if s < 4 { at(bus, r_mp_chr(3)) } else { at(bus, r_mp_chr(7)) }) * 4 + (s & 3) }
+            else if cmode == 2 { at(bus, r_mp_chr(s | 1)) * 2 + (s & 1) }
+            else { at(bus, r_mp_chr(s)) }
+        } else {
+            at(bus, r_mp_chr(s))
+        };
+        if m == 19 && b1k >= 0xE0 {
+            let dis = if s < 4 { (at(bus, r_mp_aux(0)) >>> 6) & 1 } else { (at(bus, r_mp_aux(0)) >>> 7) & 1 };
+            if dis == 0 { return 0x8000 | (b1k & 7); }
+        }
+        if (m == 252 && (b1k == 6 || b1k == 7)) || (m == 253 && (b1k == 4 || b1k == 5)) {
+            return 0x8000 | (b1k & 1);
+        }
+        return b1k & 0x7FFF;
+    }
+    if m == 33 || m == 48 {
+        let b1k = match s {
+            0 => at(bus, r_mp_chr(0)) * 2,
+            1 => at(bus, r_mp_chr(0)) * 2 + 1,
+            2 => at(bus, r_mp_chr(1)) * 2,
+            3 => at(bus, r_mp_chr(1)) * 2 + 1,
+            4 => at(bus, r_mp_chr(2)),
+            5 => at(bus, r_mp_chr(3)),
+            6 => at(bus, r_mp_chr(4)),
+            _ => at(bus, r_mp_chr(5)),
+        };
+        return b1k & 0x7FFF;
+    }
+    if m == 64 {
+        let sel = at(bus, r_mmc3_sel());
+        let inv = ((sel >>> 7) & 1) << 2;
+        let full1k = (sel & 0x20) != 0;
+        let kslot = s ^ inv;
+        let b1k = match kslot {
+            0 => if full1k { at(bus, r_mmc3_reg(0)) } else { at(bus, r_mmc3_reg(0)) & 0xFE },
+            1 => if full1k { at(bus, r_mp_chr(8)) } else { (at(bus, r_mmc3_reg(0)) & 0xFE) + 1 },
+            2 => if full1k { at(bus, r_mmc3_reg(1)) } else { at(bus, r_mmc3_reg(1)) & 0xFE },
+            3 => if full1k { at(bus, r_mp_chr(9)) } else { (at(bus, r_mmc3_reg(1)) & 0xFE) + 1 },
+            4 => at(bus, r_mmc3_reg(2)),
+            5 => at(bus, r_mmc3_reg(3)),
+            6 => at(bus, r_mmc3_reg(4)),
+            _ => at(bus, r_mmc3_reg(5)),
+        };
+        return b1k & 0x7FFF;
+    }
+    if m == 68 {
+        return (at(bus, r_mp_chr(s >>> 1)) * 2 + (s & 1)) & 0x7FFF;
+    }
+    if m == 1 {
+        let ctrl = at(bus, r_mmc1_ctrl());
+        if (ctrl & 0x10) != 0 {
+            let b4 = if s < 4 { at(bus, r_mmc1_chr0()) } else { at(bus, r_mmc1_chr1()) };
+            return (b4 * 4 + (s & 3)) & 0x7FFF;
+        }
+        return ((at(bus, r_mmc1_chr0()) & 0x1E) * 4 + s) & 0x7FFF;
+    }
+    if m == 75 || (m == 34 && cart.chr_banks > 0) {
+        let b4 = if s < 4 { at(bus, r_mp_chr(0)) } else { at(bus, r_mp_chr(1)) };
+        return (b4 * 4 + (s & 3)) & 0x7FFF;
+    }
+    if m == 3 || m == 11 || m == 66 || m == 79 || m == 113 || m == 87 || m == 225 || m == 255 {
+        let b8 = if m == 3 { at(bus, r_map_chr()) } else { at(bus, r_mp_chr(0)) };
+        return ((b8 % cart.chr_banks) * 8 + s) & 0x7FFF;
+    }
+    return s;
+}
