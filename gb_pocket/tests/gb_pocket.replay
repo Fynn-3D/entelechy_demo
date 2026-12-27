@@ -1,0 +1,85 @@
+scene ../scene.esn
+
+# 1. Boot the 64 KB MBC3+RTC+Battery SM83 GBC ROM and run 6 frames
+frame 0.0 to 0.08 every 0.016
+save render.result 01_hd2d_boot.png
+
+# Verify SM83 CPU game loop (V_FRAME at $C101 >= 3, V_HX at $C105 = 80)
+expect machine.mem[16641] >= 3
+expect machine.mem[16645] = 80
+# Verify MBC3 ROM Bank 2 switching ($C135 = 0x5A = 90)
+expect machine.mem[16693] = 90
+# Verify real Hardware STAT LYC=8 raster-split ISR fired every frame ($C137 >= 3)
+expect machine.mem[16695] >= 3
+# Verify Cartridge Header Signature ('P'=80, 'O'=79) loaded into S_SIG0..1 ($C33A..$C33B)
+expect machine.mem[49978] = 80
+expect machine.mem[49979] = 79
+
+# 2. Walk Up 10 frames, then Right 8 frames (clear line of fire!)
+key 38 down
+frame 0.096 to 0.240 every 0.016
+key 38 up
+key 39 down
+frame 0.256 to 0.368 every 0.016
+key 39 up
+
+# 3. Press A (Z=90: Sword Slash) & B (X=88: Fireball) -> sprites + Volumetric GI + APU SFX!
+key 90 down
+key 88 down
+frame 0.384
+key 90 up
+key 88 up
+frame 0.400 to 0.448 every 0.016
+save render.result 02_hd2d_volumetric.png
+
+# Verify Hero moved right (V_HX > 85) and Fireball is flying in mid-air (V_FBX > 90)
+expect machine.mem[16645] > 85
+expect machine.mem[16651] > 90
+
+# 4. Hold E (69) for 2X Fast-Forward (6 frames -> +12 hardware frames, V_FRAME >= 40!)
+key 69 down
+frame 0.464 to 0.544 every 0.016
+save render.result 05_fast_forward.png
+expect machine.mem[16641] >= 40
+expect machine.mem[49976] = 1
+key 69 up
+
+# 5. Hold Q (81) for Real-Time Hardware Rewind (4 frames -> time reverses, V_FRAME <= 26!)
+key 81 down
+frame 0.560 to 0.608 every 0.016
+save render.result 06_rewind_vhs.png
+expect machine.mem[16641] <= 26
+expect machine.mem[49975] = 1
+key 81 up
+
+# 6. Walk right & up, then right onto Golden Gem (128,56) -> triggers Battery SRAM write + Emerald LED!
+key 39 down
+frame 0.624 to 1.088 every 0.016
+key 39 up
+key 38 down
+frame 1.104 to 1.440 every 0.016
+key 38 up
+key 39 down
+frame 1.456 to 1.664 every 0.016
+key 39 up
+save render.result 07_sram_saved.png
+# Verify Battery SRAM Bank 0 magic 'P' (80) & 'D' (68) + score >= 1 persisted at $C400..$C404!
+expect machine.mem[50176] = 80
+expect machine.mem[50177] = 68
+expect machine.mem[50180] >= 1
+
+# 7. Press P (80) -> Hot-swap to Mode 1: Authentic GBC TFT LCD!
+key 80 down
+frame 1.680
+key 80 up
+frame 1.696
+save render.result 03_gbc_lcd.png
+expect machine.mem[49945] = 1
+
+# 8. Press P (80) -> Hot-swap to Mode 2: 1989 Classic DMG Olive-Green LCD!
+key 80 down
+frame 1.712
+key 80 up
+frame 1.728
+save render.result 04_dmg_1989.png
+expect machine.mem[49945] = 2

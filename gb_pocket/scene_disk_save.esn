@@ -1,0 +1,74 @@
+// Entelechy Pocket · GBC — Desktop / Native Player Entry with Persistent Disk Battery SRAM
+// Usage: entelechy-player scene_disk_save.esn --allow file.write=saves
+// Automatically saves & restores 32 KB Battery SRAM + MBC3 RTC to `saves/pocket.sav`!
+
+use "kernels/";
+
+input rom: Rows<Int as u8> = bytes "cart.gbc";
+input saved_sram: Rows<Int as u8> = bytes "saves/pocket.sav" else init_sram.result;
+
+node lines: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 308;
+    compute { return element(); }
+}
+
+node init_sram: gb.init_sram@1 { domain = 32784; }
+
+node init_mem: gb.init_mem@1 {
+    domain = 83968;
+    rom <- rom;
+    saved_sram <- saved_sram;
+}
+
+node init_fb: gb.init_fb@1 { domain = 23040; }
+node init_rewind: gb.init_rewind@1 { domain = 3010560; }
+
+node machine: gb.machine@1 {
+    lines <- lines.result;
+    rom <- rom;
+    mem <~ machine.mem from init_mem.result;
+    fb <~ machine.fb from init_fb.result;
+    rewind <~ machine.rewind from init_rewind.result;
+}
+
+node sram_view: gb.extract_sram@1 {
+    domain = 32784;
+    mem <- machine.mem;
+}
+
+node rc_emit: gb.rc_emit@1 {
+    domain = vec2(40, 36);
+    fb <- machine.fb;
+}
+
+node rc_gi: gb.rc_gi@1 {
+    domain = vec2(40, 36);
+    emit <- rc_emit.result;
+}
+
+node render: gb.render@1 {
+    domain = vec2(320, 224);
+    fb <- machine.fb;
+    gi <- rc_gi.result;
+    mem <- machine.mem;
+}
+
+node init_apu: gb.init_apu@1 { domain = 4; }
+
+node apu_state: gb.sys_apu_state@1 {
+    domain = 4;
+    prev_apu <~ apu_state.result from init_apu.result;
+    mem <- machine.mem;
+}
+
+node apu_mix: gb.apu_mix@1 {
+    domain = 800;
+    apu <- apu_state.result;
+    mem <- machine.mem;
+}
+
+output result <- render.result;
+output sound <- apu_mix.result to sound;
+output sram_save <- sram_view.result to bytes "saves/pocket.sav";

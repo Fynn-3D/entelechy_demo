@@ -1,0 +1,261 @@
+// ============================================================================
+// Entelechy Pocket · GBC — Commercial-Grade Scanline DMG + GBC PPU
+//   - Hardware Window Internal Line Counter (`S_WIN_LINE`)
+//   - Authentic 10-Sprite-Per-Scanline OAM Scan Limit
+//   - Exact DMG X-Coordinate Priority vs CGB OAM-Index Priority
+//   - Semantic Layer Tags for GPU HD-2D Volumetric GI & Tilt-Shift DoF
+// ============================================================================
+// Renders 1 hardware scanline (160 pixels) into `memory fb: Rows<Int>`:
+//   Bits  0..14 : Authentic 15-bit RGB555 hardware color
+//   Bits 15..17 : Semantic layer tag for HD-2D GI renderer:
+//                 0 = BG floor, 1 = BG structure/wall, 2 = Window/HUD,
+//                 3 = OBJ sprite, 4 = Emissive light source
+//   Bits 18..19 : Raw 2-bit DMG shade (0..3) for 1989 Classic Olive LCD mode
+//   Bit  20     : BG raw color index != 0 (used internally for OBJ-behind-BG priority)
+//   Bit  21     : CGB BG master priority bit
+//   Bits 22..29 : Scratch DMG sprite X priority during scanline OAM pass
+
+use "bus.ent";
+
+fn dmg_rgb555(shade: Int) -> Int {
+    // Rich warm-neutral DMG/Pocket palette (for GBC/HD-2D display of classic DMG carts)
+    if shade == 0 { return (29) | (30 << 5) | (24 << 10); }
+    if shade == 1 { return (19) | (21 << 5) | (15 << 10); }
+    if shade == 2 { return (9)  | (11 << 5) | (9 << 10);  }
+    return (3) | (4 << 5) | (5 << 10);
+}
+
+fn read_cram15(mem: Rows<Int as u8>, base: Int, pal: Int, col: Int) -> Int {
+    let off = base + (pal & 7) * 8 + (col & 3) * 2;
+    let lo = at(mem, off) & 0xFF;
+    let hi = at(mem, off + 1) & 0xFF;
+    return (lo | (hi << 8)) & 0x7FFF;
+}
+
+fn luma_shade_from_rgb555(rgb: Int) -> Int {
+    let r = rgb & 31;
+    let g = (rgb >>> 5) & 31;
+    let b = (rgb >>> 10) & 31;
+    let y = r * 3 + g * 6 + b;
+    if y >= 220 { return 0; }
+    if y >= 145 { return 1; }
+    if y >= 75  { return 2; }
+    return 3;
+}
+
+fn is_emissive_rgb555(rgb: Int) -> Bool {
+    let r = rgb & 31;
+    let g = (rgb >>> 5) & 31;
+    let b = (rgb >>> 10) & 31;
+    // Detect flames, fireballs, magic bolts, cyan energy, and white-hot cores across ANY GBC cart
+    let warm_fire = r >= 30 && g >= 15 && b <= 18;
+    let hot_core  = r >= 30 && g >= 28 && b >= 14;
+    let cyan_glow = b >= 27 && g >= 23 && r <= 14;
+    return warm_fire || hot_core || cyan_glow;
+}
+
+fn render_scanline(mem: Rows<Int as u8>, fb: Rows<Int>, ly: Int) -> Int {
+    if ly < 0 || ly >= 144 { return 0; }
+    let lcdc = at(mem, io_addr(0x40));
+    let row_base = ly * 160;
+
+    // LCD disabled -> clean blank screen
+    if (lcdc & 0x80) == 0 {
+        let blank = dmg_rgb555(0) | (0 << 15);
+        let _ = loop 160 with x = 0 {
+            put(fb, row_base + x, blank);
+            x + 1
+        };
+        return 0;
+    }
+
+    let is_cgb = at(mem, S_CGB()) != 0;
+    let scy = at(mem, io_addr(0x42));
+    let scx = at(mem, io_addr(0x43));
+    let wy  = at(mem, io_addr(0x4A));
+    let wx  = at(mem, io_addr(0x4B)) - 7;
+    let bgp = at(mem, io_addr(0x47));
+    let win_en = (lcdc & 0x20) != 0 && ly >= wy && wx < 160;
+    let win_line = at(mem, S_WIN_LINE());
+    let bg_en = is_cgb || ((lcdc & 0x01) != 0);
+    let unsigned_tiles = (lcdc & 0x10) != 0;
+    let bg_map_base = if (lcdc & 0x08) != 0 { 0x1C00 } else { 0x1800 };
+    let win_map_base = if (lcdc & 0x40) != 0 { 0x1C00 } else { 0x1800 };
+
+    // 1. Background & Window pass (160 pixels)
+    let _ = loop 160 with x = 0 {
+        if !bg_en {
+            put(fb, row_base + x, dmg_rgb555(0) | (0xFF << 22));
+            x + 1
+        } else {
+            let in_win = win_en && x >= wx;
+            let map_base = if in_win { win_map_base } else { bg_map_base };
+            let mx = if in_win { (x - wx) & 0xFF } else { (x + scx) & 0xFF };
+            let my = if in_win { win_line & 0xFF } else { (ly + scy) & 0xFF };
+            let tx = mx >>> 3;
+            let ty = my >>> 3;
+            let map_off = map_base + ty * 32 + tx;
+            let tile_id = at(mem, map_off) & 0xFF;
+            let attr = if is_cgb { at(mem, 0x2000 + map_off) & 0xFF } else { 0 };
+            let tile_vbk = if is_cgb { (attr >>> 3) & 1 } else { 0 };
+            let xflip = is_cgb && ((attr & 0x20) != 0);
+            let yflip = is_cgb && ((attr & 0x40) != 0);
+            let bg_prio = is_cgb && ((attr & 0x80) != 0);
+
+            let py = if yflip { 7 - (my & 7) } else { my & 7 };
+            let px = if xflip { mx & 7 } else { 7 - (mx & 7) };
+            let tile_addr = if unsigned_tiles {
+                tile_id * 16 + py * 2
+            } else {
+                let s_id = if tile_id >= 128 { tile_id - 256 } else { tile_id };
+                0x1000 + s_id * 16 + py * 2
+            };
+            let v_off = tile_vbk * 8192 + (tile_addr & 0x1FFF);
+            let b0 = at(mem, v_off) & 0xFF;
+            let b1 = at(mem, v_off + 1) & 0xFF;
+            let col = ((b0 >>> px) & 1) | (((b1 >>> px) & 1) << 1);
+
+            let rgb = if is_cgb {
+                read_cram15(mem, 0xC200, attr & 7, col)
+            } else {
+                dmg_rgb555((bgp >>> (col * 2)) & 3)
+            };
+            let dmg_sh = if is_cgb { luma_shade_from_rgb555(rgb) } else { (bgp >>> (col * 2)) & 3 };
+            let pal_idx = attr & 7;
+            let tag = if in_win { 2 }
+                else if is_emissive_rgb555(rgb) { 4 }
+                else if is_cgb && pal_idx == 1 { 1 }
+                else if !is_cgb && dmg_sh == 3 { 1 }
+                else { 0 };
+            let flags = (tag << 15)
+                | (dmg_sh << 18)
+                | (if col != 0 { 1 << 20 } else { 0 })
+                | (if bg_prio { 1 << 21 } else { 0 })
+                | (0xFF << 22);
+            put(fb, row_base + x, rgb | flags);
+            x + 1
+        }
+    };
+
+    // Hardware internal Window line counter increments ONLY on lines where Window was rendered!
+    if win_en {
+        put(mem, S_WIN_LINE(), (win_line + 1) & 0xFF);
+    }
+
+    // 2. Hardware OAM Scan (first 10 visible sprites on scanline `ly`, packed into 2 x 30-bit Ints)
+    if (lcdc & 0x02) == 0 { return 0; }
+    let obj_h = if (lcdc & 0x04) != 0 { 16 } else { 8 };
+    let obp0 = at(mem, io_addr(0x48));
+    let obp1 = at(mem, io_addr(0x49));
+    let master_bg_prio = (lcdc & 0x01) != 0;
+
+    // Clean O(40) OAM scan: collect first 5 visible indices in `first5` and next 5 in `next5`
+    let first5 = loop 40 with st = 0 {
+        // Count how many 6-bit non-zero slots are already filled in `st` (0..5)
+        let n = (if (st & 63) != 0 { 1 } else { 0 })
+            + (if ((st >>> 6) & 63) != 0 { 1 } else { 0 })
+            + (if ((st >>> 12) & 63) != 0 { 1 } else { 0 })
+            + (if ((st >>> 18) & 63) != 0 { 1 } else { 0 })
+            + (if ((st >>> 24) & 63) != 0 { 1 } else { 0 });
+        if n >= 5 { st } else {
+            let idx = index();
+            let sy = (at(mem, 0xC000 + idx * 4) & 0xFF) - 16;
+            if ly >= sy && ly < sy + obj_h {
+                st | ((idx + 1) << (n * 6))
+            } else { st }
+        }
+    };
+    let last_of_first5 = (first5 >>> 24) & 63; // 1..40 if 5 slots filled, else 0
+    let next5 = if last_of_first5 == 0 { 0 } else {
+        loop 40 with st = 0 {
+            let idx = index();
+            if idx < last_of_first5 { st } else {
+                let n = (if (st & 63) != 0 { 1 } else { 0 })
+                    + (if ((st >>> 6) & 63) != 0 { 1 } else { 0 })
+                    + (if ((st >>> 12) & 63) != 0 { 1 } else { 0 })
+                    + (if ((st >>> 18) & 63) != 0 { 1 } else { 0 })
+                    + (if ((st >>> 24) & 63) != 0 { 1 } else { 0 });
+                if n >= 5 { st } else {
+                    let sy = (at(mem, 0xC000 + idx * 4) & 0xFF) - 16;
+                    if ly >= sy && ly < sy + obj_h {
+                        st | ((idx + 1) << (n * 6))
+                    } else { st }
+                }
+            }
+        }
+    };
+
+    // Render up to 10 selected sprites with exact CGB (OAM index) vs DMG (lowest X, then OAM index) priority!
+    let _ = loop 10 with step = 0 {
+        // CGB draws back-to-front (slot 9 down to 0) so slot 0 wins.
+        // DMG draws front-to-back (slot 0 up to 9) and only overwrites if raw_x < prev_spr_x!
+        let slot = if is_cgb { 9 - step } else { step };
+        let raw_idx = if slot < 5 {
+            (first5 >>> (slot * 6)) & 63
+        } else {
+            (next5 >>> ((slot - 5) * 6)) & 63
+        };
+        if raw_idx != 0 {
+            let idx = raw_idx - 1;
+            let o = 0xC000 + idx * 4;
+            let sy = (at(mem, o) & 0xFF) - 16;
+            let sx_raw = at(mem, o + 1) & 0xFF;
+            let sx = sx_raw - 8;
+            if sx > -8 && sx < 160 {
+                let raw_tile = at(mem, o + 2) & 0xFF;
+                let tile = if obj_h == 16 { raw_tile & 0xFE } else { raw_tile };
+                let attr = at(mem, o + 3) & 0xFF;
+                let behind_bg = (attr & 0x80) != 0;
+                let yflip = (attr & 0x40) != 0;
+                let xflip = (attr & 0x20) != 0;
+                let tile_vbk = if is_cgb { (attr >>> 3) & 1 } else { 0 };
+                let py = if yflip { obj_h - 1 - (ly - sy) } else { ly - sy };
+                let v_off = tile_vbk * 8192 + ((tile * 16 + py * 2) & 0x1FFF);
+                let b0 = at(mem, v_off) & 0xFF;
+                let b1 = at(mem, v_off + 1) & 0xFF;
+
+                let _ = loop 8 with dx = 0 {
+                    let x = sx + dx;
+                    if x >= 0 && x < 160 {
+                        let bit = if xflip { dx } else { 7 - dx };
+                        let col = ((b0 >>> bit) & 1) | (((b1 >>> bit) & 1) << 1);
+                        if col != 0 {
+                            let prev = at(fb, row_base + x);
+                            let prev_sx = (prev >>> 22) & 0xFF;
+                            let dmg_wins = is_cgb || sx_raw < prev_sx;
+                            if dmg_wins {
+                                let bg_opaque = (prev & (1 << 20)) != 0;
+                                let bg_has_prio = (prev & (1 << 21)) != 0;
+                                let blocked = bg_opaque && (behind_bg || (is_cgb && master_bg_prio && bg_has_prio));
+                                if !blocked {
+                                    let rgb = if is_cgb {
+                                        read_cram15(mem, 0xC240, attr & 7, col)
+                                    } else {
+                                        let obp = if (attr & 0x10) != 0 { obp1 } else { obp0 };
+                                        dmg_rgb555((obp >>> (col * 2)) & 3)
+                                    };
+                                    let dmg_sh = if is_cgb {
+                                        luma_shade_from_rgb555(rgb)
+                                    } else {
+                                        let obp = if (attr & 0x10) != 0 { obp1 } else { obp0 };
+                                        (obp >>> (col * 2)) & 3
+                                    };
+                                    let tag = if is_emissive_rgb555(rgb) { 4 } else { 3 };
+                                    let kept_bg = prev & (3 << 20);
+                                    let next_sx = if is_cgb { 0xFF } else { sx_raw };
+                                    put(fb, row_base + x, rgb | (tag << 15) | (dmg_sh << 18) | kept_bg | (next_sx << 22));
+                                } else if !is_cgb {
+                                    // On DMG, even a BG-occluded sprite still claims X priority over later sprites!
+                                    put(fb, row_base + x, (prev & 0x3FFFFF) | (sx_raw << 22));
+                                }
+                            }
+                        }
+                    }
+                    dx + 1
+                };
+            }
+        }
+        step + 1
+    };
+    return 0;
+}

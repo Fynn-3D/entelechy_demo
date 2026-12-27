@@ -1,0 +1,85 @@
+// Entelechy Pocket · GBC (Phase 2 — Commercial-Grade Zero-Trust Console)
+//   Real Sharp SM83 Hardware Game Boy Color Emulator
+//   + MBC1 / MBC2 / MBC3 (+ Real-Time Clock) / MBC5 + 32 KB Battery SRAM
+//   + 3-Phase Scanline Timing (Mode 2/3/0 + HBlank HDMA + Rising-Edge STAT/LYC)
+//   + Hardware Window Line Counter + 10-Sprite OAM Scan & DMG/CGB Priority
+//   + 60-Slot Zero-Copy Hardware Rewind (`REW` / Q / ZL) & 2X Fast-Forward (`2X` / E / ZR)
+//   + GPU HD-2D 12-Ray Volumetric Radiance Cascades + God-Rays + Tilt-Shift DoF
+//
+// Zero-Trust Capsule Ready: requires zero filesystem permissions (`zero-trust: OK`).
+// For desktop disk `.sav` auto-persistence, run `scene_disk_save.esn` with `--allow file.write=saves`.
+
+use "kernels/";
+
+input rom: Rows<Int as u8> = bytes "cart.gbc";
+
+// 308 hardware scanline slots per frame (0..153 = 2X fast-forward pass, 154..307 = visible pass)
+node lines: kernel {
+    requires { field.write; }
+    output result: Rows<Int>;
+    domain = 308;
+    compute { return element(); }
+}
+
+node init_sram: gb.init_sram@1 {
+    domain = 32784; // 32 KB Battery SRAM + 16 B magic/signature/RTC
+}
+
+node init_mem: gb.init_mem@1 {
+    domain = 83968;
+    rom <- rom;
+    saved_sram <- init_sram.result;
+}
+
+node init_fb: gb.init_fb@1 {
+    domain = 23040; // 160 x 144 hardware framebuffer
+}
+
+node init_rewind: gb.init_rewind@1 {
+    domain = 3010560; // 60 snapshots x 49 KB (6.0 sec continuous hardware rewind!)
+}
+
+node machine: gb.machine@1 {
+    lines <- lines.result;
+    rom <- rom;
+    mem <~ machine.mem from init_mem.result;
+    fb <~ machine.fb from init_fb.result;
+    rewind <~ machine.rewind from init_rewind.result;
+}
+
+// GPU-Parallel 40x36 Volumetric Radiance Cascades GI + God-Ray Visibility
+node rc_emit: gb.rc_emit@1 {
+    domain = vec2(40, 36);
+    fb <- machine.fb;
+}
+
+node rc_gi: gb.rc_gi@1 {
+    domain = vec2(40, 36);
+    emit <- rc_emit.result;
+}
+
+// GPU-Parallel 320x224 Translucent Atomic Purple GBC Shell + HD-2D Volumetric/DoF / GBC LCD / DMG 1989
+node render: gb.render@1 {
+    domain = vec2(320, 224);
+    fb <- machine.fb;
+    gi <- rc_gi.result;
+    mem <- machine.mem;
+}
+
+// 4-Channel Real Hardware GB APU -> Native Stereo Sound Output
+node init_apu: gb.init_apu@1 { domain = 4; }
+
+node apu_state: gb.sys_apu_state@1 {
+    domain = 4;
+    prev_apu <~ apu_state.result from init_apu.result;
+    mem <- machine.mem;
+}
+
+node apu_mix: gb.apu_mix@1 {
+    domain = 800;
+    apu <- apu_state.result;
+    mem <- machine.mem;
+}
+
+output result <- render.result;
+output sound <- apu_mix.result to sound;

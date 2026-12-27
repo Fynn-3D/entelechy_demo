@@ -1,0 +1,647 @@
+// ============================================================================
+// Entelechy Pocket · GBC — Commercial-Grade Hardware Memory Bus
+//   MBC1 / MBC2 / MBC3 (+ Real-Time Clock) / MBC5
+//   OAM DMA ($FF46) + GBC GDMA & Scanline HBlank HDMA ($FF51-$FF55)
+//   Battery-Backed Persistent SRAM (`saves/pocket.sav`)
+// ============================================================================
+// Single compact memory Field (`Rows<Int as u8>`, 83,968 bytes):
+//   0x00000..0x03FFF (16384 B): VRAM Bank 0 (0x0000..0x1FFF) + Bank 1 (0x2000..0x3FFF)
+//   0x04000..0x0BFFF (32768 B): WRAM Banks 0..7 (4 KB each)
+//   0x0C000..0x0C09F (  160 B): OAM (40 hardware sprites x 4 bytes)
+//   0x0C100..0x0C17F (  128 B): Hardware IO Registers ($FF00..$FF7F)
+//   0x0C180..0x0C1FF (  128 B): HRAM ($FF80..$FFFE) + IE ($FFFF)
+//   0x0C200..0x0C23F (   64 B): GBC Background Palette CRAM (8 pals x 4 colors x 2B)
+//   0x0C240..0x0C27F (   64 B): GBC Object Palette CRAM (8 pals x 4 colors x 2B)
+//   0x0C300..0x0C3FF (  256 B): CPU / MBC / RTC / HDMA / PPU / Rewind / Input / View State
+//   0x0C400..0x143FF (32768 B): External Cartridge Battery SRAM (4 banks x 8 KB)
+
+// --- Core State Byte Offsets inside 0x0C300..0x0C3FF ---
+fn S_A()         -> Int { return 0xC300; }
+fn S_F()         -> Int { return 0xC301; }
+fn S_B()         -> Int { return 0xC302; }
+fn S_C()         -> Int { return 0xC303; }
+fn S_D()         -> Int { return 0xC304; }
+fn S_E()         -> Int { return 0xC305; }
+fn S_H()         -> Int { return 0xC306; }
+fn S_L()         -> Int { return 0xC307; }
+fn S_SP_LO()     -> Int { return 0xC308; }
+fn S_SP_HI()     -> Int { return 0xC309; }
+fn S_PC_LO()     -> Int { return 0xC30A; }
+fn S_PC_HI()     -> Int { return 0xC30B; }
+fn S_IME()       -> Int { return 0xC30C; }
+fn S_HALT()      -> Int { return 0xC30D; }
+fn S_CGB()       -> Int { return 0xC30E; } // 1 if CGB ROM ($0143 & 0x80 != 0)
+fn S_MBC()       -> Int { return 0xC30F; } // 0=NONE, 1=MBC1, 2=MBC2, 3=MBC3, 5=MBC5
+fn S_ROM_LO()    -> Int { return 0xC310; }
+fn S_ROM_HI()    -> Int { return 0xC311; }
+fn S_RAM_BANK()  -> Int { return 0xC312; }
+fn S_RAM_EN()    -> Int { return 0xC313; }
+fn S_BANK_MODE() -> Int { return 0xC314; }
+fn S_DIV_LO()    -> Int { return 0xC315; }
+fn S_TIMA_LO()   -> Int { return 0xC316; }
+fn S_TIMA_HI()   -> Int { return 0xC317; }
+fn S_JOY()       -> Int { return 0xC318; } // bit0..3: R,L,U,D; bit4..7: A,B,Sel,Start (1=pressed)
+fn S_VIEW()      -> Int { return 0xC319; } // 0=HD-2D GI, 1=GBC LCD, 2=DMG 1989
+fn S_PREV_UI()   -> Int { return 0xC31A; } // Edge-detect mask for mode toggle
+fn S_DSPEED()    -> Int { return 0xC31B; } // GBC double speed flag
+fn S_BOOTED()    -> Int { return 0xC31C; } // 1 after ROM header parsed
+fn S_EI_DELAY()  -> Int { return 0xC31D; } // EI enables IME after next instruction
+fn S_APU_TRIG()  -> Int { return 0xC31E; } // Bitmask of APU channels triggered this frame (bits 0..3)
+
+// --- Phase 2 Commercial Hardware State (0xC31F..0xC33F) ---
+fn S_STAT_LINE() -> Int { return 0xC31F; } // Previous STAT IRQ line (for 0->1 rising-edge blocking)
+fn S_WIN_LINE()  -> Int { return 0xC320; } // Hardware internal Window line counter
+fn S_HDMA_ACT()  -> Int { return 0xC321; } // 1 when HBlank HDMA is active
+fn S_HDMA_SHI()  -> Int { return 0xC322; } // Current HDMA source high byte
+fn S_HDMA_SLO()  -> Int { return 0xC323; } // Current HDMA source low byte
+fn S_HDMA_DHI()  -> Int { return 0xC324; } // Current HDMA dest high byte
+fn S_HDMA_DLO()  -> Int { return 0xC325; } // Current HDMA dest low byte
+fn S_HDMA_REM()  -> Int { return 0xC326; } // Remaining 16-byte HDMA blocks (1..128)
+fn S_RTC_LATCH() -> Int { return 0xC327; } // MBC3 RTC latch state machine (0 -> 0x00 -> 1 -> 0x01 latch)
+fn S_RTC_SUB()   -> Int { return 0xC328; } // Frame sub-counter (0..59) for 1 Hz RTC tick
+fn S_RTC_S()     -> Int { return 0xC329; } // Live RTC Seconds (0..59)
+fn S_RTC_M()     -> Int { return 0xC32A; } // Live RTC Minutes (0..59)
+fn S_RTC_H()     -> Int { return 0xC32B; } // Live RTC Hours (0..23)
+fn S_RTC_DL()    -> Int { return 0xC32C; } // Live RTC Days Low (0..255)
+fn S_RTC_DH()    -> Int { return 0xC32D; } // Live RTC Flags (bit0=DayHi, bit6=Halt, bit7=Carry)
+fn S_RTC_LS()    -> Int { return 0xC32E; } // Latched RTC Seconds
+fn S_RTC_LM()    -> Int { return 0xC32F; } // Latched RTC Minutes
+fn S_RTC_LH()    -> Int { return 0xC330; } // Latched RTC Hours
+fn S_RTC_LDL()   -> Int { return 0xC331; } // Latched RTC Days Low
+fn S_RTC_LDH()   -> Int { return 0xC332; } // Latched RTC Flags
+fn S_SRAM_LED()  -> Int { return 0xC333; } // Battery SRAM write indicator LED timer (0..30)
+fn S_REW_HEAD()  -> Int { return 0xC334; } // Rewind ring buffer head slot (0..59)
+fn S_REW_CNT()   -> Int { return 0xC335; } // Rewind ring valid snapshot count (0..60)
+fn S_REW_SUB()   -> Int { return 0xC336; } // Rewind frame divider (0..5)
+fn S_REW_ACT()   -> Int { return 0xC337; } // 1 while actively rewinding
+fn S_FF_ACT()    -> Int { return 0xC338; } // 1 while fast-forwarding (2X)
+fn S_RAM_MASK()  -> Int { return 0xC339; } // SRAM bank mask (0, 1, or 3)
+fn S_SIG0()      -> Int { return 0xC33A; } // Cartridge fingerprint bytes for safe SRAM restore
+fn S_SIG1()      -> Int { return 0xC33B; }
+fn S_SIG2()      -> Int { return 0xC33C; }
+fn S_SIG3()      -> Int { return 0xC33D; }
+fn S_STAT_IRQS() -> Int { return 0xC33E; } // Telemetry: low-8-bit count of STAT/LYC IRQs fired
+fn S_RTC_SAV_S() -> Int { return 0xC33F; } // Throttled RTC seconds mirrored to save slot (avoid 60Hz writes)
+
+fn REW_SLOTS()   -> Int { return 60; }
+fn REW_STRIDE()  -> Int { return 50176; }  // 0x00000..0x0C3FF (VRAM+WRAM+OAM+IO+HRAM+CRAM+State)
+
+fn io_addr(reg: Int) -> Int { return 0xC100 + (reg & 0xFF); }
+
+fn rom_byte(rom: Rows<Int as u8>, idx: Int) -> Int {
+    let n = max(1, count(rom));
+    return at(rom, idx % n) & 0xFF;
+}
+
+// Compute effective ROM bank index for $4000..$7FFF
+fn cur_rom_bank(mem: Rows<Int as u8>, rom: Rows<Int as u8>) -> Int {
+    let mbc = at(mem, S_MBC());
+    let num_banks = max(2, count(rom) / 16384);
+    if mbc == 0 { return 1; }
+    let lo = at(mem, S_ROM_LO());
+    let hi = at(mem, S_ROM_HI());
+    let raw = if mbc == 1 {
+        let b = (lo & 0x1F) | ((hi & 0x03) << 5);
+        if (b & 0x1F) == 0 { b | 1 } else { b }
+    } else if mbc == 2 {
+        let b = lo & 0x0F;
+        if b == 0 { 1 } else { b }
+    } else if mbc == 3 {
+        let b = lo & 0x7F;
+        if b == 0 { 1 } else { b }
+    } else {
+        // MBC5: full 9-bit bank number (bank 0 IS valid on MBC5!)
+        lo | ((hi & 0x01) << 8)
+    };
+    return raw % num_banks;
+}
+
+// Re-evaluate combined STAT IRQ line with authentic hardware rising-edge detection!
+fn update_stat_irq(mem: Rows<Int as u8>) -> Int {
+    let lcdc = at(mem, io_addr(0x40));
+    if (lcdc & 0x80) == 0 {
+        put(mem, S_STAT_LINE(), 0);
+        return 0;
+    }
+    let ly = at(mem, io_addr(0x44));
+    let lyc = at(mem, io_addr(0x45));
+    let stat = at(mem, io_addr(0x41));
+    let mode = stat & 3;
+    let eq = if ly == lyc { 4 } else { 0 };
+    put(mem, io_addr(0x41), (stat & 0xFB) | eq | 0x80);
+
+    let line = ((eq != 0 && (stat & 0x40) != 0)
+        || (mode == 2 && (stat & 0x20) != 0)
+        || (mode == 1 && (stat & 0x10) != 0)
+        || (mode == 0 && (stat & 0x08) != 0));
+    let prev = at(mem, S_STAT_LINE()) != 0;
+    put(mem, S_STAT_LINE(), if line { 1 } else { 0 });
+    if line && !prev {
+        put(mem, io_addr(0x0F), at(mem, io_addr(0x0F)) | 0x02);
+        put(mem, S_STAT_IRQS(), (at(mem, S_STAT_IRQS()) + 1) & 0xFF);
+    }
+    return 0;
+}
+
+// Tick MBC3 Real-Time Clock by 1 frame (60 Hz -> 1 Hz seconds/minutes/hours/days)
+fn tick_rtc_frame(mem: Rows<Int as u8>) -> Int {
+    if at(mem, S_MBC()) != 3 { return 0; }
+    let dh = at(mem, S_RTC_DH());
+    if (dh & 0x40) != 0 { return 0; } // RTC Halt bit set
+    let sub = at(mem, S_RTC_SUB()) + 1;
+    if sub < 60 {
+        put(mem, S_RTC_SUB(), sub);
+        return 0;
+    }
+    put(mem, S_RTC_SUB(), 0);
+    let s = at(mem, S_RTC_S()) + 1;
+    if s < 60 {
+        put(mem, S_RTC_S(), s);
+        if (s % 5) == 0 { put(mem, S_RTC_SAV_S(), s); }
+        return 0;
+    }
+    put(mem, S_RTC_S(), 0);
+    put(mem, S_RTC_SAV_S(), 0);
+    let m = at(mem, S_RTC_M()) + 1;
+    if m < 60 {
+        put(mem, S_RTC_M(), m);
+        return 0;
+    }
+    put(mem, S_RTC_M(), 0);
+    let h = at(mem, S_RTC_H()) + 1;
+    if h < 24 {
+        put(mem, S_RTC_H(), h);
+        return 0;
+    }
+    put(mem, S_RTC_H(), 0);
+    let dl = at(mem, S_RTC_DL()) + 1;
+    if dl < 256 {
+        put(mem, S_RTC_DL(), dl);
+        return 0;
+    }
+    put(mem, S_RTC_DL(), 0);
+    if (dh & 1) == 0 {
+        put(mem, S_RTC_DH(), dh | 1);
+    } else {
+        put(mem, S_RTC_DH(), (dh & 0xFE) | 0x80); // Day counter overflow carry bit
+    }
+    return 0;
+}
+
+// Unified DMA copy helper (used by OAM DMA $FF46, GDMA $FF55, and HBlank HDMA) -> single bus_read call site!
+fn dma_copy_bus(mem: Rows<Int as u8>, rom: Rows<Int as u8>, src: Int, dst_base: Int, dst_off: Int, dst_mask: Int, len: Int) -> Int {
+    let _ = loop len with k = 0 {
+        let b = bus_read(mem, rom, (src + k) & 0xFFFF);
+        put(mem, dst_base + ((dst_off + k) & dst_mask), b);
+        k + 1
+    };
+    return 0;
+}
+
+// Step 16 bytes of active GBC HBlank HDMA during Mode 0!
+fn step_hblank_hdma(mem: Rows<Int as u8>, rom: Rows<Int as u8>) -> Int {
+    if at(mem, S_HDMA_ACT()) == 0 { return 0; }
+    let rem = at(mem, S_HDMA_REM());
+    if rem <= 0 {
+        put(mem, S_HDMA_ACT(), 0);
+        put(mem, io_addr(0x55), 0xFF);
+        return 0;
+    }
+    let src = (at(mem, S_HDMA_SHI()) << 8) | at(mem, S_HDMA_SLO());
+    let dst = (at(mem, S_HDMA_DHI()) << 8) | at(mem, S_HDMA_DLO());
+    let vbk = if at(mem, S_CGB()) != 0 { at(mem, io_addr(0x4F)) & 1 } else { 0 };
+    dma_copy_bus(mem, rom, src, vbk * 8192, dst, 0x1FFF, 16);
+    let n_src = (src + 16) & 0xFFFF;
+    let n_dst = (dst + 16) & 0x1FFF;
+    let n_rem = rem - 1;
+    put(mem, S_HDMA_SHI(), (n_src >>> 8) & 0xFF);
+    put(mem, S_HDMA_SLO(), n_src & 0xFF);
+    put(mem, S_HDMA_DHI(), (n_dst >>> 8) & 0x1F);
+    put(mem, S_HDMA_DLO(), n_dst & 0xFF);
+    put(mem, S_HDMA_REM(), n_rem);
+    if n_rem == 0 {
+        put(mem, S_HDMA_ACT(), 0);
+        put(mem, io_addr(0x55), 0xFF);
+    } else {
+        put(mem, io_addr(0x55), (n_rem - 1) & 0x7F);
+    }
+    return 16;
+}
+
+// Read 1 byte from the 16-bit Game Boy Color address bus ($0000..$FFFF)
+fn bus_read(mem: Rows<Int as u8>, rom: Rows<Int as u8>, addr: Int) -> Int {
+    let a = addr & 0xFFFF;
+    if a < 0x8000 {
+        let bank = if a < 0x4000 {
+            if at(mem, S_MBC()) == 1 && at(mem, S_BANK_MODE()) != 0 {
+                let num_banks = max(2, count(rom) / 16384);
+                ((at(mem, S_ROM_HI()) & 0x03) << 5) % num_banks
+            } else { 0 }
+        } else {
+            cur_rom_bank(mem, rom)
+        };
+        return rom_byte(rom, bank * 16384 + (a & 0x3FFF));
+    }
+    if a < 0xA000 {
+        let vbk = if at(mem, S_CGB()) != 0 { at(mem, io_addr(0x4F)) & 1 } else { 0 };
+        return at(mem, vbk * 8192 + (a - 0x8000)) & 0xFF;
+    }
+    if a < 0xC000 {
+        if at(mem, S_RAM_EN()) == 0 { return 0xFF; }
+        let mbc = at(mem, S_MBC());
+        if mbc == 2 {
+            return 0xF0 | (at(mem, 0xC400 + (a & 0x01FF)) & 0x0F);
+        }
+        if mbc == 3 {
+            let rb = at(mem, S_RAM_BANK());
+            if rb == 0x08 { return at(mem, S_RTC_LS()) & 0xFF; }
+            if rb == 0x09 { return at(mem, S_RTC_LM()) & 0xFF; }
+            if rb == 0x0A { return at(mem, S_RTC_LH()) & 0xFF; }
+            if rb == 0x0B { return at(mem, S_RTC_LDL()) & 0xFF; }
+            if rb == 0x0C { return at(mem, S_RTC_LDH()) & 0xFF; }
+            let bank = rb & at(mem, S_RAM_MASK());
+            return at(mem, 0xC400 + bank * 8192 + (a - 0xA000)) & 0xFF;
+        }
+        let raw_rb = if mbc == 1 {
+            if at(mem, S_BANK_MODE()) != 0 { at(mem, S_ROM_HI()) & 3 } else { 0 }
+        } else {
+            at(mem, S_RAM_BANK())
+        };
+        let bank = raw_rb & at(mem, S_RAM_MASK());
+        return at(mem, 0xC400 + bank * 8192 + (a - 0xA000)) & 0xFF;
+    }
+    if a < 0xFE00 {
+        // WRAM ($C000..$DFFF) + Echo RAM ($E000..$FDFF -> $C000..$DDFF)
+        let ea = if a >= 0xE000 { a - 0x2000 } else { a };
+        if ea < 0xD000 { return at(mem, 0x4000 + (ea - 0xC000)) & 0xFF; }
+        let svbk_raw = if at(mem, S_CGB()) != 0 { at(mem, io_addr(0x70)) & 7 } else { 1 };
+        let svbk = if svbk_raw == 0 { 1 } else { svbk_raw };
+        return at(mem, 0x4000 + svbk * 4096 + (ea - 0xD000)) & 0xFF;
+    }
+    if a < 0xFEA0 {
+        return at(mem, 0xC000 + (a - 0xFE00)) & 0xFF;
+    }
+    if a < 0xFF00 {
+        return 0x00;
+    }
+    if a == 0xFF00 {
+        let sel = at(mem, io_addr(0x00)) & 0x30;
+        let joy = at(mem, S_JOY());
+        let lo_dir = if (sel & 0x10) == 0 { joy & 0x0F } else { 0 };
+        let lo_btn = if (sel & 0x20) == 0 { (joy >>> 4) & 0x0F } else { 0 };
+        let pressed = lo_dir | lo_btn;
+        return 0xC0 | sel | ((pressed ^ 0x0F) & 0x0F);
+    }
+    if a == 0xFF0F { return at(mem, io_addr(0x0F)) | 0xE0; }
+    if a == 0xFF41 { return at(mem, io_addr(0x41)) | 0x80; }
+    if a == 0xFF4D {
+        return (if at(mem, S_DSPEED()) != 0 { 0x80 } else { 0x00 }) | (at(mem, io_addr(0x4D)) & 0x01) | 0x7E;
+    }
+    if a == 0xFF4F {
+        return if at(mem, S_CGB()) != 0 { (at(mem, io_addr(0x4F)) & 1) | 0xFE } else { 0xFF };
+    }
+    if a == 0xFF55 {
+        if at(mem, S_CGB()) == 0 { return 0xFF; }
+        if at(mem, S_HDMA_ACT()) != 0 {
+            let rem = max(1, at(mem, S_HDMA_REM()));
+            return (rem - 1) & 0x7F;
+        }
+        return at(mem, io_addr(0x55)) | 0x80;
+    }
+    if a == 0xFF69 { return at(mem, 0xC200 + (at(mem, io_addr(0x68)) & 0x3F)) & 0xFF; }
+    if a == 0xFF6B { return at(mem, 0xC240 + (at(mem, io_addr(0x6A)) & 0x3F)) & 0xFF; }
+    if a == 0xFF70 {
+        return if at(mem, S_CGB()) != 0 { (at(mem, io_addr(0x70)) & 7) | 0xF8 } else { 0xFF };
+    }
+    if a < 0xFF80 { return at(mem, io_addr(a - 0xFF00)) & 0xFF; }
+    return at(mem, 0xC180 + (a - 0xFF80)) & 0xFF;
+}
+
+// Write 1 byte to the 16-bit Game Boy Color address bus ($0000..$FFFF)
+fn bus_write(mem: Rows<Int as u8>, rom: Rows<Int as u8>, addr: Int, val: Int) -> Int {
+    let a = addr & 0xFFFF;
+    let v = val & 0xFF;
+    if a < 0x8000 {
+        let mbc = at(mem, S_MBC());
+        if mbc == 0 { return 0; }
+        if mbc == 2 {
+            if a < 0x4000 {
+                if (a & 0x0100) == 0 {
+                    put(mem, S_RAM_EN(), if (v & 0x0F) == 0x0A { 1 } else { 0 });
+                } else {
+                    put(mem, S_ROM_LO(), v & 0x0F);
+                }
+            }
+            return 0;
+        }
+        if a < 0x2000 {
+            put(mem, S_RAM_EN(), if (v & 0x0F) == 0x0A { 1 } else { 0 });
+            return 0;
+        }
+        if a < 0x3000 {
+            put(mem, S_ROM_LO(), v);
+            return 0;
+        }
+        if a < 0x4000 {
+            if mbc == 5 { put(mem, S_ROM_HI(), v & 0x01); }
+            else { put(mem, S_ROM_LO(), v); }
+            return 0;
+        }
+        if a < 0x6000 {
+            if mbc == 1 { put(mem, S_ROM_HI(), v & 0x03); }
+            else { put(mem, S_RAM_BANK(), v & 0x0F); }
+            return 0;
+        }
+        if mbc == 1 {
+            put(mem, S_BANK_MODE(), v & 0x01);
+        } else if mbc == 3 {
+            if v == 0x00 {
+                put(mem, S_RTC_LATCH(), 1);
+            } else if v == 0x01 && at(mem, S_RTC_LATCH()) == 1 {
+                put(mem, S_RTC_LATCH(), 0);
+                put(mem, S_RTC_LS(),  at(mem, S_RTC_S()));
+                put(mem, S_RTC_LM(),  at(mem, S_RTC_M()));
+                put(mem, S_RTC_LH(),  at(mem, S_RTC_H()));
+                put(mem, S_RTC_LDL(), at(mem, S_RTC_DL()));
+                put(mem, S_RTC_LDH(), at(mem, S_RTC_DH()));
+            } else {
+                put(mem, S_RTC_LATCH(), 0);
+            }
+        }
+        return 0;
+    }
+    if a < 0xA000 {
+        let vbk = if at(mem, S_CGB()) != 0 { at(mem, io_addr(0x4F)) & 1 } else { 0 };
+        put(mem, vbk * 8192 + (a - 0x8000), v);
+        return 0;
+    }
+    if a < 0xC000 {
+        if at(mem, S_RAM_EN()) != 0 {
+            let mbc = at(mem, S_MBC());
+            if mbc == 2 {
+                put(mem, 0xC400 + (a & 0x01FF), v & 0x0F);
+                put(mem, S_SRAM_LED(), 24);
+                return 0;
+            }
+            if mbc == 3 {
+                let rb = at(mem, S_RAM_BANK());
+                if rb == 0x08 { put(mem, S_RTC_S(),  v % 60); put(mem, S_RTC_SUB(), 0); return 0; }
+                if rb == 0x09 { put(mem, S_RTC_M(),  v % 60); return 0; }
+                if rb == 0x0A { put(mem, S_RTC_H(),  v % 24); return 0; }
+                if rb == 0x0B { put(mem, S_RTC_DL(), v); return 0; }
+                if rb == 0x0C { put(mem, S_RTC_DH(), v & 0xC1); return 0; }
+                let bank = rb & at(mem, S_RAM_MASK());
+                put(mem, 0xC400 + bank * 8192 + (a - 0xA000), v);
+                put(mem, S_SRAM_LED(), 24);
+                put(mem, S_RTC_SAV_S(), at(mem, S_RTC_S()));
+                return 0;
+            }
+            let raw_rb = if mbc == 1 {
+                if at(mem, S_BANK_MODE()) != 0 { at(mem, S_ROM_HI()) & 3 } else { 0 }
+            } else {
+                at(mem, S_RAM_BANK())
+            };
+            let bank = raw_rb & at(mem, S_RAM_MASK());
+            put(mem, 0xC400 + bank * 8192 + (a - 0xA000), v);
+            put(mem, S_SRAM_LED(), 24);
+        }
+        return 0;
+    }
+    if a < 0xFE00 {
+        let ea = if a >= 0xE000 { a - 0x2000 } else { a };
+        if ea < 0xD000 { put(mem, 0x4000 + (ea - 0xC000), v); return 0; }
+        let svbk_raw = if at(mem, S_CGB()) != 0 { at(mem, io_addr(0x70)) & 7 } else { 1 };
+        let svbk = if svbk_raw == 0 { 1 } else { svbk_raw };
+        put(mem, 0x4000 + svbk * 4096 + (ea - 0xD000), v);
+        return 0;
+    }
+    if a < 0xFEA0 {
+        put(mem, 0xC000 + (a - 0xFE00), v);
+        return 0;
+    }
+    if a < 0xFF00 { return 0; }
+    if a == 0xFF00 { put(mem, io_addr(0x00), v & 0x30); return 0; }
+    if a == 0xFF02 {
+        if (v & 0x81) == 0x81 {
+            put(mem, io_addr(0x01), 0xFF);
+            put(mem, io_addr(0x02), v & 0x7F);
+            put(mem, io_addr(0x0F), at(mem, io_addr(0x0F)) | 0x08);
+        } else {
+            put(mem, io_addr(0x02), v);
+        }
+        return 0;
+    }
+    if a == 0xFF04 { put(mem, io_addr(0x04), 0); put(mem, S_DIV_LO(), 0); return 0; }
+    if a == 0xFF40 || a == 0xFF41 || a == 0xFF45 {
+        if a == 0xFF40 {
+            let old = at(mem, io_addr(0x40));
+            put(mem, io_addr(0x40), v);
+            if (old & 0x80) != 0 && (v & 0x80) == 0 {
+                put(mem, io_addr(0x44), 0);
+                put(mem, io_addr(0x41), (at(mem, io_addr(0x41)) & 0xFC) | 0x80);
+                put(mem, S_WIN_LINE(), 0);
+                put(mem, S_STAT_LINE(), 0);
+                return 0;
+            }
+        } else if a == 0xFF41 {
+            let old = at(mem, io_addr(0x41));
+            put(mem, io_addr(0x41), (old & 0x07) | (v & 0x78) | 0x80);
+        } else {
+            put(mem, io_addr(0x45), v);
+        }
+        update_stat_irq(mem);
+        return 0;
+    }
+    if a == 0xFF44 { return 0; }
+    if a == 0xFF46 || a == 0xFF55 {
+        // Unified single DMA call site (OAM DMA $FF46 or GBC GDMA $FF55)
+        if a == 0xFF55 {
+            if at(mem, S_CGB()) == 0 { return 0; }
+            let blocks = (v & 0x7F) + 1;
+            if (v & 0x80) != 0 {
+                let src = ((at(mem, io_addr(0x51)) << 8) | (at(mem, io_addr(0x52)) & 0xF0)) & 0xFFF0;
+                let dst = (((at(mem, io_addr(0x53)) & 0x1F) << 8) | (at(mem, io_addr(0x54)) & 0xF0)) & 0x1FF0;
+                put(mem, S_HDMA_ACT(), 1);
+                put(mem, S_HDMA_SHI(), (src >>> 8) & 0xFF);
+                put(mem, S_HDMA_SLO(), src & 0xFF);
+                put(mem, S_HDMA_DHI(), (dst >>> 8) & 0x1F);
+                put(mem, S_HDMA_DLO(), dst & 0xFF);
+                put(mem, S_HDMA_REM(), blocks);
+                put(mem, io_addr(0x55), v & 0x7F);
+                return 0;
+            }
+            if at(mem, S_HDMA_ACT()) != 0 {
+                let rem = max(1, at(mem, S_HDMA_REM()));
+                put(mem, S_HDMA_ACT(), 0);
+                put(mem, io_addr(0x55), 0x80 | ((rem - 1) & 0x7F));
+                return 0;
+            }
+            put(mem, io_addr(0x55), 0xFF);
+        } else {
+            put(mem, io_addr(0x46), v);
+        }
+        let is_oam = a == 0xFF46;
+        let src = if is_oam { v << 8 } else { ((at(mem, io_addr(0x51)) << 8) | (at(mem, io_addr(0x52)) & 0xF0)) & 0xFFF0 };
+        let dst_base = if is_oam { 0xC000 } else { (at(mem, io_addr(0x4F)) & 1) * 8192 };
+        let dst_off = if is_oam { 0 } else { (((at(mem, io_addr(0x53)) & 0x1F) << 8) | (at(mem, io_addr(0x54)) & 0xF0)) & 0x1FF0 };
+        let dst_mask = if is_oam { 0xFF } else { 0x1FFF };
+        let len = if is_oam { 160 } else { ((v & 0x7F) + 1) * 16 };
+        dma_copy_bus(mem, rom, src, dst_base, dst_off, dst_mask, len);
+        return 0;
+    }
+    if a == 0xFF4F { put(mem, io_addr(0x4F), v & 0x01); return 0; }
+    if a == 0xFF69 {
+        let spec = at(mem, io_addr(0x68));
+        let idx = spec & 0x3F;
+        put(mem, 0xC200 + idx, v);
+        if (spec & 0x80) != 0 { put(mem, io_addr(0x68), 0x80 | ((idx + 1) & 0x3F)); }
+        return 0;
+    }
+    if a == 0xFF6B {
+        let spec = at(mem, io_addr(0x6A));
+        let idx = spec & 0x3F;
+        put(mem, 0xC240 + idx, v);
+        if (spec & 0x80) != 0 { put(mem, io_addr(0x6A), 0x80 | ((idx + 1) & 0x3F)); }
+        return 0;
+    }
+    if a == 0xFF14 && (v & 0x80) != 0 { put(mem, S_APU_TRIG(), at(mem, S_APU_TRIG()) | 1); }
+    else if a == 0xFF19 && (v & 0x80) != 0 { put(mem, S_APU_TRIG(), at(mem, S_APU_TRIG()) | 2); }
+    else if a == 0xFF1E && (v & 0x80) != 0 { put(mem, S_APU_TRIG(), at(mem, S_APU_TRIG()) | 4); }
+    else if a == 0xFF23 && (v & 0x80) != 0 { put(mem, S_APU_TRIG(), at(mem, S_APU_TRIG()) | 8); }
+    if a < 0xFF80 { put(mem, io_addr(a - 0xFF00), v); return 0; }
+    put(mem, 0xC180 + (a - 0xFF80), v);
+    return 0;
+}
+
+// Default empty battery-backed SRAM (32,784 B = 32 KB SRAM + 16 B magic/signature/RTC)
+kernel gb.init_sram@1 {
+    requires { field.write; }
+    output result: Rows<Int as u8>;
+    compute { return 0; }
+}
+
+// Initializer for the 83,968-byte Game Boy Color unified RAM, post-boot state & saved SRAM/RTC
+kernel gb.init_mem@1 {
+    requires { field.read; field.write; }
+    input rom: Rows<Int as u8>;
+    input saved_sram: Rows<Int as u8>;
+    output result: Rows<Int as u8>;
+    compute {
+        let i = element();
+        let cgb_flag = rom_byte(rom, 0x0143);
+        let is_cgb = if (cgb_flag & 0x80) != 0 { 1 } else { 0 };
+        let cart_type = rom_byte(rom, 0x0147);
+        let mbc = if cart_type >= 0x19 && cart_type <= 0x1E { 5 }
+            else if cart_type >= 0x0F && cart_type <= 0x13 { 3 }
+            else if cart_type == 0x05 || cart_type == 0x06 { 2 }
+            else if cart_type >= 0x01 && cart_type <= 0x03 { 1 }
+            else { 0 };
+        let ram_code = rom_byte(rom, 0x0149);
+        let ram_mask = if ram_code >= 3 { 3 } else { 0 }; // 3 = 4 banks (32 KB), 0 = 1 bank (8 KB)
+
+        let sig0 = rom_byte(rom, 0x0134);
+        let sig1 = rom_byte(rom, 0x0135);
+        let sig2 = rom_byte(rom, 0x014E);
+        let sig3 = rom_byte(rom, 0x014F);
+
+        // Verify saved_sram magic ('ENTS') + cartridge fingerprint before restoring battery SRAM/RTC!
+        let has_save = count(saved_sram) >= 32784
+            && (at(saved_sram, 32768) & 0xFF) == 0x45
+            && (at(saved_sram, 32769) & 0xFF) == 0x4E
+            && (at(saved_sram, 32770) & 0xFF) == 0x54
+            && (at(saved_sram, 32771) & 0xFF) == 0x53
+            && (at(saved_sram, 32772) & 0xFF) == sig0
+            && (at(saved_sram, 32773) & 0xFF) == sig1
+            && (at(saved_sram, 32774) & 0xFF) == sig2
+            && (at(saved_sram, 32775) & 0xFF) == sig3;
+
+        // Restore Battery-Backed SRAM (0xC400..0x143FF) when matching cartridge save exists!
+        if i >= 0xC400 && i < 0x14400 {
+            return if has_save { at(saved_sram, i - 0xC400) & 0xFF } else { 0 };
+        }
+
+        // Restore MBC3 Real-Time Clock from save trailer
+        if has_save && mbc == 3 {
+            if i == S_RTC_S() || i == S_RTC_LS() || i == S_RTC_SAV_S() { return at(saved_sram, 32776) & 0xFF; }
+            if i == S_RTC_M() || i == S_RTC_LM() { return at(saved_sram, 32777) & 0xFF; }
+            if i == S_RTC_H() || i == S_RTC_LH() { return at(saved_sram, 32778) & 0xFF; }
+            if i == S_RTC_DL() || i == S_RTC_LDL() { return at(saved_sram, 32779) & 0xFF; }
+            if i == S_RTC_DH() || i == S_RTC_LDH() { return at(saved_sram, 32780) & 0xFF; }
+        }
+
+        // Exact Post-Bootrom Hardware Register Defaults (Pan Docs DMG / CGB)
+        if i == S_A()        { return if is_cgb != 0 { 0x11 } else { 0x01 }; }
+        if i == S_F()        { return 0xB0; }
+        if i == S_B()        { return 0x00; }
+        if i == S_C()        { return 0x13; }
+        if i == S_D()        { return 0x00; }
+        if i == S_E()        { return 0xD8; }
+        if i == S_H()        { return 0x01; }
+        if i == S_L()        { return 0x4D; }
+        if i == S_SP_LO()    { return 0xFE; }
+        if i == S_SP_HI()    { return 0xFF; }
+        if i == S_PC_LO()    { return 0x00; }
+        if i == S_PC_HI()    { return 0x01; } // PC = $0100!
+        if i == S_CGB()      { return is_cgb; }
+        if i == S_MBC()      { return mbc; }
+        if i == S_ROM_LO()   { return 1; }
+        if i == S_BOOTED()   { return 1; }
+        if i == S_RAM_MASK() { return ram_mask; }
+        if i == S_SIG0()     { return sig0; }
+        if i == S_SIG1()     { return sig1; }
+        if i == S_SIG2()     { return sig2; }
+        if i == S_SIG3()     { return sig3; }
+
+        // Default Hardware IO ($FF00..$FF7F)
+        if i == io_addr(0x00) { return 0xCF; } // P1
+        if i == io_addr(0x0F) { return 0xE1; } // IF
+        if i == io_addr(0x24) { return 0x77; } // NR50
+        if i == io_addr(0x25) { return 0xF3; } // NR51
+        if i == io_addr(0x26) { return 0xF1; } // NR52
+        if i == io_addr(0x40) { return 0x91; } // LCDC
+        if i == io_addr(0x41) { return 0x85; } // STAT
+        if i == io_addr(0x47) { return 0xFC; } // BGP
+        if i == io_addr(0x48) { return 0xFF; } // OBP0
+        if i == io_addr(0x49) { return 0xFF; } // OBP1
+        if i == io_addr(0x55) { return 0xFF; } // HDMA5 idle
+        if i == io_addr(0x70) { return 0x01; } // SVBK
+        return 0;
+    }
+}
+
+// Extract persistent Battery SRAM + cartridge fingerprint + RTC trailer for `saves/pocket.sav`
+kernel gb.extract_sram@1 {
+    requires { field.read; field.write; }
+    input mem: Rows<Int as u8>;
+    output result: Rows<Int as u8>;
+    compute {
+        let i = element();
+        if i < 32768 { return at(mem, 0xC400 + i) & 0xFF; }
+        if i == 32768 { return 0x45; } // 'E'
+        if i == 32769 { return 0x4E; } // 'N'
+        if i == 32770 { return 0x54; } // 'T'
+        if i == 32771 { return 0x53; } // 'S'
+        if i == 32772 { return at(mem, S_SIG0()) & 0xFF; }
+        if i == 32773 { return at(mem, S_SIG1()) & 0xFF; }
+        if i == 32774 { return at(mem, S_SIG2()) & 0xFF; }
+        if i == 32775 { return at(mem, S_SIG3()) & 0xFF; }
+        if i == 32776 { return at(mem, S_RTC_SAV_S()) & 0xFF; }
+        if i == 32777 { return at(mem, S_RTC_M()) & 0xFF; }
+        if i == 32778 { return at(mem, S_RTC_H()) & 0xFF; }
+        if i == 32779 { return at(mem, S_RTC_DL()) & 0xFF; }
+        if i == 32780 { return at(mem, S_RTC_DH()) & 0xFF; }
+        return 0;
+    }
+}
+
+kernel gb.init_fb@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
+kernel gb.init_rewind@1 {
+    requires { field.write; }
+    output result: Rows<Int as u8>;
+    compute { return 0; }
+}

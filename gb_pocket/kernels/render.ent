@@ -1,0 +1,524 @@
+// ============================================================================
+// Entelechy Pocket · GBC — Phase 2 GPU-Parallel HD-2D Volumetric GI + DoF
+//                          + GBC LCD + DMG 1989 + Atomic Purple Handheld Shell
+// ============================================================================
+use "bus.ent";
+
+fn unpack_rgb555(p: Int) -> Vec3 {
+    let r = float(p & 31) / 31.0;
+    let g = float((p >>> 5) & 31) / 31.0;
+    let b = float((p >>> 10) & 31) / 31.0;
+    return vec3(r, g, b);
+}
+
+fn fb_at(fb: Rows<Int>, gx: Int, gy: Int) -> Int {
+    let x = clamp(gx, 0, 159);
+    let y = clamp(gy, 0, 143);
+    return at(fb, y * 160 + x);
+}
+
+fn luma_rgb(c: Vec3) -> Float {
+    return c.x * 0.299 + c.y * 0.587 + c.z * 0.114;
+}
+
+// Constant 12-direction unit vectors (zero sin/cos inside RC loop!)
+fn gb_rc_dir(k: Int) -> Vec2 {
+    if k == 0  { return vec2( 0.96593,  0.25882); }
+    if k == 1  { return vec2( 0.70711,  0.70711); }
+    if k == 2  { return vec2( 0.25882,  0.96593); }
+    if k == 3  { return vec2(-0.25882,  0.96593); }
+    if k == 4  { return vec2(-0.70711,  0.70711); }
+    if k == 5  { return vec2(-0.96593,  0.25882); }
+    if k == 6  { return vec2(-0.96593, -0.25882); }
+    if k == 7  { return vec2(-0.70711, -0.70711); }
+    if k == 8  { return vec2(-0.25882, -0.96593); }
+    if k == 9  { return vec2( 0.25882, -0.96593); }
+    if k == 10 { return vec2( 0.70711, -0.70711); }
+    return vec2(0.96593, -0.25882);
+}
+
+// ---------- Stage 1: 40x36 Emissive & Occluder Field extracted from live GB Framebuffer ----------
+// Works automatically on ANY .gb or .gbc commercial cartridge!
+kernel gb.rc_emit@1 {
+    requires { field.read; field.write; }
+    input fb: Rows<Int>;
+    output result: Grid<Vec4>; // xyz = Emissive Radiance, w = Wall Occluder
+    compute {
+        let cx = int(coord().x);
+        let cy = int(coord().y);
+        let x0 = cx * 4;
+        let y0 = cy * 4;
+        let p0 = fb_at(fb, x0 + 1, y0 + 1);
+        let p1 = fb_at(fb, x0 + 2, y0 + 1);
+        let p2 = fb_at(fb, x0 + 1, y0 + 2);
+        let p3 = fb_at(fb, x0 + 2, y0 + 2);
+
+        let t0 = (p0 >>> 15) & 7;
+        let t1 = (p1 >>> 15) & 7;
+        let t2 = (p2 >>> 15) & 7;
+        let t3 = (p3 >>> 15) & 7;
+
+        let e0 = if t0 == 4 { unpack_rgb555(p0) } else { vec3(0.0, 0.0, 0.0) };
+        let e1 = if t1 == 4 { unpack_rgb555(p1) } else { vec3(0.0, 0.0, 0.0) };
+        let e2 = if t2 == 4 { unpack_rgb555(p2) } else { vec3(0.0, 0.0, 0.0) };
+        let e3 = if t3 == 4 { unpack_rgb555(p3) } else { vec3(0.0, 0.0, 0.0) };
+        let em = (e0 + e1 + e2 + e3) * 0.95;
+
+        let occ_cnt = (if t0 == 1 { 1 } else { 0 }) + (if t1 == 1 { 1 } else { 0 })
+            + (if t2 == 1 { 1 } else { 0 }) + (if t3 == 1 { 1 } else { 0 });
+        let occ = if occ_cnt >= 3 { 1.0 } else { 0.0 };
+        return vec4(em.x, em.y, em.z, occ);
+    }
+}
+
+// ---------- Stage 2: 40x36 12-Ray Volumetric Radiance Cascades + God-Ray Visibility ----------
+// Output: xyz = Colored Global Illumination, w = Open-Air Volumetric Light-Shaft Transmittance
+kernel gb.rc_gi@1 {
+    requires { field.read; field.write; }
+    input emit: Grid<Vec4>;
+    output result: Grid<Vec4>;
+    compute {
+        let ix = int(coord().x);
+        let iy = int(coord().y);
+        let gx = float(ix) + 0.5;
+        let gy = float(iy) + 0.5;
+        let self_e = at(emit, vec2(float(ix), float(iy)));
+
+        // 12-ray x 7-step volumetric GI gather with soft wall occlusion penumbra
+        let rad = loop 12 with sum = vec3(0.0, 0.0, 0.0) {
+            let d = gb_rc_dir(index());
+            let r_acc = loop 7 with acc = vec4(0.0, 0.0, 0.0, 1.0) {
+                if acc.w < 0.04 { acc } else {
+                    let dist = 1.0 + float(index()) * 1.95;
+                    let sx = int(floor(gx + d.x * dist));
+                    let sy = int(floor(gy + d.y * dist));
+                    if sx < 0 || sx >= 40 || sy < 0 || sy >= 36 {
+                        vec4(acc.x, acc.y, acc.z, 0.0)
+                    } else {
+                        let c = at(emit, vec2(float(sx), float(sy)));
+                        let fall = 1.0 / (1.0 + dist * 0.21);
+                        let add = vec3(c.x, c.y, c.z) * (acc.w * fall);
+                        let tr = if c.w > 0.5 { acc.w * 0.14 } else { acc.w };
+                        vec4(acc.x + add.x, acc.y + add.y, acc.z + add.z, tr)
+                    }
+                }
+            };
+            sum + vec3(r_acc.x, r_acc.y, r_acc.z)
+        };
+
+        // Diagonal cathedral light-shaft shadow march toward top-left sky/window (-0.64, -0.77)
+        let shaft = loop 6 with vis = 1.0 {
+            let dist = 1.2 + float(index()) * 1.75;
+            let sx = int(floor(gx - 0.64 * dist));
+            let sy = int(floor(gy - 0.77 * dist));
+            if sx < 0 || sy < 0 { vis } else {
+                let c = at(emit, vec2(float(sx), float(sy)));
+                if c.w > 0.5 { vis * 0.36 } else { vis }
+            }
+        };
+
+        let gi = rad * 0.115 + vec3(self_e.x, self_e.y, self_e.z) * 0.38;
+        return vec4(gi.x, gi.y, gi.z, clamp(shaft, 0.12, 1.0));
+    }
+}
+
+fn sample_gb_gi4(gi: Grid<Vec4>, gx: Int, gy: Int) -> Vec4 {
+    let u = clamp((float(gx) + 0.5) * 0.25 - 0.5, 0.0, 38.99);
+    let v = clamp((float(gy) + 0.5) * 0.25 - 0.5, 0.0, 34.99);
+    let x0 = int(floor(u));
+    let y0 = int(floor(v));
+    let x1 = min(39, x0 + 1);
+    let y1 = min(35, y0 + 1);
+    let tx = u - float(x0);
+    let ty = v - float(y0);
+    let c00 = at(gi, vec2(float(x0), float(y0)));
+    let c10 = at(gi, vec2(float(x1), float(y0)));
+    let c01 = at(gi, vec2(float(x0), float(y1)));
+    let c11 = at(gi, vec2(float(x1), float(y1)));
+    let a = c00 * (1.0 - tx) + c10 * tx;
+    let b = c01 * (1.0 - tx) + c11 * tx;
+    return a * (1.0 - ty) + b * ty;
+}
+
+// Compact 3x5 Pixel Font for Handheld Shell Labels
+fn p_glyph(code: Int, gx: Int, gy: Int) -> Bool {
+    if gx < 0 || gx >= 3 || gy < 0 || gy >= 5 { return false; }
+    let b = if code == 48 { 31599 } // 0
+        else if code == 49 { 9362 }  // 1
+        else if code == 50 { 29671 } // 2
+        else if code == 65 { 11245 } // A
+        else if code == 66 { 27566 } // B
+        else if code == 67 { 14627 } // C
+        else if code == 68 { 27502 } // D
+        else if code == 69 { 31143 } // E
+        else if code == 70 { 31140 } // F
+        else if code == 71 { 14699 } // G
+        else if code == 72 { 23533 } // H
+        else if code == 73 { 29847 } // I
+        else if code == 75 { 23469 } // K
+        else if code == 76 { 18727 } // L
+        else if code == 77 { 24429 } // M
+        else if code == 78 { 27501 } // N
+        else if code == 79 { 11114 } // O
+        else if code == 80 { 27556 } // P
+        else if code == 82 { 27565 } // R
+        else if code == 83 { 14478 } // S
+        else if code == 84 { 29842 } // T
+        else if code == 87 { 23421 } // W
+        else if code == 88 { 23213 } // X
+        else if code == 89 { 23186 } // Y
+        else { 0 };
+    return ((b >>> ((4 - gy) * 3 + (2 - gx))) & 1) != 0;
+}
+
+// ---------- Stage 3: Native 320x224 Atomic Purple GBC Handheld + 3 Live Display Modes ----------
+kernel gb.render@1 {
+    requires { field.read; field.write; time.read; }
+    input fb: Rows<Int>;
+    input gi: Grid<Vec4>;
+    input mem: Rows<Int as u8>;
+    output result: Grid<Vec4>;
+    compute {
+        let px = int(coord().x);
+        let py = int(coord().y);
+        let t = time();
+        let view_mode = at(mem, S_VIEW());
+        let joy = at(mem, S_JOY());
+        let rew_act = at(mem, S_REW_ACT());
+        let rew_cnt = at(mem, S_REW_CNT());
+        let ff_act  = at(mem, S_FF_ACT());
+        let sram_led = at(mem, S_SRAM_LED());
+
+        // ==================== 1. LIVE 160x144 GAME BOY SCREEN (x=80..239, y=26..169) ====================
+        if px >= 80 && px < 240 && py >= 26 && py < 170 {
+            let gx = px - 80;
+            let gy = py - 26;
+            let raw = fb_at(fb, gx, gy);
+            let rgb = unpack_rgb555(raw);
+            let tag = (raw >>> 15) & 7;
+            let dmg_sh = (raw >>> 18) & 3;
+
+            // Mode 2: 1989 Classic DMG Olive-Green Dot-Matrix LCD
+            if view_mode == 2 {
+                let c = if dmg_sh == 0 { vec3(0.61, 0.74, 0.06) }
+                    else if dmg_sh == 1 { vec3(0.54, 0.67, 0.06) }
+                    else if dmg_sh == 2 { vec3(0.19, 0.38, 0.19) }
+                    else { vec3(0.06, 0.22, 0.06) };
+                let bezel_sh = if gx < 2 || gy < 2 { 0.80 } else { 1.0 };
+                let dot = if ((gx & 1) == 0 && (gy & 1) == 0) { 1.04 } else { 0.94 };
+                let out_c = c * bezel_sh * dot;
+                let rew_tint = if rew_act != 0 { mix(out_c, vec3(0.22, 0.82, 0.96), 0.18) } else { out_c };
+                return vec4(clamp(rew_tint.x, 0.0, 1.0), clamp(rew_tint.y, 0.0, 1.0), clamp(rew_tint.z, 0.0, 1.0), 1.0);
+            }
+
+            // Mode 1: Authentic 1998 Game Boy Color Reflective/Backlit TFT LCD
+            if view_mode == 1 {
+                let gbc = vec3(
+                    rgb.x * 0.86 + rgb.y * 0.11 + rgb.z * 0.03,
+                    rgb.x * 0.04 + rgb.y * 0.84 + rgb.z * 0.12,
+                    rgb.x * 0.05 + rgb.y * 0.14 + rgb.z * 0.81
+                ) * 1.06;
+                let bezel_sh = if gx < 2 || gy < 2 { 0.84 } else { 1.0 };
+                let lcd_scan = if (gy & 1) == 0 { 1.02 } else { 0.94 };
+                let sub_px = if (gx & 1) == 0 { vec3(1.02, 1.00, 0.98) } else { vec3(0.98, 1.00, 1.02) };
+                let out_c = gbc * bezel_sh * lcd_scan * sub_px;
+                let rew_tint = if rew_act != 0 { mix(out_c, vec3(0.24, 0.86, 1.0), 0.18) } else { out_c };
+                return vec4(clamp(rew_tint.x, 0.0, 1.0), clamp(rew_tint.y, 0.0, 1.0), clamp(rew_tint.z, 0.0, 1.0), 1.0);
+            }
+
+            // Mode 0: HD-2D VOLUMETRIC RADIANCE CASCADES + TILT-SHIFT DOF + GOD-RAY SHAFTS!
+            if tag == 2 {
+                // Hardware Window HUD: always razor-sharp, unblurred, slight crisp contrast boost
+                let hud_c = rgb * 1.08;
+                return vec4(clamp(hud_c.x, 0.0, 1.0), clamp(hud_c.y, 0.0, 1.0), clamp(hud_c.z, 0.0, 1.0), 1.0);
+            }
+            if tag == 4 {
+                // Emissive flames / fireballs / gems glow hot with warm volumetric bloom!
+                let glow = rgb * 1.32 + vec3(0.10, 0.06, 0.02);
+                return vec4(clamp(glow.x, 0.0, 1.0), clamp(glow.y, 0.0, 1.0), clamp(glow.z, 0.0, 1.0), 1.0);
+            }
+
+            // 4-neighbor semantic & luminance relief normal + tilt-shift DoF bokeh sample
+            let p_l = fb_at(fb, gx - 1, gy);
+            let p_r = fb_at(fb, gx + 1, gy);
+            let p_u = fb_at(fb, gx, gy - 1);
+            let p_d = fb_at(fb, gx, gy + 1);
+            let t_l = (p_l >>> 15) & 7;
+            let t_r = (p_r >>> 15) & 7;
+            let t_u = (p_u >>> 15) & 7;
+            let t_d = (p_d >>> 15) & 7;
+
+            // Crisp 1px Ink Silhouette Outline around Hardware OAM Sprites!
+            let nbr_spr = t_l == 3 || t_r == 3 || t_u == 3 || t_d == 3;
+            if tag != 3 && nbr_spr {
+                return vec4(0.04, 0.03, 0.06, 1.0);
+            }
+
+            let rgb_l = unpack_rgb555(p_l);
+            let rgb_r = unpack_rgb555(p_r);
+            let rgb_u = unpack_rgb555(p_u);
+            let rgb_d = unpack_rgb555(p_d);
+
+            // Tilt-Shift Miniature Depth-of-Field (crisp focal band gy=28..116, gentle bokeh at far top/bottom!)
+            let f_dist = if gy < 28 { float(28 - gy) }
+                else if gy > 116 { float(gy - 116) }
+                else { 0.0 };
+            let dof_amt = if tag == 3 { 0.0 } else { clamp(f_dist / 24.0, 0.0, 0.62) };
+            let base_rgb = if dof_amt > 0.02 {
+                // Keep HUD neighbors from bleeding into the scene
+                let avg4 = ((if t_l == 2 { rgb } else { rgb_l })
+                    + (if t_r == 2 { rgb } else { rgb_r })
+                    + (if t_u == 2 { rgb } else { rgb_u })
+                    + (if t_d == 2 { rgb } else { rgb_d })) * 0.25;
+                mix(rgb, avg4, dof_amt * 0.68)
+            } else { rgb };
+
+            // Real-time 3D relief normal from pixel luminance gradient
+            let ll = luma_rgb(rgb_l);
+            let lr = luma_rgb(rgb_r);
+            let lu = luma_rgb(rgb_u);
+            let ld = luma_rgb(rgb_d);
+            let nx = clamp((ll - lr) * 1.85, -0.82, 0.82);
+            let ny = clamp((lu - ld) * 1.85, -0.82, 0.82);
+            let nz = sqrt(max(0.15, 1.0 - min(0.85, nx * nx + ny * ny)));
+            let ndl = clamp(-nx * 0.44 - ny * 0.54 + nz * 0.84, 0.38, 1.32);
+
+            // Sample 12-Ray Volumetric Radiance Cascades GI + God-Ray Visibility (`gi4.w`)!
+            let gi4 = sample_gb_gi4(gi, gx, gy);
+            let gi_c = vec3(gi4.x, gi4.y, gi4.z);
+            let shaft_vis = gi4.w;
+
+            // Subtle animated diagonal volumetric cathedral sunbeams (occluded cleanly by walls!)
+            let beam_wave = 0.5 + 0.5 * sin(float(gx) * 0.085 - float(gy) * 0.058 + t * 0.55);
+            let beam_env = clamp(1.0 - float(gy) / 165.0, 0.15, 1.0);
+            let god_ray = vec3(0.18, 0.14, 0.09) * (beam_wave * beam_wave * shaft_vis * beam_env * 0.62);
+
+            // Soft 3D cast drop-shadow below walls (tag==1) & sprites (tag==3)
+            let p_u2 = fb_at(fb, gx, gy - 2);
+            let t_u2 = (p_u2 >>> 15) & 7;
+            let wall_shad = if tag == 0 && (t_u == 1 || t_u2 == 1) { 0.56 } else { 1.0 };
+            let spr_shad  = if tag == 0 && t_u2 == 3 { 0.60 } else { 1.0 };
+
+            // Top-edge metallic/stone bevel highlight on walls & sprites
+            let top_rim = if (tag == 1 && t_u == 0) || (tag == 3 && t_u != 3) { 1.24 } else { 1.0 };
+
+            // Quadratic micro-bloom halo from nearby emissives
+            let bloom = vec3(gi_c.x * gi_c.x, gi_c.y * gi_c.y, gi_c.z * gi_c.z) * 0.24;
+
+            let ambient = if tag == 3 { vec3(0.46, 0.48, 0.58) } else { vec3(0.26, 0.28, 0.40) };
+            let lit_hdr = base_rgb * (ambient + gi_c * 1.92) * ndl * wall_shad * spr_shad * top_rim
+                + god_ray + bloom;
+
+            // Filmic Reinhard tone mapping
+            let rx = clamp(lit_hdr.x, 0.0, 20.0);
+            let ry = clamp(lit_hdr.y, 0.0, 20.0);
+            let rz = clamp(lit_hdr.z, 0.0, 20.0);
+            let tm = vec3(rx / (rx + 0.68), ry / (ry + 0.68), rz / (rz + 0.68)) * 1.54;
+
+            // Gentle cinematic vignette across the 160x144 viewport
+            let vx = (float(gx) - 80.0) / 80.0;
+            let vy = (float(gy) - 72.0) / 72.0;
+            let vig = clamp(1.06 - (vx * vx * 0.18 + vy * vy * 0.22), 0.72, 1.04);
+            let styled = tm * vig;
+
+            // Time-warp cyan VHS shimmer during active Hardware Rewind!
+            let final_c = if rew_act != 0 {
+                let scan_w = if ((gy + int(t * 40.0)) % 4) == 0 { 0.24 } else { 0.08 };
+                mix(styled, vec3(0.20, 0.88, 1.0), scan_w)
+            } else { styled };
+            return vec4(clamp(final_c.x, 0.0, 1.0), clamp(final_c.y, 0.0, 1.0), clamp(final_c.z, 0.0, 1.0), 1.0);
+        }
+
+        // ==================== 2. TRANSLUCENT ATOMIC PURPLE GBC SHELL ====================
+        let shell_grad = clamp(1.08 - abs(float(px) - 160.0) / 360.0 - float(py) / 680.0, 0.68, 1.12);
+        let pcb_trace = (((px + py) % 23) == 0 && (px < 66 || px > 254)) || ((py % 19) == 0 && (px < 66 || px > 254));
+        let pcb_via = ((px % 19) == 7 && (py % 19) == 7) && (px < 64 || px > 256);
+        let shell_base = vec3(0.26, 0.18, 0.42) * shell_grad
+            + (if pcb_via { vec3(0.18, 0.14, 0.04) } else if pcb_trace { vec3(0.03, 0.05, 0.06) } else { vec3(0.0, 0.0, 0.0) });
+
+        let outer_bdr = px <= 2 || px >= 317 || py <= 2 || py >= 221;
+        let inner_hi  = px == 3 || py == 3;
+        let shell0 = if outer_bdr { vec3(0.12, 0.08, 0.20) }
+            else if inner_hi { shell_base * 1.28 }
+            else { shell_base };
+
+        // ---- Dark Charcoal Screen Lens Bezel (x=68..251, y=12..180) ----
+        let in_lens = px >= 68 && px <= 251 && py >= 12 && py <= 180;
+        let lens_bdr = in_lens && (px == 68 || px == 251 || py == 12 || py == 180);
+        let screen_frame = px >= 78 && px <= 241 && py >= 24 && py <= 171;
+        let c_lens = if screen_frame {
+            vec3(0.04, 0.04, 0.05)
+        } else if lens_bdr {
+            vec3(0.38, 0.34, 0.48)
+        } else if in_lens {
+            let l_bg = vec3(0.11, 0.11, 0.14);
+            // Glowing Ruby POWER LED at (73, 66)
+            let led_d2 = (px - 73) * (px - 73) + (py - 66) * (py - 66);
+            // Emerald Battery SRAM SAVE Activity LED at (73, 82)
+            let sav_d2 = (px - 73) * (px - 73) + (py - 82) * (py - 82);
+            // Top lens title: "POCKET GBC HD2D" at y=16..20
+            let title_hit = py >= 16 && py < 21 && (
+                p_glyph(80, px - 122, py - 16) || p_glyph(79, px - 126, py - 16) ||
+                p_glyph(67, px - 130, py - 16) || p_glyph(75, px - 134, py - 16) ||
+                p_glyph(69, px - 138, py - 16) || p_glyph(84, px - 142, py - 16) ||
+                p_glyph(71, px - 154, py - 16) || p_glyph(66, px - 158, py - 16) ||
+                p_glyph(67, px - 162, py - 16) ||
+                p_glyph(72, px - 174, py - 16) || p_glyph(68, px - 178, py - 16) ||
+                p_glyph(50, px - 182, py - 16) || p_glyph(68, px - 186, py - 16)
+            );
+            // Active Mode / Rewind / Fast-Forward Accent Bar on bottom of lens (y=174..176)
+            let mode_bar = py >= 174 && py <= 176 && px >= 84 && px <= 235;
+            if led_d2 <= 4 { vec3(1.0, 0.22, 0.18) * (0.85 + 0.15 * sin(t * 6.0)) }
+            else if led_d2 <= 12 { mix(l_bg, vec3(0.95, 0.14, 0.12), 0.35) }
+            else if sav_d2 <= 4 {
+                if sram_led > 0 { vec3(0.18, 1.0, 0.56) } else { vec3(0.08, 0.22, 0.14) }
+            } else if sav_d2 <= 10 && sram_led > 0 {
+                mix(l_bg, vec3(0.16, 0.96, 0.52), 0.42)
+            } else if title_hit {
+                if px >= 174 { vec3(0.96, 0.72, 0.24) }
+                else if px >= 154 { vec3(0.42, 0.88, 1.0) }
+                else { vec3(0.76, 0.74, 0.84) }
+            } else if mode_bar {
+                if rew_act != 0 { vec3(0.24, 0.92, 1.0) }
+                else if ff_act != 0 { vec3(1.0, 0.78, 0.18) }
+                else if view_mode == 0 { vec3(0.96, 0.62, 0.18) }
+                else if view_mode == 1 { vec3(0.32, 0.82, 0.96) }
+                else { vec3(0.56, 0.74, 0.14) }
+            } else { l_bg }
+        } else { shell0 };
+
+        // ---- Top-Left Interactive MODE Pill Button (x=12..62, y=16..34) ----
+        let c_mode = if px >= 12 && px <= 62 && py >= 16 && py <= 34 {
+            let bdr = px == 12 || px == 62 || py == 16 || py == 34;
+            let accent = if view_mode == 0 { vec3(0.98, 0.66, 0.22) }
+                else if view_mode == 1 { vec3(0.34, 0.86, 1.0) }
+                else { vec3(0.60, 0.78, 0.14) };
+            let txt = py >= 23 && py < 28 && (if view_mode == 0 {
+                p_glyph(72, px - 28, py - 23) || p_glyph(68, px - 32, py - 23) ||
+                p_glyph(50, px - 36, py - 23) || p_glyph(68, px - 40, py - 23)
+            } else if view_mode == 1 {
+                p_glyph(71, px - 30, py - 23) || p_glyph(66, px - 34, py - 23) ||
+                p_glyph(67, px - 38, py - 23)
+            } else {
+                p_glyph(68, px - 30, py - 23) || p_glyph(77, px - 34, py - 23) ||
+                p_glyph(71, px - 38, py - 23)
+            });
+            if bdr { accent } else if txt { accent } else { vec3(0.11, 0.08, 0.18) }
+        } else { c_lens };
+
+        // ---- Top-Right Interactive REW (x=256..285, y=16..34) & 2X (x=289..311, y=16..34) Pills ----
+        let c_top = if px >= 256 && px <= 285 && py >= 16 && py <= 34 {
+            let bdr = px == 256 || px == 285 || py == 16 || py == 34;
+            let accent = if rew_act != 0 { vec3(0.24, 0.96, 1.0) } else { vec3(0.46, 0.76, 0.92) };
+            let txt = py >= 23 && py < 28 && (
+                p_glyph(82, px - 265, py - 23) || p_glyph(69, px - 269, py - 23) ||
+                p_glyph(87, px - 273, py - 23)
+            );
+            if bdr { accent }
+            else if txt { if rew_act != 0 { vec3(0.05, 0.09, 0.12) } else { accent } }
+            else if rew_act != 0 { accent }
+            else { vec3(0.11, 0.08, 0.18) }
+        } else if px >= 256 && px <= 285 && py >= 36 && py <= 38 {
+            // Rewind tape charge bar (0..60 slots -> 0..29 px)
+            let fill_px = (rew_cnt * 29) / 60;
+            if (px - 256) <= fill_px { vec3(0.24, 0.86, 0.98) } else { vec3(0.12, 0.10, 0.20) }
+        } else if px >= 289 && px <= 311 && py >= 16 && py <= 34 {
+            let bdr = px == 289 || px == 311 || py == 16 || py == 34;
+            let accent = if ff_act != 0 { vec3(1.0, 0.76, 0.18) } else { vec3(0.86, 0.66, 0.34) };
+            let txt = py >= 23 && py < 28 && (
+                p_glyph(50, px - 297, py - 23) || p_glyph(88, px - 301, py - 23)
+            );
+            if bdr { accent }
+            else if txt { if ff_act != 0 { vec3(0.10, 0.07, 0.04) } else { accent } }
+            else if ff_act != 0 { accent }
+            else { vec3(0.11, 0.08, 0.18) }
+        } else { c_mode };
+
+        // ---- Left Bezel Sculpted Tactile D-Pad (center=(40, 114)) ----
+        let ddx = px - 40;
+        let ddy = py - 114;
+        let in_dp_h = abs(ddx) <= 24 && abs(ddy) <= 8;
+        let in_dp_v = abs(ddx) <= 8  && abs(ddy) <= 24;
+        let c_dpad = if in_dp_h || in_dp_v {
+            let p_r = (joy & 1) != 0 && ddx > 6;
+            let p_l = (joy & 2) != 0 && ddx < -6;
+            let p_u = (joy & 4) != 0 && ddy < -6;
+            let p_d = (joy & 8) != 0 && ddy > 6;
+            let lit = p_r || p_l || p_u || p_d;
+            let edge = (in_dp_h && abs(ddy) == 8 && abs(ddx) > 8) || (in_dp_v && abs(ddx) == 8 && abs(ddy) > 8)
+                || abs(ddx) == 24 || abs(ddy) == 24;
+            let pivot = ddx * ddx + ddy * ddy <= 22;
+            let ridge = (abs(ddx) >= 13 && abs(ddx) <= 20 && abs(ddy) <= 4 && ((ddx & 1) == 0))
+                || (abs(ddy) >= 13 && abs(ddy) <= 20 && abs(ddx) <= 4 && ((ddy & 1) == 0));
+            if edge { vec3(0.06, 0.05, 0.08) }
+            else if lit { vec3(0.42, 0.88, 1.0) }
+            else if pivot { vec3(0.10, 0.09, 0.13) }
+            else if ridge { vec3(0.24, 0.23, 0.29) }
+            else { vec3(0.16, 0.15, 0.20) }
+        } else { c_top };
+
+        // ---- Right Bezel Angled Magenta A & B Buttons ----
+        let adx = float(px) - 295.0;
+        let ady = float(py) - 102.0;
+        let ad2 = adx * adx + ady * ady;
+        let bdx = float(px) - 264.0;
+        let bdy = float(py) - 122.0;
+        let bd2 = bdx * bdx + bdy * bdy;
+        let a_on = (joy & 16) != 0;
+        let b_on = (joy & 32) != 0;
+
+        let c_ab = if ad2 <= 169.0 {
+            let a_lbl = p_glyph(65, px - 294, py - 100);
+            if ad2 >= 132.0 { vec3(0.10, 0.05, 0.12) }
+            else if a_lbl { vec3(1.0, 0.95, 0.98) }
+            else if a_on { vec3(1.0, 0.38, 0.62) }
+            else {
+                let sh = clamp(1.14 - (adx + ady) * 0.028, 0.62, 1.24);
+                vec3(0.68, 0.14, 0.36) * sh
+            }
+        } else if bd2 <= 169.0 {
+            let b_lbl = p_glyph(66, px - 263, py - 120);
+            if bd2 >= 132.0 { vec3(0.10, 0.05, 0.12) }
+            else if b_lbl { vec3(1.0, 0.95, 0.98) }
+            else if b_on { vec3(1.0, 0.38, 0.62) }
+            else {
+                let sh = clamp(1.14 - (bdx + bdy) * 0.028, 0.62, 1.24);
+                vec3(0.68, 0.14, 0.36) * sh
+            }
+        } else {
+            let spk = px >= 262 && px <= 306 && py >= 162 && py <= 204 && (((px + py) % 7) == 0) && (((px - py + 320) % 7) <= 3);
+            if spk { vec3(0.08, 0.05, 0.14) } else { c_dpad }
+        };
+
+        // ---- Bottom Bezel SELECT & START Pill Buttons ----
+        let in_sel = px >= 104 && px <= 144 && py >= 190 && py <= 203;
+        let in_str = px >= 176 && px <= 216 && py >= 190 && py <= 203;
+        let c_final = if in_sel {
+            let sel_on = (joy & 64) != 0;
+            let bdr = px == 104 || px == 144 || py == 190 || py == 203;
+            let lbl = py >= 194 && py < 199 && (
+                p_glyph(83, px - 113, py - 194) || p_glyph(69, px - 117, py - 194) ||
+                p_glyph(76, px - 121, py - 194) || p_glyph(69, px - 125, py - 194) ||
+                p_glyph(67, px - 129, py - 194) || p_glyph(84, px - 133, py - 194)
+            );
+            if bdr { vec3(0.08, 0.06, 0.12) }
+            else if lbl { vec3(0.88, 0.86, 0.94) }
+            else if sel_on { vec3(0.45, 0.78, 0.96) }
+            else { vec3(0.22, 0.21, 0.28) }
+        } else if in_str {
+            let str_on = (joy & 128) != 0;
+            let bdr = px == 176 || px == 216 || py == 190 || py == 203;
+            let lbl = py >= 194 && py < 199 && (
+                p_glyph(83, px - 187, py - 194) || p_glyph(84, px - 191, py - 194) ||
+                p_glyph(65, px - 195, py - 194) || p_glyph(82, px - 199, py - 194) ||
+                p_glyph(84, px - 203, py - 194)
+            );
+            if bdr { vec3(0.08, 0.06, 0.12) }
+            else if lbl { vec3(0.88, 0.86, 0.94) }
+            else if str_on { vec3(0.96, 0.68, 0.24) }
+            else { vec3(0.22, 0.21, 0.28) }
+        } else { c_ab };
+
+        return vec4(clamp(c_final.x, 0.0, 1.0), clamp(c_final.y, 0.0, 1.0), clamp(c_final.z, 0.0, 1.0), 1.0);
+    }
+}

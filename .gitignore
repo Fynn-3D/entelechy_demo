@@ -3,3 +3,4 @@ Thumbs.db
 *.entpkg.zip
 *.wav
 nes_craft/saves/*.field
+gb_pocket/saves/*.sav

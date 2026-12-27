@@ -1,0 +1,146 @@
+// ============================================================================
+// Entelechy Pocket · GBC — Real 4-Channel Hardware APU (`to sound`, 48 kHz)
+// ============================================================================
+use "bus.ent";
+
+kernel gb.init_apu@1 {
+    requires { field.write; }
+    output result: Rows<Vec4>; // 4 channels: x=phase, y=env_vol, z=freq_hz, w=decay_per_frame
+    compute { return vec4(0.0, 0.0, 440.0, 0.05); }
+}
+
+kernel gb.sys_apu_state@1 {
+    requires { field.read; field.write; }
+    input prev_apu: Rows<Vec4>;
+    input mem: Rows<Int as u8>;
+    output result: Rows<Vec4>;
+    compute {
+        let ch = element();
+        let st = at(prev_apu, ch);
+        let nr52 = at(mem, io_addr(0x26));
+        if (nr52 & 0x80) == 0 { return vec4(0.0, 0.0, 440.0, 0.1); }
+
+        let trig_mask = at(mem, S_APU_TRIG());
+        let triggered = ((trig_mask >>> ch) & 1) != 0;
+
+        if ch == 0 {
+            let nr10 = at(mem, io_addr(0x10));
+            let nr12 = at(mem, io_addr(0x12));
+            let raw_f = (at(mem, io_addr(0x13)) & 0xFF) | ((at(mem, io_addr(0x14)) & 7) << 8);
+            let freq = 131072.0 / max(1.0, float(2048 - raw_f));
+            let init_vol = float((nr12 >>> 4) & 0x0F) / 15.0;
+            let pace = nr12 & 7;
+            let dec = if pace == 0 { 0.02 } else { 0.28 / float(pace) };
+            let sw_dir = if (nr10 & 0x08) != 0 { -1.0 } else { 1.0 };
+            let sw_sh = nr10 & 7;
+            let n_freq = if triggered { clamp(freq, 55.0, 4000.0) }
+                else if sw_sh > 0 { clamp(st.z * (1.0 + sw_dir * 0.045), 55.0, 4000.0) }
+                else { st.z };
+            let n_vol = if triggered { init_vol } else { max(0.0, st.y - st.w) };
+            let n_ph = fract(st.x + n_freq / 60.0);
+            return vec4(n_ph, n_vol, n_freq, if triggered { dec } else { st.w });
+        }
+
+        if ch == 1 {
+            let nr22 = at(mem, io_addr(0x17));
+            let raw_f = (at(mem, io_addr(0x18)) & 0xFF) | ((at(mem, io_addr(0x19)) & 7) << 8);
+            let freq = 131072.0 / max(1.0, float(2048 - raw_f));
+            let init_vol = float((nr22 >>> 4) & 0x0F) / 15.0;
+            let pace = nr22 & 7;
+            let dec = if pace == 0 { 0.02 } else { 0.25 / float(pace) };
+            let n_freq = if triggered { clamp(freq, 55.0, 4000.0) } else { st.z };
+            let n_vol = if triggered { init_vol } else { max(0.0, st.y - st.w) };
+            let n_ph = fract(st.x + n_freq / 60.0);
+            return vec4(n_ph, n_vol, n_freq, if triggered { dec } else { st.w });
+        }
+
+        if ch == 2 {
+            let nr30 = at(mem, io_addr(0x1A));
+            let nr32 = at(mem, io_addr(0x1C));
+            let raw_f = (at(mem, io_addr(0x1D)) & 0xFF) | ((at(mem, io_addr(0x1E)) & 7) << 8);
+            let freq = 65536.0 / max(1.0, float(2048 - raw_f));
+            let sh = (nr32 >>> 5) & 3;
+            let vol = if (nr30 & 0x80) == 0 || sh == 0 { 0.0 }
+                else if sh == 1 { 1.0 } else if sh == 2 { 0.5 } else { 0.25 };
+            let n_freq = if triggered { clamp(freq, 40.0, 3500.0) } else { st.z };
+            let n_vol = if triggered { vol } else { max(0.0, st.y - 0.04) };
+            let n_ph = fract(st.x + n_freq / 60.0);
+            return vec4(n_ph, n_vol, n_freq, 0.04);
+        }
+
+        // CH4: LFSR Noise Channel
+        let nr42 = at(mem, io_addr(0x21));
+        let nr43 = at(mem, io_addr(0x22));
+        let init_vol = float((nr42 >>> 4) & 0x0F) / 15.0;
+        let pace = nr42 & 7;
+        let dec = if pace == 0 { 0.06 } else { 0.32 / float(pace) };
+        let clk_s = (nr43 >>> 4) & 15;
+        let div_c = max(1, nr43 & 7);
+        let n_rate = clamp(262144.0 / (float(div_c) * float(1 << min(10, clk_s))), 120.0, 14000.0);
+        let n_vol = if triggered { init_vol } else { max(0.0, st.y - st.w) };
+        return vec4(fract(st.x + 0.37), n_vol, n_rate, if triggered { dec } else { st.w });
+    }
+}
+
+fn square_duty(phase: Float, duty_bits: Int) -> Float {
+    let thr = if duty_bits == 0 { 0.125 }
+        else if duty_bits == 1 { 0.25 }
+        else if duty_bits == 2 { 0.50 }
+        else { 0.75 };
+    return if fract(phase) < thr { 1.0 } else { -1.0 };
+}
+
+kernel gb.apu_mix@1 {
+    requires { field.read; field.write; time.read; }
+    input apu: Rows<Vec4>;
+    input mem: Rows<Int as u8>;
+    output result: Rows<Vec2>; // 800 stereo PCM samples per frame @ 48 kHz
+    compute {
+        let idx = element();
+        let nr52 = at(mem, io_addr(0x26));
+        if (nr52 & 0x80) == 0 || at(mem, S_REW_ACT()) != 0 { return vec2(0.0, 0.0); }
+
+        let sr = max(22050.0, float(rate()));
+        let t_off = float(idx) / sr;
+        let fade_k = float(idx) / 800.0;
+
+        let c0 = at(apu, 0);
+        let d0 = (at(mem, io_addr(0x11)) >>> 6) & 3;
+        let v0 = max(0.0, c0.y - c0.w * fade_k);
+        let s0 = square_duty(c0.x + c0.z * t_off, d0) * v0 * 0.24;
+
+        let c1 = at(apu, 1);
+        let d1 = (at(mem, io_addr(0x16)) >>> 6) & 3;
+        let v1 = max(0.0, c1.y - c1.w * fade_k);
+        let s1 = square_duty(c1.x + c1.z * t_off, d1) * v1 * 0.22;
+
+        let c2 = at(apu, 2);
+        let v2 = max(0.0, c2.y - c2.w * fade_k);
+        let w_pos = int(floor(fract(c2.x + c2.z * t_off) * 32.0)) & 31;
+        let wb = at(mem, io_addr(0x30 + (w_pos >>> 1)));
+        let nib = if (w_pos & 1) == 0 { (wb >>> 4) & 0x0F } else { wb & 0x0F };
+        let s2 = (float(nib) / 7.5 - 1.0) * v2 * 0.24;
+
+        let c3 = at(apu, 3);
+        let v3 = max(0.0, c3.y - c3.w * fade_k);
+        let n_step = int(floor(t_off * c3.z + c3.x * 1000.0));
+        let h_n = (mul_wrap(n_step, 1103515245) ^ (n_step >>> 3)) & 1;
+        let s3 = (if h_n != 0 { 1.0 } else { -1.0 }) * v3 * 0.28;
+
+        let nr51 = at(mem, io_addr(0x25));
+        let nr50 = at(mem, io_addr(0x24));
+        let vl = float(((nr50 >>> 4) & 7) + 1) / 8.0;
+        let vr = float((nr50 & 7) + 1) / 8.0;
+
+        let left = ((if (nr51 & 0x10) != 0 { s0 } else { 0.0 })
+            + (if (nr51 & 0x20) != 0 { s1 } else { 0.0 })
+            + (if (nr51 & 0x40) != 0 { s2 } else { 0.0 })
+            + (if (nr51 & 0x80) != 0 { s3 } else { 0.0 })) * vl;
+        let right = ((if (nr51 & 0x01) != 0 { s0 } else { 0.0 })
+            + (if (nr51 & 0x02) != 0 { s1 } else { 0.0 })
+            + (if (nr51 & 0x04) != 0 { s2 } else { 0.0 })
+            + (if (nr51 & 0x08) != 0 { s3 } else { 0.0 })) * vr;
+
+        return vec2(clamp(left, -0.85, 0.85), clamp(right, -0.85, 0.85));
+    }
+}
