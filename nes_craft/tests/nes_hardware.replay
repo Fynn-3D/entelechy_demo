@@ -1,0 +1,47 @@
+scene nes_hardware.esn
+
+# Run 4 frames of synthetic 6502 hardware verification ROM + VRC6/MMC5/Sunsoft-5B expansion audio
+frame 0.0 to 0.066667 every 0.016667
+
+# 1. Verify all 6 Unofficial RMW + ALU opcode families (SLO, RLA, SRE, RRA, DCP, ISB) + 0xEB SBC!
+#    $10=16, $30=48, $11=17, $31=49, $12=18, $32=50, $13=19, $33=51, $14=20, $34=52, $15=21, $35=53, $36=54
+expect cpu_6502.bus[16] = 2
+expect cpu_6502.bus[48] = 6
+expect cpu_6502.bus[17] = 129
+expect cpu_6502.bus[49] = 129
+expect cpu_6502.bus[18] = 2
+expect cpu_6502.bus[50] = 131
+expect cpu_6502.bus[19] = 130
+expect cpu_6502.bus[51] = 131
+expect cpu_6502.bus[20] = 131
+expect cpu_6502.bus[52] = 3
+expect cpu_6502.bus[21] = 3
+expect cpu_6502.bus[53] = 128
+expect cpu_6502.bus[54] = 112
+
+# 2. Verify $4014 OAM DMA transferred all 9 sprites into PPU OAM (0x0800=2048..2083) and completed stall cleanly (0x11BD=4541)!
+expect cpu_6502.bus[2048] = 15
+expect cpu_6502.bus[2049] = 1
+expect cpu_6502.bus[2051] = 16
+expect cpu_6502.bus[2080] = 15
+expect cpu_6502.bus[2081] = 1
+expect cpu_6502.bus[4541] = 0
+
+# 3. Verify BOTH Dot-Accurate Sprite-0 Hit ($40) AND Hardware 8-Sprite Overflow ($20) fired ($37=55 -> $60 = 96)!
+expect cpu_6502.bus[55] = 96
+
+# 4. Verify BOTH $4017 4-Step Frame IRQ ($40) AND DMC Completion IRQ ($80) fired ($21=33 -> $C0 = 192; $22=34 >= 2)!
+expect cpu_6502.bus[33] = 192
+expect cpu_6502.bus[34] >= 2
+
+# 5. Verify all 3 Famicom Expansion Audio Chips synthesize active, clean 48kHz audio!
+expect vrc6_energy.result[0] > 10.0
+expect mmc5_energy.result[0] > 10.0
+expect ay5b_energy.result[0] > 5.0
+
+show cpu_6502.bus[55]
+show cpu_6502.bus[33]
+show cpu_6502.bus[34]
+show vrc6_energy.result[0]
+show mmc5_energy.result[0]
+show ay5b_energy.result[0]

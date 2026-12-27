@@ -337,18 +337,21 @@ kernel nes.ppu_2c02@1 {
     }
 }
 
-/// Live Hardware CHR Pattern Table Debugger Chip (`256x128` — previews BOTH 256-tile CHR banks live in Studio!).
-@domain(256, 128)
+/// Live Hardware CHR Pattern Table Debugger Chip (`256x128`, shrinks to `1x1` when PiP is off!).
 kernel nes.chr_viewer@1 {
     requires { field.read; field.write; }
     input shelf: Rows<Int>;
     input cart: Rows<CartInfo>;
     input bus: Rows<Int>;
+    input dims: Rows<Int>;
     @param(min = 0, max = 7, step = 1)
     param palette_slot: Int = 0;
     output result: Image;
 
     compute {
+        if at(dims, 0) <= 1 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
         let p = icoord();
         let c = at(cart, 0);
         if c.valid == 0 {
@@ -400,8 +403,8 @@ kernel nes.crt_tv@1 {
         let cx = if show_debug_pip { 0.39 } else { 0.50 };
         let s_uv = (uv_win - vec2(cx, 0.5)) / vec2(scale_x * margin, scale_y * margin) + vec2(0.5, 0.5);
 
-        // Composite Crisp Top Famicom OSD Cartridge & Save Status Banner when visible!
-        if uv_win.y < 0.048 && uv_win.x > 0.05 && uv_win.x < 0.95 {
+        // Composite Crisp Top Famicom OSD Cartridge & Save Status Banner ONLY when active (`size(osd).x > 1.5`)!
+        if size(osd).x > 1.5 && uv_win.y < 0.048 && uv_win.x > 0.05 && uv_win.x < 0.95 {
             let ou = (uv_win.x - 0.05) / 0.90;
             let ov = uv_win.y / 0.048;
             let op = ivec2(clamp(int(floor(ou * 384.0)), 0, 383), clamp(int(floor(ov * 16.0)), 0, 15));
@@ -413,7 +416,7 @@ kernel nes.crt_tv@1 {
         }
 
         // Optional Live Hardware Debugger Picture-in-Picture (CHR Pattern Table + APU Scope) on right side panel!
-        if show_debug_pip && uv_win.x > 0.745 && uv_win.x < 0.980 {
+        if show_debug_pip && size(chr_view).x > 1.5 && uv_win.x > 0.745 && uv_win.x < 0.980 {
             if uv_win.y > 0.08 && uv_win.y < 0.44 {
                 let cu = (uv_win.x - 0.752) / 0.221;
                 let cv = (uv_win.y - 0.09) / 0.34;
@@ -423,7 +426,7 @@ kernel nes.crt_tv@1 {
                 let cp = ivec2(clamp(int(floor(cu * 256.0)), 0, 255), clamp(int(floor(cv * 128.0)), 0, 127));
                 return vec4(at(chr_view, cp).xyz, 1.0);
             }
-            if uv_win.y > 0.49 && uv_win.y < 0.71 {
+            if size(apu_scope).x > 1.5 && uv_win.y > 0.49 && uv_win.y < 0.71 {
                 let su = (uv_win.x - 0.752) / 0.221;
                 let sv = (uv_win.y - 0.50) / 0.20;
                 if su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0 {
@@ -476,8 +479,8 @@ kernel nes.crt_tv@1 {
             }
         };
 
-        // Composite Interactive Famicom EverDrive Cartridge Shelf Menu (`Tab` key!) cleanly over centered 4:3 frame!
-        if s_uv.x >= 0.03 && s_uv.x <= 0.97 && s_uv.y >= 0.04 && s_uv.y <= 0.96 {
+        // Composite Interactive Famicom EverDrive Cartridge Shelf Menu ONLY when open (`size(menu).x > 1.5`)!
+        if size(menu).x > 1.5 && s_uv.x >= 0.03 && s_uv.x <= 0.97 && s_uv.y >= 0.04 && s_uv.y <= 0.96 {
             let mu = (s_uv.x - 0.03) / 0.94;
             let mv = (s_uv.y - 0.04) / 0.92;
             let mp = ivec2(clamp(int(floor(mu * 320.0)), 0, 319), clamp(int(floor(mv * 240.0)), 0, 239));

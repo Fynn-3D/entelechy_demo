@@ -1,0 +1,319 @@
+// NES Craft — Pure Entelechy Silicon Hardware Verification Scene (`tests/nes_hardware.esn`)!
+// Directly verifies on real `nes.cpu_6502@1` + `nes.apu_2a03@1` silicon:
+//   1. All 6 Unofficial RMW+ALU opcode families (`SLO/RLA/SRE/RRA/DCP/ISB`) + `0xEB SBC` + page-cross timing
+//   2. `$4014` OAM DMA 256-byte transfer + 513/514-cycle CPU stall accounting
+//   3. Dot-accurate X-pixel Sprite-0 Hit (`$2002` bit 6) & Hardware 8-Sprite Overflow (`$2002` bit 5)
+//   4. `$4017` 4-Step Frame IRQ, `$4015` read-clear & DMC completion IRQ (`$4010` bit 7)
+//   5. Konami VRC6 (`Mapper 24`), Nintendo MMC5 (`Mapper 5`) & Sunsoft 5B (`Mapper 69`) 48kHz expansion audio output
+
+use "../kernels/";
+
+// Synthetic 16KB PRG + 8KB CHR in-memory test cartridge executing real 6502 machine code!
+kernel hw.test_rom@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+
+    compute {
+        let i = element();
+        // CHR bank (offset 16384..24575): tile 1 (`offset 16384 + 16..31`) is solid opaque (`0xFF`)
+        if i >= 16400 && i < 16416 {
+            return 0xFF;
+        }
+        // Vectors at $FFFA-$FFFF (PRG offset 0x3FFA..0x3FFF):
+        //   NMI = $8200, RESET = $8000, IRQ = $8100
+        if i == 0x3FFA { return 0x00; }
+        if i == 0x3FFB { return 0x82; }
+        if i == 0x3FFC { return 0x00; }
+        if i == 0x3FFD { return 0x80; }
+        if i == 0x3FFE { return 0x00; }
+        if i == 0x3FFF { return 0x81; }
+
+        // IRQ handler at $8100 (PRG offset 0x0100):
+        //   PHA; LDA $4015; STA $20 (accumulate bits into $21); INC $22; PLA; RTI
+        if i >= 0x0100 && i < 0x0120 {
+            return match i - 0x0100 {
+                0x00 => 0x48,                   // PHA
+                0x01 => 0xAD, 0x02 => 0x15, 0x03 => 0x40, // LDA $4015 (reads & clears Frame IRQ)
+                0x04 => 0x85, 0x05 => 0x20,     // STA $20 (last $4015 status)
+                0x06 => 0x05, 0x07 => 0x21,     // ORA $21
+                0x08 => 0x85, 0x09 => 0x21,     // STA $21 (OR of all IRQ statuses seen: expects $C0!)
+                0x0A => 0x29, 0x0B => 0x80,     // AND #$80 (DMC IRQ?)
+                0x0C => 0xF0, 0x0D => 0x05,     // BEQ +5
+                0x0E => 0xA9, 0x0F => 0x00,     // LDA #$00
+                0x10 => 0x8D, 0x11 => 0x15, 0x12 => 0x40, // STA $4015 (ack DMC IRQ)
+                0x13 => 0xE6, 0x14 => 0x22,     // INC $22 (IRQ count)
+                0x15 => 0x68,                   // PLA
+                0x16 => 0x40,                   // RTI
+                _ => 0xEA,
+            };
+        }
+
+        // NMI handler at $8200: RTI
+        if i == 0x0200 { return 0x40; }
+
+        // RESET program at $8000 (PRG offset 0x0000..0x00EF):
+        if i < 0x00F0 {
+            return match i {
+                // ---- A. Test all 6 Unofficial RMW+ALU opcodes + 0xEB SBC ----
+                0x00 => 0x78,                   // SEI
+                0x01 => 0xA2, 0x02 => 0xFF,     // LDX #$FF
+                0x03 => 0x9A,                   // TXS
+                // Seed zero-page test bytes $10..$15
+                0x04 => 0xA9, 0x05 => 0x81, 0x06 => 0x85, 0x07 => 0x10, // $10 = 0x81
+                0x08 => 0xA9, 0x09 => 0x40, 0x0A => 0x85, 0x0B => 0x11, // $11 = 0x40
+                0x0C => 0xA9, 0x0D => 0x05, 0x0E => 0x85, 0x0F => 0x12, // $12 = 0x05
+                0x10 => 0xA9, 0x11 => 0x04, 0x12 => 0x85, 0x13 => 0x13, // $13 = 0x04
+                0x14 => 0xA9, 0x15 => 0x84, 0x16 => 0x85, 0x17 => 0x14, // $14 = 0x84
+                0x18 => 0xA9, 0x19 => 0x02, 0x1A => 0x85, 0x1B => 0x15, // $15 = 0x02
+
+                // 1) SLO $10: ASL $10 (0x81 -> 0x02, C=1) + ORA A (0x04 | 0x02 = 0x06)
+                0x1C => 0xA9, 0x1D => 0x04,
+                0x1E => 0x07, 0x1F => 0x10,     // SLO $10
+                0x20 => 0x85, 0x21 => 0x30,     // $30 = 0x06 (expect 6)
+
+                // 2) RLA $11: ROL $11 (0x40 with C=1 -> 0x81, C=0) + AND A (0xFF & 0x81 = 0x81)
+                0x22 => 0xA9, 0x23 => 0xFF,
+                0x24 => 0x27, 0x25 => 0x11,     // RLA $11
+                0x26 => 0x85, 0x27 => 0x31,     // $31 = 0x81 (expect 129)
+
+                // 3) SRE $12: LSR $12 (0x05 -> 0x02, C=1) + EOR A (0x81 ^ 0x02 = 0x83)
+                0x28 => 0x47, 0x29 => 0x12,     // SRE $12
+                0x2A => 0x85, 0x2B => 0x32,     // $32 = 0x83 (expect 131)
+
+                // 4) RRA $13: ROR $13 (0x04 with C=1 -> 0x82, C=0) + ADC A (0x01 + 0x82 = 0x83)
+                0x2C => 0xA9, 0x2D => 0x01,
+                0x2E => 0x67, 0x2F => 0x13,     // RRA $13
+                0x30 => 0x85, 0x31 => 0x33,     // $33 = 0x83 (expect 131)
+
+                // 5) DCP $14: DEC $14 (0x84 -> 0x83) + CMP A (0x83 == 0x83 -> Z=1, C=1)
+                0x32 => 0xC7, 0x33 => 0x14,     // DCP $14
+                0x34 => 0x08, 0x35 => 0x68,     // PHP; PLA (capture flags in A)
+                0x36 => 0x29, 0x37 => 0x03,     // AND #$03 (Z | C)
+                0x38 => 0x85, 0x39 => 0x34,     // $34 = 0x03 (expect 3)
+
+                // 6) ISB $15: INC $15 (0x02 -> 0x03) + SBC A (0x83 - 0x03 = 0x80 with C=1)
+                0x3A => 0xA9, 0x3B => 0x83,
+                0x3C => 0x38,                   // SEC
+                0x3D => 0xE7, 0x3E => 0x15,     // ISB $15
+                0x3F => 0x85, 0x40 => 0x35,     // $35 = 0x80 (expect 128)
+
+                // 7) Unofficial SBC #imm (0xEB): 0x80 - 0x10 = 0x70
+                0x41 => 0xEB, 0x42 => 0x10,
+                0x43 => 0x85, 0x44 => 0x36,     // $36 = 0x70 (expect 112)
+
+                // ---- B. Setup BG tile 1 at Nametable (0,0..31,2) & 9 opaque OAM sprites on y=16 via $4014 DMA! ----
+                // Write Nametable $2040..$2047 = tile 1 (row y=16..23)
+                0x45 => 0xA9, 0x46 => 0x20, 0x47 => 0x8D, 0x48 => 0x06, 0x49 => 0x20, // STA $2006 (#$20)
+                0x4A => 0xA9, 0x4B => 0x40, 0x4C => 0x8D, 0x4D => 0x06, 0x4E => 0x20, // STA $2006 (#$40)
+                0x4F => 0xA9, 0x50 => 0x01,
+                0x51 => 0xA2, 0x52 => 0x08,
+                // loop write 8 tiles
+                0x53 => 0x8D, 0x54 => 0x07, 0x55 => 0x20, // STA $2007
+                0x56 => 0xCA,                   // DEX
+                0x57 => 0xD0, 0x58 => 0xFA,     // BNE -6
+
+                // Populate shadow OAM at $0200..$0223 with 9 sprites at Y=15 (screen y=16), Tile=1, Attr=0, X=16+k*8
+                0x59 => 0xA2, 0x5A => 0x00,
+                0x5B => 0xA0, 0x5C => 0x10,     // Y reg = initial X (16)
+                // loop 9 sprites (X = 0,4,8,...,32 -> stop at 36)
+                0x5D => 0xA9, 0x5E => 0x0F, 0x5F => 0x9D, 0x60 => 0x00, 0x61 => 0x02, // $0200,X = 15 (y=16)
+                0x62 => 0xA9, 0x63 => 0x01, 0x64 => 0x9D, 0x65 => 0x01, 0x66 => 0x02, // $0201,X = 1 (opaque tile)
+                0x67 => 0xA9, 0x68 => 0x00, 0x69 => 0x9D, 0x6A => 0x02, 0x6B => 0x02, // $0202,X = 0
+                0x6C => 0x98, 0x6D => 0x9D, 0x6E => 0x03, 0x6F => 0x02,               // $0203,X = Y (x pos)
+                0x70 => 0xC8, 0x71 => 0xC8, 0x72 => 0xC8, 0x73 => 0xC8,               // INY x4
+                0x74 => 0xE8, 0x75 => 0xE8, 0x76 => 0xE8, 0x77 => 0xE8,               // INX x4
+                0x78 => 0xE0, 0x79 => 0x24,     // CPX #36 (9 sprites * 4)
+                0x7A => 0xD0, 0x7B => 0xE1,     // BNE -31 (back to 0x5D)
+
+                // Reset scroll to (0,0), enable BG+Sprites ($2001 = $1E), trigger $4014 OAM DMA from page $02!
+                0x7C => 0xA9, 0x7D => 0x00,
+                0x7E => 0x8D, 0x7F => 0x05, 0x80 => 0x20, // STA $2005 (X=0)
+                0x81 => 0x8D, 0x82 => 0x05, 0x83 => 0x20, // STA $2005 (Y=0)
+                0x84 => 0xA9, 0x85 => 0x1E,
+                0x86 => 0x8D, 0x87 => 0x01, 0x88 => 0x20, // STA $2001 (enable BG+Sprites)
+                0x89 => 0xA9, 0x8A => 0x02,
+                0x8B => 0x8D, 0x8C => 0x14, 0x8D => 0x40, // STA $4014 (OAM DMA + 513/514 stall!)
+
+                // ---- C. Enable 4-Step Frame IRQ ($4017 = 0) & 1-Byte DMC Completion IRQ ($4010 = $8F) + CLI! ----
+                0x8E => 0xA9, 0x8F => 0x00,
+                0x90 => 0x8D, 0x91 => 0x17, 0x92 => 0x40, // STA $4017 (4-step, Frame IRQ enabled)
+                0x93 => 0xA9, 0x94 => 0x8F,
+                0x95 => 0x8D, 0x96 => 0x10, 0x97 => 0x40, // STA $4010 (DMC IRQ enable, fastest rate 54 cyc/bit)
+                0x98 => 0xA9, 0x99 => 0x00,
+                0x9A => 0x8D, 0x9B => 0x13, 0x9C => 0x40, // STA $4013 (1 byte sample length)
+                0x9D => 0xA9, 0x9E => 0x10,
+                0x9F => 0x8D, 0xA0 => 0x15, 0xA1 => 0x40, // STA $4015 (start DMC -> fires DMC IRQ after ~432 cyc!)
+                0xA2 => 0x58,                   // CLI (enable IRQ!)
+
+                // ---- D. Main loop: sample $2002 into $37 (capturing Sprite-0 bit 6 + Overflow bit 5) ----
+                // Wait in tight loop reading $2002 and OR-ing bits 5..6 into $37
+                0xA3 => 0xAD, 0xA4 => 0x02, 0xA5 => 0x20, // LDA $2002
+                0xA6 => 0x29, 0xA7 => 0x60,     // AND #$60 (Sprite-0 Hit | 8-Sprite Overflow)
+                0xA8 => 0x05, 0xA9 => 0x37,     // ORA $37
+                0xAA => 0x85, 0xAB => 0x37,     // STA $37 (expect $60 = 96!)
+                0xAC => 0x4C, 0xAD => 0xA3, 0xAE => 0x80, // JMP $80A3
+                _ => 0xEA,
+            };
+        }
+        return 0;
+    }
+}
+
+kernel hw.test_cart@1 {
+    requires { field.write; }
+    output result: Rows<CartInfo>;
+    compute {
+        return CartInfo {
+            valid: 1, cart_count: 1, slot_idx: 0,
+            rom_offset: 0, rom_size: 24576, prg_banks: 1, chr_banks: 1,
+            mapper: 0, mirroring: 1, cart_hash: 1234567, body_hash: 1234567,
+            name_w0: 0, name_w1: 0, name_w2: 0,
+        };
+    }
+}
+
+kernel hw.zero_joy@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
+// Synthetic VRC6 / MMC5 / Sunsoft-5B Expansion Audio verification driver -> fills vframe via real `apu_snapshot_exp_scanline`!
+kernel hw.exp_vframe@1 {
+    requires { field.read; field.write; }
+    input bus_in: Rows<Int>;
+    param chip_mapper: Int = 24;
+    memory bus_tmp: Rows<Int>;
+    memory vf_out: Rows<Int>;
+    output result: Rows<Int>;
+
+    scan over bus_in with acc = 0 {
+        let idx = sample(bus_in);
+        if idx != 0 { return acc; }
+        let c = CartInfo {
+            valid: 1, cart_count: 1, slot_idx: 0,
+            rom_offset: 0, rom_size: 24576, prg_banks: 1, chr_banks: 1,
+            mapper: chip_mapper, mirroring: 1, cart_hash: 99, body_hash: 99,
+            name_w0: 0, name_w1: 0, name_w2: 0,
+        };
+        let _init = put(bus_tmp, r_init(), 99);
+        if chip_mapper == 24 {
+            // VRC6 Pulse 1 + Sawtooth
+            let _a = mapper_write_high(c, bus_tmp, 0x9000, 0x3F); // duty 3, vol 15
+            let _b = mapper_write_high(c, bus_tmp, 0x9001, 0x80); // period lo
+            let _c = mapper_write_high(c, bus_tmp, 0x9002, 0x80); // enable
+            let _d = mapper_write_high(c, bus_tmp, 0xB000, 0x20); // saw rate 32
+            let _e = mapper_write_high(c, bus_tmp, 0xB001, 0x90);
+            let _f = mapper_write_high(c, bus_tmp, 0xB002, 0x80);
+        } else if chip_mapper == 5 {
+            // MMC5 Pulse 1 + 8-bit PCM
+            let _a = mapper_write_low(c, bus_tmp, 0x5015, 0x01);
+            let _b = mapper_write_low(c, bus_tmp, 0x5000, 0xBF); // duty 2, const vol 15
+            let _c = mapper_write_low(c, bus_tmp, 0x5002, 0xA0);
+            let _d = mapper_write_low(c, bus_tmp, 0x5003, 0x08);
+            let _e = mapper_write_low(c, bus_tmp, 0x5011, 0x60);
+        } else {
+            // Sunsoft 5B AY-3-8910 Tone A
+            let _a = mapper_write_high(c, bus_tmp, 0xC000, 0x00);
+            let _b = mapper_write_high(c, bus_tmp, 0xE000, 0x70);
+            let _c = mapper_write_high(c, bus_tmp, 0xC000, 0x01);
+            let _d = mapper_write_high(c, bus_tmp, 0xE000, 0x00);
+            let _e = mapper_write_high(c, bus_tmp, 0xC000, 0x07);
+            let _f = mapper_write_high(c, bus_tmp, 0xE000, 0x3E); // enable Ch A
+            let _g = mapper_write_high(c, bus_tmp, 0xC000, 0x08);
+            let _h = mapper_write_high(c, bus_tmp, 0xE000, 0x0F); // max vol
+        }
+        let _snap = loop 262 with sl = 0 {
+            let _s = apu_snapshot_exp_scanline(c, bus_tmp, vf_out, sl);
+            sl + 1
+        };
+        return 1;
+    }
+}
+
+kernel hw.audio_energy@1 {
+    requires { field.read; field.write; }
+    input audio: Rows<Vec2>;
+    output result: Rows<Float>;
+    compute {
+        let sum = loop 800 with acc = 0.0 {
+            acc + abs(at(audio, index()).x)
+        };
+        return sum;
+    }
+}
+
+node rom: hw.test_rom@1 { domain = 24576; }
+node cart: hw.test_cart@1 { domain = 1; }
+node joy: hw.zero_joy@1 { domain = 1; }
+node console_seed: nes.console_seed@1 { domain = 1; }
+node boot_bus: nes.boot_bus@1 { domain = 25600; }
+node boot_vframe: nes.boot_vframe@1 { domain = 8192; }
+node sram_empty: nes.sram_empty@1 { domain = 65552; }
+node ntsc_clock: nes.ntsc_clock@1 { domain = 262; }
+node tick1: nes.storage_tick@1 { domain = 1; }
+node audio_ticks: nes.audio_ticks@1 { domain = 800; }
+node apu_seed: nes.apu_state_seed@1 { domain = 24; }
+
+node cpu_6502: nes.cpu_6502@1 {
+    scanlines <- ntsc_clock.result;
+    rom <- rom.result;
+    cart <- cart.result;
+    joypad <- joy.result;
+    console <- console_seed.result;
+    sram_vault <- sram_empty.result;
+    quickstate <- boot_bus.result;
+    bus <~ cpu_6502.bus from boot_bus.result;
+    vframe <~ cpu_6502.vframe from boot_vframe.result;
+}
+
+// Verify VRC6 (Mapper 24), MMC5 (Mapper 5) & Sunsoft 5B (Mapper 69) expansion audio synthesis!
+node vrc6_drv: hw.exp_vframe@1 {
+    bus_in <- tick1.result;
+    chip_mapper = 24;
+    bus_tmp <~ vrc6_drv.bus_tmp from boot_bus.result;
+    vf_out <~ vrc6_drv.vf_out from boot_vframe.result;
+}
+node apu_vrc6: nes.apu_2a03@1 {
+    samples <- audio_ticks.result;
+    bus <- vrc6_drv.bus_tmp;
+    vframe <- vrc6_drv.vf_out;
+    console <- console_seed.result;
+    apu_st <~ apu_vrc6.apu_st from apu_seed.result;
+}
+node vrc6_energy: hw.audio_energy@1 { domain = 1; audio <- apu_vrc6.result; }
+
+node mmc5_drv: hw.exp_vframe@1 {
+    bus_in <- tick1.result;
+    chip_mapper = 5;
+    bus_tmp <~ mmc5_drv.bus_tmp from boot_bus.result;
+    vf_out <~ mmc5_drv.vf_out from boot_vframe.result;
+}
+node apu_mmc5: nes.apu_2a03@1 {
+    samples <- audio_ticks.result;
+    bus <- mmc5_drv.bus_tmp;
+    vframe <- mmc5_drv.vf_out;
+    console <- console_seed.result;
+    apu_st <~ apu_mmc5.apu_st from apu_seed.result;
+}
+node mmc5_energy: hw.audio_energy@1 { domain = 1; audio <- apu_mmc5.result; }
+
+node ay5b_drv: hw.exp_vframe@1 {
+    bus_in <- tick1.result;
+    chip_mapper = 69;
+    bus_tmp <~ ay5b_drv.bus_tmp from boot_bus.result;
+    vf_out <~ ay5b_drv.vf_out from boot_vframe.result;
+}
+node apu_ay5b: nes.apu_2a03@1 {
+    samples <- audio_ticks.result;
+    bus <- ay5b_drv.bus_tmp;
+    vframe <- ay5b_drv.vf_out;
+    console <- console_seed.result;
+    apu_st <~ apu_ay5b.apu_st from apu_seed.result;
+}
+node ay5b_energy: hw.audio_energy@1 { domain = 1; audio <- apu_ay5b.result; }
+
+output cpu_bus <- cpu_6502.bus;
+output vrc6_out <- vrc6_energy.result;
+output mmc5_out <- mmc5_energy.result;
+output ay5b_out <- ay5b_energy.result;

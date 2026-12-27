@@ -1,6 +1,6 @@
-// NES Craft — Universal 38-Mapper Register I/O & Hardware Scanline/Cycle IRQ Timers (`nes_mappers_io.ent`)!
-// Companion chip to `nes_mappers.ent`: handles `$4020-$5FFF` expansion registers, `$8000-$FFFF` bank writes,
-// and scanline + CPU-cycle hardware IRQ counters across all 38 supported iNES Mappers!
+// NES Craft — Universal 55-Mapper Register I/O, Expansion Audio (VRC6/MMC5/5B) & Hardware IRQ Timers (`nes_mappers_io.ent`)!
+// Companion chip to `nes_mappers.ent`: handles `$4020-$5FFF` expansion registers, `$8000-$FFFF` bank & audio writes,
+// and scanline + CPU-cycle hardware IRQ counters across all 55 supported iNES Mappers!
 
 use "nes_bus.ent";
 use "nes_mappers.ent";
@@ -12,6 +12,11 @@ fn mapper_read_low(cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
         return at(bus, b_exram() + (addr - 0x5000)) & 0xFF;
     }
     if m == 5 {
+        if addr == 0x5015 {
+            let s0 = if at(bus, r_exp_reg(11)) > 0 { 1 } else { 0 };
+            let s1 = if at(bus, r_exp_reg(12)) > 0 { 2 } else { 0 };
+            return s0 | s1;
+        }
         if addr == 0x5204 {
             let st = (if at(bus, r_irq_pending()) != 0 { 0x80 } else { 0 }) | (if at(bus, r_mp_aux(7)) != 0 { 0x40 } else { 0 });
             let _c = put(bus, r_irq_pending(), 0);
@@ -41,7 +46,7 @@ fn mapper_read_low(cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int {
     return 0;
 }
 
-// Low-Space Expansion Register Write (`$4020-$5FFF`: MMC5, Namco 163, NINA 79/113, Nanjing 162/163, Waixing 164/178)!
+// Low-Space Expansion Register Write (`$4020-$5FFF`: MMC5 + Audio, Namco 163, NINA 79/113, Nanjing 162/163, Waixing 164/178)!
 fn mapper_write_low(cart: CartInfo, bus: Rows<Int>, addr: Int, v: Int) -> Int {
     let m = cart.mapper;
     if m == 4 && addr >= 0x5000 && addr < 0x5800 {
@@ -67,6 +72,29 @@ fn mapper_write_low(cart: CartInfo, bus: Rows<Int>, addr: Int, v: Int) -> Int {
         }
     }
     if m == 5 {
+        // MMC5 Expansion Audio (`$5000-$5007` 2 extra Pulses, `$5010` PCM mode, `$5011` 8-bit PCM, `$5015` enable)!
+        if addr >= 0x5000 && addr <= 0x5007 {
+            let k = addr - 0x5000;
+            let _w = put(bus, r_exp_reg(k), v);
+            let en = at(bus, r_exp_reg(10));
+            if k == 3 {
+                let _e = put(bus, r_exp_reg(13), at(bus, r_exp_reg(13)) | 0x100);
+                if (en & 1) != 0 { let _l = put(bus, r_exp_reg(11), ((v >>> 3) & 31) * 4 + 4); }
+            }
+            if k == 7 {
+                let _e = put(bus, r_exp_reg(14), at(bus, r_exp_reg(14)) | 0x100);
+                if (en & 2) != 0 { let _l = put(bus, r_exp_reg(12), ((v >>> 3) & 31) * 4 + 4); }
+            }
+            return v;
+        }
+        if addr == 0x5010 { return put(bus, r_exp_reg(8), v); }
+        if addr == 0x5011 { return put(bus, r_exp_reg(9), v); }
+        if addr == 0x5015 {
+            let _w = put(bus, r_exp_reg(10), v & 3);
+            if (v & 1) == 0 { let _c0 = put(bus, r_exp_reg(11), 0); }
+            if (v & 2) == 0 { let _c1 = put(bus, r_exp_reg(12), 0); }
+            return v;
+        }
         if addr == 0x5100 { return put(bus, r_mp_aux(0), v & 3); }
         if addr == 0x5101 { return put(bus, r_mp_aux(1), v & 3); }
         if addr == 0x5105 {
@@ -301,18 +329,24 @@ fn mapper_write_high(cart: CartInfo, bus: Rows<Int>, a: Int, v: Int) -> Int {
         return v;
     }
 
-    // 4. Konami VRC6 (`24, 26`)
+    // 4. Konami VRC6 (`24, 26` — Bank Switching + 3-Channel Expansion Audio: Pulse 1, Pulse 2, Sawtooth!)
     if is_vrc6(m) {
         let va = vrc_sub_addr(m, a);
         let hi = va & 0xF000;
         let lo = va & 3;
         if hi == 0x8000 { return put(bus, r_mp_prg(0), v & 0x0F); }
-        if hi == 0xC000 { return put(bus, r_mp_prg(1), v & 0x1F); }
-        if hi == 0xB000 && lo == 3 {
+        if hi == 0x9000 {
+            if lo < 3 { return put(bus, r_exp_reg(lo), v); }
+            return put(bus, r_exp_reg(9), v);
+        }
+        if hi == 0xA000 && lo < 3 { return put(bus, r_exp_reg(3 + lo), v); }
+        if hi == 0xB000 {
+            if lo < 3 { return put(bus, r_exp_reg(6 + lo), v); }
             let mm = (v >>> 2) & 3;
             let mir = if mm == 0 { 1 } else if mm == 1 { 0 } else if mm == 2 { 2 } else { 3 };
             return put(bus, r_map_mir(), mir);
         }
+        if hi == 0xC000 { return put(bus, r_mp_prg(1), v & 0x1F); }
         if hi == 0xD000 { return put(bus, r_mp_chr(lo), v); }
         if hi == 0xE000 { return put(bus, r_mp_chr(4 + lo), v); }
         if hi == 0xF000 {
@@ -382,7 +416,7 @@ fn mapper_write_high(cart: CartInfo, bus: Rows<Int>, a: Int, v: Int) -> Int {
         return v;
     }
 
-    // 7. Sunsoft FME-7 / 5B (`69` — Batman RoJ, Gimmick!) & Sunsoft-4 (`68`)
+    // 7. Sunsoft FME-7 / 5B (`69` — Batman RoJ, Gimmick! + AY-3-8910 3-Ch Audio) & Sunsoft-4 (`68`)
     if m == 69 {
         if a < 0xA000 { return put(bus, r_mp_aux(0), v & 0x0F); }
         if a < 0xC000 {
@@ -401,7 +435,9 @@ fn mapper_write_high(cart: CartInfo, bus: Rows<Int>, a: Int, v: Int) -> Int {
             if cmd == 14 { return put(bus, r_mp_aux(1), (at(bus, r_mp_aux(1)) & 0xFF00) | v); }
             if cmd == 15 { return put(bus, r_mp_aux(1), (at(bus, r_mp_aux(1)) & 0x00FF) | (v << 8)); }
         }
-        return v;
+        // Sunsoft 5B AY-3-8910 Expansion Audio: `$C000-$DFFF` reg select, `$E000-$FFFF` reg data!
+        if a < 0xE000 { return put(bus, r_exp_reg(16), v & 0x0F); }
+        return put(bus, r_exp_reg(at(bus, r_exp_reg(16)) & 0x0F), v);
     }
     if m == 68 {
         let hi = a & 0xF000;

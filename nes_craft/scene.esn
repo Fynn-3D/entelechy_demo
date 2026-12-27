@@ -117,11 +117,19 @@ node joypad: nes.joypad@1 {
     swap_ab = swap_ab;
 }
 
-// ---- 5. PERSISTENT BATTERY SRAM VAULT, VFRAME & QUICK SAVE STATE SEEDS ----
+// ---- 5. PERSISTENT BATTERY SRAM VAULT, VFRAME, DYNAMIC UI DOMAINS & QUICK SAVE STATE SEEDS ----
 node boot_bus: nes.boot_bus@1 { domain = 25600; }
 node boot_vframe: nes.boot_vframe@1 { domain = 8192; }
 node sram_empty: nes.sram_empty@1 { domain = 65552; }
+node storage_tick: nes.storage_tick@1 { domain = 1; }
 node ntsc_clock: nes.ntsc_clock@1 { domain = 262; }
+
+node ui_domains: nes.ui_domains@1 {
+    domain = 8;
+    console <- console_ctrl.result;
+    show_osd = show_osd;
+    show_debug_pip = show_debug_pip;
+}
 
 // ---- 6. RP2A03 / MOS 6502 CPU CORE (262 Scanlines/Frame, 100KB Bus + 32KB VFrame!) ----
 node cpu_6502: nes.cpu_6502@1 {
@@ -130,25 +138,25 @@ node cpu_6502: nes.cpu_6502@1 {
     cart <- active_cart.result;
     joypad <- joypad.result;
     console <- console_ctrl.result;
-    sram_vault <~ sram_vault.result from saved_sram;
-    quickstate <~ quickstate.result from saved_qstate;
+    sram_vault <~ sram_vault.vault from saved_sram;
+    quickstate <~ quickstate.state from saved_qstate;
     bus <~ cpu_6502.bus from boot_bus.result;
     vframe <~ cpu_6502.vframe from boot_vframe.result;
     pause = pause;
 }
 
-// Multi-Cart Battery SRAM Vault (8 RPG saves auto-persisted!) & Instant Quick Save State!
+// Zero-Idle Multi-Cart Battery SRAM Vault (8 RPG saves auto-persisted in-place!) & Instant Quick Save State!
 node sram_vault: nes.sram_vault@1 {
-    domain = 65552;
-    prev <~ sram_vault.result from saved_sram;
+    tick <- storage_tick.result;
     bus <- cpu_6502.bus;
+    vault <~ sram_vault.vault from saved_sram;
 }
 
 node quickstate: nes.quickstate@1 {
-    domain = 25600;
-    prev <~ quickstate.result from saved_qstate;
+    tick <- storage_tick.result;
     bus <- cpu_6502.bus;
     console <- console_ctrl.result;
+    state <~ quickstate.state from saved_qstate;
 }
 
 // ---- 7. RP2C02 GPU PICTURE PROCESSING UNIT (256x240 Mid-Scanline Splits + Per-Scanline Palettes!) ----
@@ -161,16 +169,17 @@ node ppu_2c02: nes.ppu_2c02@1 {
 }
 
 node chr_viewer: nes.chr_viewer@1 {
-    domain = vec2(256, 128);
+    domain = vec2(value(dims, 0), value(dims, 1));
     shelf <- active_rom.result;
     cart <- active_cart.result;
     bus <- cpu_6502.bus;
+    dims <- ui_domains.result;
     palette_slot = chr_palette;
 }
 
-// ---- 8. PHASE-CONTINUOUS 48kHz + 15.73kHz RICOH 2A03 5-CHANNEL APU (`to sound`) & OSCILLOSCOPE ----
+// ---- 8. PHASE-CONTINUOUS 48kHz 2A03 + EXPANSION (VRC6/MMC5/5B) APU (`to sound`) & OSCILLOSCOPE ----
 node audio_ticks: nes.audio_ticks@1 { domain = 800; }
-node apu_state_seed: nes.apu_state_seed@1 { domain = 16; }
+node apu_state_seed: nes.apu_state_seed@1 { domain = 24; }
 
 node apu_2a03: nes.apu_2a03@1 {
     samples <- audio_ticks.result;
@@ -184,26 +193,29 @@ node apu_2a03: nes.apu_2a03@1 {
 }
 
 node apu_scope: nes.apu_scope@1 {
-    domain = vec2(256, 64);
+    domain = vec2(value(dims, 2), value(dims, 3));
     audio <- apu_2a03.result;
+    dims <- ui_domains.result;
 }
 
 // ---- 9. CRISP FAMICOM OSD BANNER, EVERDRIVE CARTRIDGE SHELF MENU & SONY TRINITRON CRT ----
 node osd_hud: nes.osd_hud@1 {
-    domain = vec2(384, 16);
+    domain = vec2(value(dims, 4), value(dims, 5));
     cart <- cart.result;
     catalog <- shelf_catalog.result;
     console <- console_ctrl.result;
     bus <- cpu_6502.bus;
+    dims <- ui_domains.result;
     show_osd = show_osd;
 }
 
 node cart_menu_ui: nes.cart_menu@1 {
-    domain = vec2(320, 240);
+    domain = vec2(value(dims, 6), value(dims, 7));
     catalog <- shelf_catalog.result;
     console <- console_ctrl.result;
     cart_count <- shelf_count.result;
-    sram_vault <- sram_vault.result;
+    sram_vault <- sram_vault.vault;
+    dims <- ui_domains.result;
 }
 
 node crt_tv: nes.crt_tv@1 {
@@ -222,5 +234,5 @@ node crt_tv: nes.crt_tv@1 {
 // ---- 10. CONSOLE VIDEO, AUDIO & PERSISTENT DISK SAVE OUTPUTS ----
 output picture <- crt_tv.result;
 output audio <- apu_2a03.result to sound;
-output persist_sram <- sram_vault.result to "saves/sram_vault.field";
-output persist_qstate <- quickstate.result to "saves/quickstate.field";
+output persist_sram <- sram_vault.vault to "saves/sram_vault.field";
+output persist_qstate <- quickstate.state to "saves/quickstate.field";

@@ -1,12 +1,12 @@
-// NES Craft — Famicom / NES Motherboard Bus, iNES Cartridge Slot, Mappers (0/1/2/3) & 8-Button Controller!
-// Drop ANY `.nes` FC cartridge (Mapper 0 NROM, Mapper 1 MMC1, Mapper 2 UxROM, Mapper 3 CNROM) into `roms/`!
+// NES Craft — Famicom / NES Motherboard Bus, iNES Cartridge Slot, 55-Mapper Support & Dual 8-Button Controllers!
+// Drop ANY `.nes` FC cartridge (55 iNES Mappers: Nintendo Core, Konami VRC, Classic Japan, Waixing/Nanjing) into `roms/`!
 //
 // Unified Motherboard Bus Layout (`memory bus: Rows<Int>`, 25,600 words = 100 KiB):
 //   0x0000..0x07FF (2,048): 2KB Internal CPU WRAM ($0000-$07FF)
 //   0x0800..0x08FF (  256): 256B PPU OAM (64 Hardware Sprites x 4 bytes: Y, Tile, Attr, X)
 //   0x0900..0x10FF (2,048): 2KB PPU Nametable VRAM (NT0 & NT1)
 //   0x1100..0x111F (   32): 32B PPU Palette RAM ($3F00-$3F1F)
-//   0x1120..0x11FF (  224): CPU, PPU (Loopy v/t/x/w), APU, Universal 41-Mapper Register File & Telemetry
+//   0x1120..0x11FF (  224): CPU, PPU (Loopy v/t/x/w), APU, Universal 55-Mapper + Expansion Audio Register File
 //   0x1200..0x31FF (8,192): 8KB CHR-RAM (CHR-RAM & Hybrid Waixing/MMC3/TQROM carts)
 //   0x3200..0x51FF (8,192): 8KB PRG-RAM ($6000-$7FFF battery-backed SRAM)
 //   0x5200..0x55BF (  960): 240 x 4 Per-Scanline PPU Scroll/Ctrl/Mask/Latch Snapshots
@@ -67,9 +67,11 @@ fn b_scan_chr() -> Int { return 0x5E00; }
 //   0x0000..0x077F (1,920): 240 scanlines x 8 packed words = Full Per-Scanline 32-Byte Palette Snapshots!
 //   0x0800..0x0F7F (1,920): 240 scanlines x 8 words = Up to 2 Dot-Accurate Mid-Scanline X-Splits per line!
 //   0x1000..0x1623 (1,572): 262 scanlines x 6 words = Full 15.73 kHz Per-Scanline 2A03 APU Audio Ring!
+//   0x1680..0x1A97 (1,048): 262 scanlines x 4 words = Per-Scanline Expansion Audio Ring (VRC6 / MMC5 / Sunsoft 5B)!
 fn vf_pal() -> Int { return 0x0000; }
 fn vf_split() -> Int { return 0x0800; }
 fn vf_apu() -> Int { return 0x1000; }
+fn vf_exp_apu() -> Int { return 0x1680; }
 
 // CPU / PPU / Mapper / APU Hardware Register Slots inside `bus[0x1120..0x117F]`
 fn r_a() -> Int { return 0x1120; }
@@ -126,7 +128,7 @@ fn r_irq_pending() -> Int { return 0x117D; }
 fn r_m165_latch0() -> Int { return 0x117E; }
 fn r_m165_latch1() -> Int { return 0x117F; }
 
-// Universal 41-Mapper Expanded Register File (`0x1180..0x11BF`) & 240Hz APU Hardware State (`0x11A8..0x11EF`):
+// Universal 55-Mapper Expanded Register File (`0x1180..0x11A7`) & 2A03/Expansion Audio State (`0x11A8..0x11DF`):
 //   r_mp_prg(0..7)  @ 0x1180..0x1187 : PRG bank slots
 //   r_mp_chr(0..15) @ 0x1188..0x1197 : CHR bank slots (1KB/2KB/4KB + MMC5 12-reg)
 //   r_mp_aux(0..15) @ 0x1198..0x11A7 : Mapper mode, IRQ counter/latch/enable, multiplier, security
@@ -134,7 +136,7 @@ fn r_mp_prg(k: Int) -> Int { return 0x1180 + (k & 7); }
 fn r_mp_chr(k: Int) -> Int { return 0x1188 + (k & 15); }
 fn r_mp_aux(k: Int) -> Int { return 0x1198 + (k & 15); }
 
-// 2A03 Hardware Envelope, Sweep, DMC & Battery SRAM Dirty Telemetry (`0x11A8..0x11BF`):
+// 2A03 Hardware Envelope, Sweep, DMC, DMA Stall, Frame Counter & Battery SRAM Telemetry (`0x11A8..0x11BF`):
 fn r_apu_env(ch: Int) -> Int { return 0x11A8 + (ch & 3); }    // packed: level(0..3) | div(4..7) | start(8)
 fn r_apu_swp(ch: Int) -> Int { return 0x11AC + (ch & 1); }    // packed: div(0..3) | reload(4)
 fn r_apu_dmc_addr() -> Int { return 0x11AE; }                 // current DMC PRG address ($8000-$FFFF)
@@ -152,14 +154,12 @@ fn r_in_frame() -> Int { return 0x11B9; }                     // 1 during visibl
 fn r_mid_dirty() -> Int { return 0x11BA; }                    // 1 when $2000/$2001/$2005/$2006 wrote mid-scanline
 fn r_p1_rst() -> Int { return 0x11BB; }                       // Pulse 1 phase-reset counter (bumped on $4003 write)
 fn r_p2_rst() -> Int { return 0x11BC; }                       // Pulse 2 phase-reset counter (bumped on $4007 write)
+fn r_dma_stall() -> Int { return 0x11BD; }                    // Remaining $4014 OAM DMA CPU stall cycles (513/514)!
+fn r_apu_fc() -> Int { return 0x11BE; }                       // $4017 Frame Counter control (bit7=5-step, bit6=IRQ inhibit)
+fn r_apu_irq() -> Int { return 0x11BF; }                      // APU IRQ flags (bit0=Frame IRQ, bit1=DMC IRQ)
 
-// 240Hz Quarter-Frame APU Audio Snapshots (`0x11C0..0x11DF`, 4 quarters x 8 packed Ints):
-//   q*8 + 0: p1_period(0..10) | p1_vol(12..15) | p1_duty(16..17) | p1_on(18)
-//   q*8 + 1: p2_period(0..10) | p2_vol(12..15) | p2_duty(16..17) | p2_on(18)
-//   q*8 + 2: tr_period(0..10) | tr_on(18)
-//   q*8 + 3: ns_rate(0..3) | ns_mode(4) | ns_vol(8..11) | ns_on(18)
-//   q*8 + 4: dmc_out(0..6) | dmc_on(18)
-fn r_apu_q(q: Int, w: Int) -> Int { return 0x11C0 + ((q & 3) << 3) + (w & 7); }
+// Expansion Audio Register File (`0x11C0..0x11DF`, 32 words — Konami VRC6, Nintendo MMC5, Sunsoft 5B AY-3-8910):
+fn r_exp_reg(k: Int) -> Int { return 0x11C0 + (k & 31); }
 
 /// Famicom Console Hotkey, Slot & EverDrive Shelf Menu Controller (`Tab` Menu, `[`/`]` Cart, `1` Save, `2` Load, `R` Reset, `O` OSD)!
 @domain(1)
@@ -567,7 +567,34 @@ kernel nes.joypad@1 {
     }
 }
 
-/// Cold-Boot Motherboard RAM Seed (`25,600` zeroed words for WRAM, OAM, VRAM, Palettes, 43-Mapper Regs, ExRAM & Scanline Snapshots).
+/// Dynamic Auxiliary Surface Extents (`8` words: `[chr_w, chr_h, scope_w, scope_h, osd_w, osd_h, menu_w, menu_h]`).
+/// Shrinks dormant OSD, EverDrive Menu, CHR Viewer & APU Oscilloscope to `1x1` (zero wasted pixels during play!).
+@domain(8)
+kernel nes.ui_domains@1 {
+    requires { field.read; field.write; }
+    input console: Rows<ConsoleState>;
+    param show_osd: Bool = false;
+    param show_debug_pip: Bool = false;
+    output result: Rows<Int>;
+
+    compute {
+        let st = at(console, 0);
+        let osd_on = show_osd || st.osd_pinned != 0 || st.osd_timer > 0;
+        let menu_on = st.menu_open != 0;
+        return match element() {
+            0 => if show_debug_pip { 256 } else { 1 },
+            1 => if show_debug_pip { 128 } else { 1 },
+            2 => if show_debug_pip { 256 } else { 1 },
+            3 => if show_debug_pip { 64 } else { 1 },
+            4 => if osd_on { 384 } else { 1 },
+            5 => if osd_on { 16 } else { 1 },
+            6 => if menu_on { 320 } else { 1 },
+            _ => if menu_on { 240 } else { 1 },
+        };
+    }
+}
+
+/// Cold-Boot Motherboard RAM Seed (`25,600` zeroed words for WRAM, OAM, VRAM, Palettes, 55-Mapper Regs, ExRAM & Scanline Snapshots).
 @domain(25600)
 kernel nes.boot_bus@1 {
     requires { field.write; }
@@ -578,7 +605,7 @@ kernel nes.boot_bus@1 {
     }
 }
 
-/// Expansion Per-Frame Video + Audio Bus Seed (`8,192` zeroed words: Per-Scanline Palettes, Mid-Scanline Splits & 15.73kHz APU Ring).
+/// Expansion Per-Frame Video + Audio Bus Seed (`8,192` zeroed words: Per-Scanline Palettes, Mid-Scanline Splits, 2A03 & Expansion Audio Rings).
 @domain(8192)
 kernel nes.boot_vframe@1 {
     requires { field.write; }

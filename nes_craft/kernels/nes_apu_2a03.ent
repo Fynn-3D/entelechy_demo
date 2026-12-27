@@ -94,11 +94,33 @@ fn apu_step_sweep(bus: Rows<Int>, ch: Int) -> Int {
     return put(bus, r_apu_swp(ch), next_div);
 }
 
-// 240 Hz Quarter-Frame Clock (Envelopes + Triangle Linear Counter)
+// Tick Hardware Envelope for an arbitrary bus slot `reg_slot` (used by MMC5 extra Pulses too!)
+fn apu_step_env_slot(bus: Rows<Int>, slot: Int, reg0: Int) -> Int {
+    let e = at(bus, slot);
+    let start = (e >>> 8) & 1;
+    let period = reg0 & 15;
+    let loop_f = (reg0 & 0x20) != 0;
+    if start != 0 {
+        return put(bus, slot, 15 | (period << 4));
+    }
+    let div = (e >>> 4) & 15;
+    let lvl = e & 15;
+    if div > 0 {
+        return put(bus, slot, lvl | ((div - 1) << 4));
+    }
+    let next_lvl = if lvl > 0 { lvl - 1 } else if loop_f { 15 } else { 0 };
+    return put(bus, slot, next_lvl | (period << 4));
+}
+
+// 240 Hz Quarter-Frame Clock (Envelopes + Triangle Linear Counter + MMC5 Expansion Envelopes)
 fn apu_tick_quarter(bus: Rows<Int>) -> Int {
     let _e0 = apu_step_env(bus, 0, at(bus, r_apu(0x00)));
     let _e1 = apu_step_env(bus, 1, at(bus, r_apu(0x04)));
     let _e3 = apu_step_env(bus, 3, at(bus, r_apu(0x0C)));
+    if at(bus, r_exp_reg(10)) != 0 {
+        let _m0 = apu_step_env_slot(bus, r_exp_reg(13), at(bus, r_exp_reg(0)));
+        let _m1 = apu_step_env_slot(bus, r_exp_reg(14), at(bus, r_exp_reg(4)));
+    }
     let tr_r0 = at(bus, r_apu(0x08));
     let tl = at(bus, r_apu_tri_lin());
     let cnt = tl & 0x7F;
@@ -108,17 +130,21 @@ fn apu_tick_quarter(bus: Rows<Int>) -> Int {
     return put(bus, r_apu_tri_lin(), next_cnt | (next_rel << 8));
 }
 
-// 120 Hz Half-Frame Clock (Length Counters + Pulse 1 & 2 Sweep Units)
+// 120 Hz Half-Frame Clock (Length Counters + Pulse 1 & 2 Sweep Units + MMC5 Expansion Lengths)
 fn apu_tick_half(bus: Rows<Int>) -> Int {
     if (at(bus, r_apu(0x00)) & 0x20) == 0 { let _l0 = put(bus, r_apu_len(0), max(at(bus, r_apu_len(0)) - 1, 0)); }
     if (at(bus, r_apu(0x04)) & 0x20) == 0 { let _l1 = put(bus, r_apu_len(1), max(at(bus, r_apu_len(1)) - 1, 0)); }
     if (at(bus, r_apu(0x08)) & 0x80) == 0 { let _l2 = put(bus, r_apu_len(2), max(at(bus, r_apu_len(2)) - 1, 0)); }
     if (at(bus, r_apu(0x0C)) & 0x20) == 0 { let _l3 = put(bus, r_apu_len(3), max(at(bus, r_apu_len(3)) - 1, 0)); }
+    if at(bus, r_exp_reg(10)) != 0 {
+        if (at(bus, r_exp_reg(0)) & 0x20) == 0 { let _ml0 = put(bus, r_exp_reg(11), max(at(bus, r_exp_reg(11)) - 1, 0)); }
+        if (at(bus, r_exp_reg(4)) & 0x20) == 0 { let _ml1 = put(bus, r_exp_reg(12), max(at(bus, r_exp_reg(12)) - 1, 0)); }
+    }
     let _s0 = apu_step_sweep(bus, 0);
     return apu_step_sweep(bus, 1);
 }
 
-// Exact Per-Scanline 1.79 MHz Hardware DMC Bit-Rate Clock (`cyc` = 113 or 114 CPU cycles/scanline)!
+// Exact Per-Scanline 1.79 MHz Hardware DMC Bit-Rate Clock (`cyc` = 113 or 114 CPU cycles/scanline) + DMC IRQ!
 fn apu_tick_dmc_scanline(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, cyc: Int) -> Int {
     let status = at(bus, r_apu(0x15));
     if (status & 0x10) == 0 || at(bus, r_apu_dmc_rem()) <= 0 {
@@ -145,6 +171,10 @@ fn apu_tick_dmc_scanline(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, cyc: In
                 let _rl = put(bus, r_apu_dmc_rem(), ((at(bus, r_apu(0x13)) & 0xFF) << 4) + 1);
             } else {
                 let _rl = put(bus, r_apu_dmc_rem(), nrem);
+                if nrem == 0 && (r10 & 0x80) != 0 {
+                    // Authentic 2A03 DMC completion IRQ (`$4010` bit 7 enabled, non-looping)
+                    let _di = put(bus, r_apu_irq(), at(bus, r_apu_irq()) | 2);
+                }
             }
             byte
         } else {
@@ -206,6 +236,93 @@ fn apu_snapshot_scanline(bus: Rows<Int>, vframe: Rows<Int>, sl: Int) -> Int {
     return put(vframe, base + 4, dmc_w);
 }
 
+// Snapshot Famicom Expansion Audio Chip State (`sl = 0..261` -> `vframe[vf_exp_apu() + sl*4]`)!
+// Supports Konami VRC6 (`24, 26`), Nintendo MMC5 (`5`), and Sunsoft 5B AY-3-8910 (`69`); 1-store zero cost otherwise!
+fn apu_snapshot_exp_scanline(cart: CartInfo, bus: Rows<Int>, vframe: Rows<Int>, sl: Int) -> Int {
+    let m = cart.mapper;
+    let base = vf_exp_apu() + sl * 4;
+    if m == 24 || m == 26 {
+        // Konami VRC6 (`chip_id = 1`): Pulse 1 ($9000-$9002), Pulse 2 ($A000-$A002), Sawtooth ($B000-$B002)
+        let ctrl9 = at(bus, r_exp_reg(9));
+        let halt = (ctrl9 & 1) != 0;
+        let fshift = if (ctrl9 & 4) != 0 { 8 } else if (ctrl9 & 2) != 0 { 4 } else { 0 };
+        let r0 = at(bus, r_exp_reg(0));
+        let p0 = ((at(bus, r_exp_reg(1)) & 0xFF) | ((at(bus, r_exp_reg(2)) & 15) << 8)) >>> fshift;
+        let on0 = !halt && (at(bus, r_exp_reg(2)) & 0x80) != 0 && p0 >= 4;
+        let w0 = (p0 & 0xFFF) | ((r0 & 15) << 12) | (((r0 >>> 4) & 15) << 16) | (if on0 { 1 << 20 } else { 0 }) | (1 << 24);
+
+        let r3 = at(bus, r_exp_reg(3));
+        let p1 = ((at(bus, r_exp_reg(4)) & 0xFF) | ((at(bus, r_exp_reg(5)) & 15) << 8)) >>> fshift;
+        let on1 = !halt && (at(bus, r_exp_reg(5)) & 0x80) != 0 && p1 >= 4;
+        let w1 = (p1 & 0xFFF) | ((r3 & 15) << 12) | (((r3 >>> 4) & 15) << 16) | (if on1 { 1 << 20 } else { 0 });
+
+        let rate6 = at(bus, r_exp_reg(6)) & 0x3F;
+        let p2 = ((at(bus, r_exp_reg(7)) & 0xFF) | ((at(bus, r_exp_reg(8)) & 15) << 8)) >>> fshift;
+        let on2 = !halt && (at(bus, r_exp_reg(8)) & 0x80) != 0 && p2 >= 4;
+        let w2 = (p2 & 0xFFF) | (rate6 << 12) | (if on2 { 1 << 20 } else { 0 });
+
+        let _e0 = put(vframe, base, w0);
+        let _e1 = put(vframe, base + 1, w1);
+        let _e2 = put(vframe, base + 2, w2);
+        return put(vframe, base + 3, 0);
+    }
+    if m == 5 {
+        // Nintendo MMC5 (`chip_id = 2`): 2 Extra 2A03-Style Pulses ($5000-$5007) + 8-Bit PCM DAC ($5011)
+        let en = at(bus, r_exp_reg(10));
+        let r0 = at(bus, r_exp_reg(0));
+        let p0 = (at(bus, r_exp_reg(2)) & 0xFF) | ((at(bus, r_exp_reg(3)) & 7) << 8);
+        let on0 = (en & 1) != 0 && p0 >= 8 && at(bus, r_exp_reg(11)) > 0;
+        let v0 = if (r0 & 0x10) != 0 { r0 & 15 } else { at(bus, r_exp_reg(13)) & 15 };
+        let w0 = (p0 & 0x7FF) | ((v0 & 15) << 12) | (((r0 >>> 6) & 3) << 16) | (if on0 { 1 << 20 } else { 0 }) | (2 << 24);
+
+        let r4 = at(bus, r_exp_reg(4));
+        let p1 = (at(bus, r_exp_reg(6)) & 0xFF) | ((at(bus, r_exp_reg(7)) & 7) << 8);
+        let on1 = (en & 2) != 0 && p1 >= 8 && at(bus, r_exp_reg(12)) > 0;
+        let v1 = if (r4 & 0x10) != 0 { r4 & 15 } else { at(bus, r_exp_reg(14)) & 15 };
+        let w1 = (p1 & 0x7FF) | ((v1 & 15) << 12) | (((r4 >>> 6) & 3) << 16) | (if on1 { 1 << 20 } else { 0 });
+
+        let pcm = at(bus, r_exp_reg(9)) & 0xFF;
+        let _e0 = put(vframe, base, w0);
+        let _e1 = put(vframe, base + 1, w1);
+        let _e2 = put(vframe, base + 2, 0);
+        return put(vframe, base + 3, pcm);
+    }
+    if m == 69 {
+        // Sunsoft 5B AY-3-8910 (`chip_id = 3`): 3 Square Tone Channels ($C000/$E000 regs 0..10)!
+        let mix = at(bus, r_exp_reg(7));
+        let p0 = (at(bus, r_exp_reg(0)) & 0xFF) | ((at(bus, r_exp_reg(1)) & 15) << 8);
+        let v0 = at(bus, r_exp_reg(8)) & 15;
+        let on0 = (mix & 1) == 0 && v0 > 0 && p0 >= 4;
+        let w0 = (p0 & 0xFFF) | (v0 << 12) | (if on0 { 1 << 20 } else { 0 }) | (3 << 24);
+
+        let p1 = (at(bus, r_exp_reg(2)) & 0xFF) | ((at(bus, r_exp_reg(3)) & 15) << 8);
+        let v1 = at(bus, r_exp_reg(9)) & 15;
+        let on1 = (mix & 2) == 0 && v1 > 0 && p1 >= 4;
+        let w1 = (p1 & 0xFFF) | (v1 << 12) | (if on1 { 1 << 20 } else { 0 });
+
+        let p2 = (at(bus, r_exp_reg(4)) & 0xFF) | ((at(bus, r_exp_reg(5)) & 15) << 8);
+        let v2 = at(bus, r_exp_reg(10)) & 15;
+        let on2 = (mix & 4) == 0 && v2 > 0 && p2 >= 4;
+        let w2 = (p2 & 0xFFF) | (v2 << 12) | (if on2 { 1 << 20 } else { 0 });
+
+        let _e0 = put(vframe, base, w0);
+        let _e1 = put(vframe, base + 1, w1);
+        let _e2 = put(vframe, base + 2, w2);
+        return put(vframe, base + 3, 0);
+    }
+    return put(vframe, base, 0);
+}
+
+// Sunsoft 5B AY-3-8910 Logarithmic 4-Bit Volume DAC (3 dB per 2 steps)
+fn ay5b_vol(v: Int) -> Float {
+    return match v & 15 {
+        0 => 0.000, 1 => 0.007, 2 => 0.011, 3 => 0.016,
+        4 => 0.024, 5 => 0.036, 6 => 0.052, 7 => 0.075,
+        8 => 0.106, 9 => 0.150, 10 => 0.212, 11 => 0.300,
+        12 => 0.424, 13 => 0.600, 14 => 0.800, _ => 1.000,
+    };
+}
+
 /// 800-Sample Audio Block Clock (`0..799` driving `scan over samples` in `nes.apu_2a03@1`!).
 @domain(800)
 kernel nes.audio_ticks@1 {
@@ -214,8 +331,8 @@ kernel nes.audio_ticks@1 {
     compute { return element(); }
 }
 
-/// Persistent 2A03 Hardware Synthesizer State Seed (`16` words: phases, 15-bit LFSR = 1, RC filter states).
-@domain(16)
+/// Persistent 2A03 + Expansion Audio Synthesizer State Seed (`24` words: phases, 15-bit LFSR = 1, RC filter & expansion states).
+@domain(24)
 kernel nes.apu_state_seed@1 {
     requires { field.write; }
     output result: Rows<Int>;
@@ -224,7 +341,7 @@ kernel nes.apu_state_seed@1 {
     }
 }
 
-/// Phase-Continuous 48 kHz Ricoh 2A03 5-Channel Hardware Audio Synthesizer (`scan over samples` -> `to sound`)!
+/// Phase-Continuous 48 kHz Ricoh 2A03 5-Channel + Expansion Chip (VRC6/MMC5/5B) Synthesizer (`scan over samples` -> `to sound`)!
 /// Persistent `memory apu_st` carries exact 24-bit fixed-point phases, 15-bit Galois LFSR, and Famicom analog RC filters!
 @domain(800)
 kernel nes.apu_2a03@1 {
@@ -314,14 +431,92 @@ kernel nes.apu_2a03@1 {
         let dmc_w = at(vframe, base + 4);
         let dmc_out = float(dmc_w & 0x7F);
 
-        // ---- 6. AUTHENTIC RICOH 2A03 NON-LINEAR DAC + 90 Hz AC DC-BLOCKER + 14 kHz ANALOG RC FILTER ----
+        // ---- 6. EXPANSION AUDIO CHIPS (VRC6 / MMC5 / Sunsoft 5B; zero-cost skip on standard carts!) ----
+        let eb = vf_exp_apu() + sl * 4;
+        let ew0 = at(vframe, eb);
+        let chip_id = (ew0 >>> 24) & 7;
+        let exp_mix = if chip_id == 1 {
+            // Konami VRC6: 2x 8-Duty Pulses + 14-Step Sawtooth!
+            let ew1 = at(vframe, eb + 1);
+            let ew2 = at(vframe, eb + 2);
+            let on0 = ((ew0 >>> 20) & 1) != 0;
+            let p0 = ew0 & 0xFFF;
+            let ph0 = (at(apu_st, 10) + (if on0 { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p0, 4) + 1)))) } else { 0 })) & 0xFFFFFF;
+            let _w0 = put(apu_st, 10, ph0);
+            let s0 = ph0 >>> 20;
+            let d0 = (ew0 >>> 16) & 7;
+            let hi0 = ((ew0 >>> 19) & 1) != 0 || s0 <= d0;
+            let v0 = if on0 && hi0 { float((ew0 >>> 12) & 15) } else { 0.0 };
+
+            let on1 = ((ew1 >>> 20) & 1) != 0;
+            let p1 = ew1 & 0xFFF;
+            let ph1 = (at(apu_st, 11) + (if on1 { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p1, 4) + 1)))) } else { 0 })) & 0xFFFFFF;
+            let _w1 = put(apu_st, 11, ph1);
+            let s1 = ph1 >>> 20;
+            let d1 = (ew1 >>> 16) & 7;
+            let hi1 = ((ew1 >>> 19) & 1) != 0 || s1 <= d1;
+            let v1 = if on1 && hi1 { float((ew1 >>> 12) & 15) } else { 0.0 };
+
+            let on2 = ((ew2 >>> 20) & 1) != 0;
+            let p2 = ew2 & 0xFFF;
+            let rate6 = (ew2 >>> 12) & 0x3F;
+            let ph2 = (at(apu_st, 12) + (if on2 { int(floor(16777216.0 * 1789773.0 / (sr * 14.0 * float(max(p2, 4) + 1)))) } else { 0 })) & 0xFFFFFF;
+            let _w2 = put(apu_st, 12, ph2);
+            let saw_step = clamp((ph2 * 7) >>> 24, 0, 6);
+            let saw_val = if on2 { float(((saw_step * rate6) & 0xFF) >>> 3) } else { 0.0 };
+            (v0 + v1 + saw_val) * (0.0082)
+        } else if chip_id == 2 {
+            // Nintendo MMC5: 2 Extra 2A03-Style Pulses + 8-Bit PCM!
+            let ew1 = at(vframe, eb + 1);
+            let pcm = float(at(vframe, eb + 3) & 0xFF);
+            let on0 = ((ew0 >>> 20) & 1) != 0;
+            let p0 = ew0 & 0x7FF;
+            let ph0 = (at(apu_st, 10) + (if on0 { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p0, 8) + 1)))) } else { 0 })) & 0xFFFFFF;
+            let _w0 = put(apu_st, 10, ph0);
+            let v0 = if on0 && apu_pulse_duty_high((ew0 >>> 16) & 3, ph0 >>> 21) { float((ew0 >>> 12) & 15) } else { 0.0 };
+
+            let on1 = ((ew1 >>> 20) & 1) != 0;
+            let p1 = ew1 & 0x7FF;
+            let ph1 = (at(apu_st, 11) + (if on1 { int(floor(16777216.0 * 1789773.0 / (sr * 16.0 * float(max(p1, 8) + 1)))) } else { 0 })) & 0xFFFFFF;
+            let _w1 = put(apu_st, 11, ph1);
+            let v1 = if on1 && apu_pulse_duty_high((ew1 >>> 16) & 3, ph1 >>> 21) { float((ew1 >>> 12) & 15) } else { 0.0 };
+            let ps = v0 + v1;
+            let pm = if ps > 0.001 { 95.88 / (8128.0 / ps + 100.0) } else { 0.0 };
+            pm + (pcm / 255.0) * 0.25
+        } else if chip_id == 3 {
+            // Sunsoft 5B (AY-3-8910): 3 Square Tone Channels with authentic logarithmic DAC!
+            let ew1 = at(vframe, eb + 1);
+            let ew2 = at(vframe, eb + 2);
+            let on0 = ((ew0 >>> 20) & 1) != 0;
+            let p0 = ew0 & 0xFFF;
+            let ph0 = (at(apu_st, 10) + (if on0 { int(floor(16777216.0 * 1789773.0 / (sr * 32.0 * float(max(p0, 4))))) } else { 0 })) & 0xFFFFFF;
+            let _w0 = put(apu_st, 10, ph0);
+            let v0 = if on0 && (ph0 >>> 23) != 0 { ay5b_vol((ew0 >>> 12) & 15) } else { 0.0 };
+
+            let on1 = ((ew1 >>> 20) & 1) != 0;
+            let p1 = ew1 & 0xFFF;
+            let ph1 = (at(apu_st, 11) + (if on1 { int(floor(16777216.0 * 1789773.0 / (sr * 32.0 * float(max(p1, 4))))) } else { 0 })) & 0xFFFFFF;
+            let _w1 = put(apu_st, 11, ph1);
+            let v1 = if on1 && (ph1 >>> 23) != 0 { ay5b_vol((ew1 >>> 12) & 15) } else { 0.0 };
+
+            let on2 = ((ew2 >>> 20) & 1) != 0;
+            let p2 = ew2 & 0xFFF;
+            let ph2 = (at(apu_st, 12) + (if on2 { int(floor(16777216.0 * 1789773.0 / (sr * 32.0 * float(max(p2, 4))))) } else { 0 })) & 0xFFFFFF;
+            let _w2 = put(apu_st, 12, ph2);
+            let v2 = if on2 && (ph2 >>> 23) != 0 { ay5b_vol((ew2 >>> 12) & 15) } else { 0.0 };
+            (v0 + v1 + v2) * 0.14
+        } else {
+            0.0
+        };
+
+        // ---- 7. AUTHENTIC RICOH 2A03 NON-LINEAR DAC + EXPANSION MIX + 90 Hz DC-BLOCKER + 14 kHz RC FILTER ----
         let p_sum = p1_out + p2_out;
         let pulse_mix = if p_sum > 0.001 { 95.88 / (8128.0 / p_sum + 100.0) } else { 0.0 };
         let tnd_den = tr_out / 8227.0 + ns_out / 12241.0 + dmc_out / 22638.0;
         let tnd_mix = if tnd_den > 0.00001 { 159.79 / (1.0 / tnd_den + 100.0) } else { 0.0 };
-        let dac_in = pulse_mix + tnd_mix;
+        let dac_in = pulse_mix + tnd_mix + exp_mix;
 
-        // 90 Hz 1-pole high-pass AC coupling (smoothly removes Triangle/DMC DC offset with ZERO pops!)
+        // 90 Hz 1-pole high-pass AC coupling (smoothly removes Triangle/DMC/Expansion DC offset with ZERO pops!)
         let x_prev = float(at(apu_st, 7)) / 65536.0;
         let y_prev = float(at(apu_st, 8)) / 65536.0;
         let hp = 0.988 * (y_prev + dac_in - x_prev);
@@ -338,14 +533,17 @@ kernel nes.apu_2a03@1 {
     }
 }
 
-/// Live 256x64 Retro Phosphor Audio Oscilloscope Chip (`Rows<Vec2>` -> `Image`)!
-@domain(256, 64)
+/// Live 256x64 Retro Phosphor Audio Oscilloscope Chip (`Rows<Vec2>` -> `Image`, shrinks to `1x1` when PiP is off!).
 kernel nes.apu_scope@1 {
     requires { field.read; field.write; }
     input audio: Rows<Vec2>;
+    input dims: Rows<Int>;
     output result: Image;
 
     compute {
+        if at(dims, 2) <= 1 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
         let p = icoord();
         let n = max(count(audio), 1);
         let idx = clamp(int(floor((float(p.x) / 256.0) * float(n))), 0, n - 1);

@@ -13,35 +13,43 @@ use "nes_cpu_alu.ent";
 
 // Addressing mode helper for the dense RMW/ALU/LD/ST families:
 //   mode: 0=Imm, 1=ZP, 2=ZPX, 3=ZPY, 4=Abs, 5=AbsX, 6=AbsY, 7=(Ind,X), 8=(Ind),Y
-fn cpu_eff_addr(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, pc1: Int, mode: Int) -> IVec2 {
-    // Returns `(effective_addr, next_pc)`
+//   Returns `IVec3(effective_addr, next_pc, page_crossed)`.
+fn cpu_eff_addr(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, pc1: Int, mode: Int) -> IVec3 {
     if mode == 0 {
-        return ivec2(pc1 & 0xFFFF, (pc1 + 1) & 0xFFFF);
+        return ivec3(pc1 & 0xFFFF, (pc1 + 1) & 0xFFFF, 0);
     }
     let b1 = cpu_read(shelf, cart, bus, pc1);
-    if mode == 1 { return ivec2(b1, (pc1 + 1) & 0xFFFF); }
-    if mode == 2 { return ivec2((b1 + at(bus, r_x())) & 0xFF, (pc1 + 1) & 0xFFFF); }
-    if mode == 3 { return ivec2((b1 + at(bus, r_y())) & 0xFF, (pc1 + 1) & 0xFFFF); }
+    if mode == 1 { return ivec3(b1, (pc1 + 1) & 0xFFFF, 0); }
+    if mode == 2 { return ivec3((b1 + at(bus, r_x())) & 0xFF, (pc1 + 1) & 0xFFFF, 0); }
+    if mode == 3 { return ivec3((b1 + at(bus, r_y())) & 0xFF, (pc1 + 1) & 0xFFFF, 0); }
     if mode == 7 {
         let zp = (b1 + at(bus, r_x())) & 0xFF;
         let lo = at(bus, zp) & 0xFF;
         let hi = at(bus, (zp + 1) & 0xFF) & 0xFF;
-        return ivec2(lo | (hi << 8), (pc1 + 1) & 0xFFFF);
+        return ivec3(lo | (hi << 8), (pc1 + 1) & 0xFFFF, 0);
     }
     if mode == 8 {
         let lo = at(bus, b1) & 0xFF;
         let hi = at(bus, (b1 + 1) & 0xFF) & 0xFF;
         let base = lo | (hi << 8);
-        return ivec2((base + at(bus, r_y())) & 0xFFFF, (pc1 + 1) & 0xFFFF);
+        let eff = (base + at(bus, r_y())) & 0xFFFF;
+        let cross = if (eff & 0xFF00) != (base & 0xFF00) { 1 } else { 0 };
+        return ivec3(eff, (pc1 + 1) & 0xFFFF, cross);
     }
     let b2 = cpu_read(shelf, cart, bus, (pc1 + 1) & 0xFFFF);
     let abs_a = b1 | (b2 << 8);
-    if mode == 4 { return ivec2(abs_a, (pc1 + 2) & 0xFFFF); }
-    if mode == 5 { return ivec2((abs_a + at(bus, r_x())) & 0xFFFF, (pc1 + 2) & 0xFFFF); }
-    return ivec2((abs_a + at(bus, r_y())) & 0xFFFF, (pc1 + 2) & 0xFFFF);
+    if mode == 4 { return ivec3(abs_a, (pc1 + 2) & 0xFFFF, 0); }
+    if mode == 5 {
+        let eff = (abs_a + at(bus, r_x())) & 0xFFFF;
+        let cross = if (eff & 0xFF00) != (abs_a & 0xFF00) { 1 } else { 0 };
+        return ivec3(eff, (pc1 + 2) & 0xFFFF, cross);
+    }
+    let eff = (abs_a + at(bus, r_y())) & 0xFFFF;
+    let cross = if (eff & 0xFF00) != (abs_a & 0xFF00) { 1 } else { 0 };
+    return ivec3(eff, (pc1 + 2) & 0xFFFF, cross);
 }
 
-// Decode & Execute 1 MOS 6502 Instruction -> returns CPU cycles consumed (`2..7`)!
+// Decode & Execute 1 MOS 6502 Instruction -> returns exact CPU cycles consumed (`2..8`)!
 fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
     let pc = at(bus, r_pc()) & 0xFFFF;
     let op = cpu_read(shelf, cart, bus, pc);
@@ -61,14 +69,15 @@ fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
             return if mm == 4 { 6 } else if mm == 6 || mm == 7 { 5 } else { cyc };
         }
         let m = cpu_read(shelf, cart, bus, ea.x);
-        if cc == 0 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) | m)); return cyc; }
-        if cc == 1 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) & m)); return cyc; }
-        if cc == 2 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) ^ m)); return cyc; }
-        if cc == 3 { let _w = cpu_adc(bus, m); return cyc; }
-        if cc == 5 { let _w = put(bus, r_a(), set_zn(bus, m)); return cyc; }
-        if cc == 6 { let _w = cpu_cmp(bus, at(bus, r_a()), m); return cyc; }
+        let total_c = cyc + ea.z;
+        if cc == 0 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) | m)); return total_c; }
+        if cc == 1 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) & m)); return total_c; }
+        if cc == 2 { let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) ^ m)); return total_c; }
+        if cc == 3 { let _w = cpu_adc(bus, m); return total_c; }
+        if cc == 5 { let _w = put(bus, r_a(), set_zn(bus, m)); return total_c; }
+        if cc == 6 { let _w = cpu_cmp(bus, at(bus, r_a()), m); return total_c; }
         let _w = cpu_adc(bus, m ^ 0xFF);
-        return cyc;
+        return total_c;
     }
 
     // ---- GROUP 2: BRANCHES (`BPL, BMI, BVC, BVS, BCC, BCS, BNE, BEQ` -> `op & 0x1F == 0x10`)! ----
@@ -221,13 +230,13 @@ fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
             if mode == 1 { 5 } else if mode == 5 { 7 } else { 6 }
         },
 
-        // LDX / STX
+        // LDX / STX (with exact Abs,Y page-cross penalty on 0xBE!)
         0xA2 | 0xA6 | 0xB6 | 0xAE | 0xBE => {
             let mode = match op { 0xA2 => 0, 0xA6 => 1, 0xB6 => 3, 0xAE => 4, _ => 6 };
             let ea = cpu_eff_addr(shelf, cart, bus, pc1, mode);
             let _wp = put(bus, r_pc(), ea.y);
             let _wx = put(bus, r_x(), set_zn(bus, cpu_read(shelf, cart, bus, ea.x)));
-            if op == 0xA2 { 2 } else if op == 0xA6 { 3 } else { 4 }
+            (if op == 0xA2 { 2 } else if op == 0xA6 { 3 } else { 4 }) + ea.z
         },
         0x86 | 0x96 | 0x8E => {
             let mode = match op { 0x86 => 1, 0x96 => 3, _ => 4 };
@@ -237,13 +246,13 @@ fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
             if op == 0x86 { 3 } else { 4 }
         },
 
-        // LDY / STY
+        // LDY / STY (with exact Abs,X page-cross penalty on 0xBC!)
         0xA0 | 0xA4 | 0xB4 | 0xAC | 0xBC => {
             let mode = match op { 0xA0 => 0, 0xA4 => 1, 0xB4 => 2, 0xAC => 4, _ => 5 };
             let ea = cpu_eff_addr(shelf, cart, bus, pc1, mode);
             let _wp = put(bus, r_pc(), ea.y);
             let _wy = put(bus, r_y(), set_zn(bus, cpu_read(shelf, cart, bus, ea.x)));
-            if op == 0xA0 { 2 } else if op == 0xA4 { 3 } else { 4 }
+            (if op == 0xA0 { 2 } else if op == 0xA4 { 3 } else { 4 }) + ea.z
         },
         0x84 | 0x94 | 0x8C => {
             let mode = match op { 0x84 => 1, 0x94 => 2, _ => 4 };
@@ -278,22 +287,84 @@ fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
             if op == 0x24 { 3 } else { 4 }
         },
 
-        // Unofficial LAX (LDA + LDX) & SAX (STA & STX) used by a handful of commercial carts!
+        // Unofficial LAX (LDA + LDX), SAX (STA & STX) & SBC #imm alias (0xEB)
         0xA3 | 0xA7 | 0xAF | 0xB3 | 0xB7 | 0xBF => {
             let mode = match op { 0xA3 => 7, 0xA7 => 1, 0xAF => 4, 0xB3 => 8, 0xB7 => 3, _ => 6 };
+            let cyc = match op { 0xA3 => 6, 0xA7 => 3, 0xAF => 4, 0xB3 => 5, 0xB7 => 4, _ => 4 };
             let ea = cpu_eff_addr(shelf, cart, bus, pc1, mode);
             let _wp = put(bus, r_pc(), ea.y);
             let m = set_zn(bus, cpu_read(shelf, cart, bus, ea.x));
             let _wa = put(bus, r_a(), m);
             let _wx = put(bus, r_x(), m);
-            4
+            cyc + ea.z
         },
         0x83 | 0x87 | 0x8F | 0x97 => {
             let mode = match op { 0x83 => 7, 0x87 => 1, 0x8F => 4, _ => 3 };
+            let cyc = match op { 0x83 => 6, 0x87 => 3, 0x8F => 4, _ => 4 };
             let ea = cpu_eff_addr(shelf, cart, bus, pc1, mode);
             let _wp = put(bus, r_pc(), ea.y);
             let _ws = cpu_write(shelf, cart, bus, ea.x, at(bus, r_a()) & at(bus, r_x()));
-            4
+            cyc
+        },
+        0xEB => {
+            let m = cpu_read(shelf, cart, bus, pc1);
+            let _wp = put(bus, r_pc(), (pc + 2) & 0xFFFF);
+            let _ws = cpu_adc(bus, m ^ 0xFF);
+            2
+        },
+
+        // Complete 6 Unofficial RMW + ALU Opcode Families (42 opcodes: SLO, RLA, SRE, RRA, DCP, ISB)!
+        0x03 | 0x07 | 0x0F | 0x13 | 0x17 | 0x1B | 0x1F |
+        0x23 | 0x27 | 0x2F | 0x33 | 0x37 | 0x3B | 0x3F |
+        0x43 | 0x47 | 0x4F | 0x53 | 0x57 | 0x5B | 0x5F |
+        0x63 | 0x67 | 0x6F | 0x73 | 0x77 | 0x7B | 0x7F |
+        0xC3 | 0xC7 | 0xCF | 0xD3 | 0xD7 | 0xDB | 0xDF |
+        0xE3 | 0xE7 | 0xEF | 0xF3 | 0xF7 | 0xFB | 0xFF => {
+            let mm = (op >>> 2) & 7;
+            let mode = match mm { 0 => 7, 1 => 1, 3 => 4, 4 => 8, 5 => 2, 6 => 6, _ => 5 };
+            let cyc = match mm { 0 => 8, 1 => 5, 3 => 6, 4 => 8, 5 => 6, 6 => 7, _ => 7 };
+            let ea = cpu_eff_addr(shelf, cart, bus, pc1, mode);
+            let _wp = put(bus, r_pc(), ea.y);
+            let m = cpu_read(shelf, cart, bus, ea.x);
+            let kind = (op >>> 5) & 7;
+            let cin = at(bus, r_p()) & 1;
+            let nv = if kind == 0 {
+                // SLO: ASL mem + ORA A
+                let _c = put(bus, r_p(), (at(bus, r_p()) & 0xFE) | ((m >>> 7) & 1));
+                let r = (m << 1) & 0xFF;
+                let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) | r));
+                r
+            } else if kind == 1 {
+                // RLA: ROL mem + AND A
+                let _c = put(bus, r_p(), (at(bus, r_p()) & 0xFE) | ((m >>> 7) & 1));
+                let r = ((m << 1) | cin) & 0xFF;
+                let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) & r));
+                r
+            } else if kind == 2 {
+                // SRE: LSR mem + EOR A
+                let _c = put(bus, r_p(), (at(bus, r_p()) & 0xFE) | (m & 1));
+                let r = m >>> 1;
+                let _w = put(bus, r_a(), set_zn(bus, at(bus, r_a()) ^ r));
+                r
+            } else if kind == 3 {
+                // RRA: ROR mem + ADC A
+                let _c = put(bus, r_p(), (at(bus, r_p()) & 0xFE) | (m & 1));
+                let r = (m >>> 1) | (cin << 7);
+                let _w = cpu_adc(bus, r);
+                r
+            } else if kind == 6 {
+                // DCP: DEC mem + CMP A
+                let r = (m - 1) & 0xFF;
+                let _w = cpu_cmp(bus, at(bus, r_a()), r);
+                r
+            } else {
+                // ISB / ISC: INC mem + SBC A
+                let r = (m + 1) & 0xFF;
+                let _w = cpu_adc(bus, r ^ 0xFF);
+                r
+            };
+            let _wm = cpu_write(shelf, cart, bus, ea.x, nv);
+            cyc
         },
 
         // Multi-byte unofficial NOPs (2-byte SKB/DOP & 3-byte IGN/TOP) so PC stays 100% aligned!
@@ -309,14 +380,14 @@ fn cpu_step_one(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>) -> Int {
     };
 }
 
-// Pixel-Accurate 2C02 Sprite-0 Hit Test on Visible Scanline `sl` (`0..239`):
-// Returns true ONLY when an opaque Sprite-0 pixel (`spx != 0`) overlaps an opaque Background pixel (`bpx != 0`)!
-fn ppu_check_sprite0_hit(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sl: Int, sx: Int, wy_in: Int, ctrl: Int, mask: Int) -> Bool {
-    if (mask & 0x18) != 0x18 || (at(bus, r_ppustatus()) & 0x40) != 0 { return false; }
+// Dot-Accurate 2C02 Sprite-0 Hit Test on Visible Scanline `sl` (`0..239`):
+// Returns the exact first overlapping X pixel (`0..254`), or `-1` if no hit!
+fn ppu_sprite0_hit_x(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sl: Int, sx: Int, wy_in: Int, ctrl: Int, mask: Int) -> Int {
+    if (mask & 0x18) != 0x18 || (at(bus, r_ppustatus()) & 0x40) != 0 { return -1; }
     let spr0_y = (at(bus, b_oam()) & 0xFF) + 1;
     let spr0_x = at(bus, b_oam() + 3) & 0xFF;
     let spr_h = if (ctrl & 0x20) != 0 { 16 } else { 8 };
-    if spr0_y >= 240 || spr0_x >= 255 || sl < spr0_y || sl >= spr0_y + spr_h { return false; }
+    if spr0_y >= 240 || spr0_x >= 255 || sl < spr0_y || sl >= spr0_y + spr_h { return -1; }
 
     let tile0 = at(bus, b_oam() + 1) & 0xFF;
     let attr0 = at(bus, b_oam() + 2) & 0xFF;
@@ -330,7 +401,7 @@ fn ppu_check_sprite0_hit(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sl: Int
     let s_base = spr_tbl + ((spr_tid & 0xFF) << 4) + (row & 7);
     let s_lo = mapper_chr_read_latched(rom, cart, bus, s_base, l0, l1);
     let s_hi = mapper_chr_read_latched(rom, cart, bus, s_base + 8, l0, l1);
-    if (s_lo | s_hi) == 0 { return false; }
+    if (s_lo | s_hi) == 0 { return -1; }
 
     let mir = at(bus, r_map_mir());
     let base_nt_x = (ctrl & 1) * 256;
@@ -341,8 +412,8 @@ fn ppu_check_sprite0_hit(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sl: Int
     let bg_tbl = if (ctrl & 0x10) != 0 { 0x1000 } else { 0x0000 };
     let left_clip = (mask & 0x06) != 0x06;
 
-    let hit = loop 8 with found = 0 {
-        if found != 0 { break found; }
+    return loop 8 with found = -1 {
+        if found >= 0 { break found; }
         let px_x = spr0_x + index();
         if px_x < 255 && (!left_clip || px_x >= 8) {
             let fx = if hflip { 7 - index() } else { index() };
@@ -359,12 +430,23 @@ fn ppu_check_sprite0_hit(rom: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sl: Int
                 let b_hi = mapper_chr_read_latched(rom, cart, bus, b_base + 8, l0, l1);
                 let bbit = 7 - (lx & 7);
                 let bpx = ((b_lo >>> bbit) & 1) | (((b_hi >>> bbit) & 1) << 1);
-                if bpx != 0 { break 1; }
+                if bpx != 0 { break px_x; }
             }
         }
         found
     };
-    return hit != 0;
+}
+
+// Hardware 2C02 8-Sprite Overflow Check (`$2002` bit 5): true when > 8 OAM sprites cover scanline `sl`!
+fn ppu_check_sprite_overflow(bus: Rows<Int>, sl: Int, ctrl: Int, mask: Int) -> Bool {
+    if (mask & 0x18) == 0 || (at(bus, r_ppustatus()) & 0x20) != 0 { return false; }
+    let spr_h = if (ctrl & 0x20) != 0 { 16 } else { 8 };
+    let n_vis = loop 64 with cnt = 0 {
+        if cnt > 8 { break cnt; }
+        let sy0 = (at(bus, b_oam() + index() * 4) & 0xFF) + 1;
+        if sl >= sy0 && sl < sy0 + spr_h { cnt + 1 } else { cnt }
+    };
+    return n_vis > 8;
 }
 
 // Perform Hardware Cold-Boot / Cartridge Reset -> restore saved 8KB Battery SRAM if present & load `$FFFC/$FFFD` RESET!
@@ -416,6 +498,8 @@ fn cpu_hard_reset(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sram_vault: 
         };
     }
     let _mr = mapper_reset(cart, bus);
+    // Default `$4017` Frame Counter IRQ inhibit set on power-on so games that don't configure `$4017` aren't spammed
+    let _fc = put(bus, r_apu_fc(), 0x40);
     let _sp = put(bus, r_sp(), 0xFD);
     let _fl = put(bus, r_p(), 0x24);
     let reset_pc = cpu_read16(shelf, cart, bus, 0xFFFC);
@@ -425,10 +509,10 @@ fn cpu_hard_reset(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, sram_vault: 
 }
 
 /// Ricoh RP2A03 6502 CPU & 262-Scanline Famicom Motherboard Chip (`scan over scanlines`, persistent `memory bus`)!
-/// Executes 1 full 60 Hz NTSC frame (262 scanlines x ~114 CPU cycles) with:
-///   - Sliced Active ROM (`rom`: 24KB..2MB only!), Multi-Cart Battery SRAM Restore, Instant Quick Load State
-///   - Pixel-Accurate Sprite-0 Hit, 8-Sprite Overflow, Per-Scanline Scroll + CHR Bank Snapshots
-///   - Authentic 240 Hz Quarter-Frame / 120 Hz Half-Frame 2A03 APU Envelope, Sweep & DMC Clock!
+/// Executes 1 full 60 Hz NTSC frame (262 scanlines x ~113.667 CPU cycles) with:
+///   - Exact `$4014` OAM DMA 513/514-cycle CPU stall, indexed page-cross penalties & all 42 unofficial RMW+ALU opcodes
+///   - Dot-Accurate X-pixel Sprite-0 Hit (`$2002` bit 6), Hardware 8-Sprite Overflow (`$2002` bit 5), Per-Scanline Scroll + CHR Snapshots
+///   - Authentic `$4017` 4/5-Step 2A03 Frame Counter, APU Frame/DMC IRQs & VRC6/MMC5/Sunsoft-5B Expansion Audio Snapshots!
 @domain(262)
 kernel nes.cpu_6502@1 {
     budget 262144;
@@ -485,8 +569,8 @@ kernel nes.cpu_6502@1 {
             return acc;
         }
 
-        // Visible scanlines 0..239: snapshot PPU scroll/ctrl/mask + Loopy `wy` + 8x1KB CHR + 32B Palette + clear mid-line splits!
-        if sl < 240 {
+        // Visible scanlines 0..239: snapshot PPU scroll/ctrl/mask + Loopy `wy` + 8x1KB CHR + 32B Palette + Sprite-0 X-dot & Overflow!
+        let s0_cyc = if sl < 240 {
             let sx = at(bus, r_scroll_x()) & 0xFF;
             let wy = at(bus, r_render_wy()) % 480;
             let ctrl = at(bus, r_ppuctrl()) & 0xFF;
@@ -593,29 +677,49 @@ kernel nes.cpu_6502@1 {
                 let _sl1 = put(bus, r_m165_latch1(), end_s.y);
             }
 
-            // Pixel-Accurate Sprite-0 Hit (`$2002` bit 6)
-            if ppu_check_sprite0_hit(rom, c, bus, sl, sx, wy, ctrl, mask) {
-                let _s0h = put(bus, r_ppustatus(), at(bus, r_ppustatus()) | 0x40);
+            // Hardware 8-Sprite Overflow (`$2002` bit 5)
+            if ppu_check_sprite_overflow(bus, sl, ctrl, mask) {
+                let _sov = put(bus, r_ppustatus(), at(bus, r_ppustatus()) | 0x20);
             }
-        }
+
+            // Dot-Accurate Sprite-0 Hit X-coordinate -> exact CPU cycle threshold (`x / 3`, or `999` if none)
+            let hit_x = ppu_sprite0_hit_x(rom, c, bus, sl, sx, wy, ctrl, mask);
+            if hit_x >= 0 { hit_x / 3 } else { 999 }
+        } else {
+            999
+        };
         if sl == 240 {
             let _inf0 = put(bus, r_in_frame(), 0);
         }
 
-        // Authentic 240 Hz Quarter-Frame (sl = 60, 120, 180, 241) & 120 Hz Half-Frame (sl = 120, 241) 2A03 Frame Sequencer!
-        if sl == 60 { let _q = apu_tick_quarter(bus); }
-        if sl == 120 { let _q = apu_tick_quarter(bus); let _h = apu_tick_half(bus); }
-        if sl == 180 { let _q = apu_tick_quarter(bus); }
+        // Authentic `$4017` 4-Step (240Hz/120Hz + Frame IRQ) vs 5-Step (192Hz/96Hz, no IRQ) 2A03 Frame Sequencer!
+        let apu_fc = at(bus, r_apu_fc());
+        let fc_5step = (apu_fc & 0x80) != 0;
+        if fc_5step {
+            if sl == 52 { let _q = apu_tick_quarter(bus); }
+            if sl == 105 { let _q = apu_tick_quarter(bus); let _h = apu_tick_half(bus); }
+            if sl == 157 { let _q = apu_tick_quarter(bus); }
+            if sl == 261 { let _q = apu_tick_quarter(bus); let _h = apu_tick_half(bus); }
+        } else {
+            if sl == 60 { let _q = apu_tick_quarter(bus); }
+            if sl == 120 { let _q = apu_tick_quarter(bus); let _h = apu_tick_half(bus); }
+            if sl == 180 { let _q = apu_tick_quarter(bus); }
+        }
 
-        // Scanline 241: enter VBlank (`$2002` bit 7) + 4th APU Quarter/Half Tick.
+        // Scanline 241: enter VBlank (`$2002` bit 7) + 4th APU 4-Step Tick & optional Frame IRQ!
         // Hardware 6502 `/NMI` sampling lags dot-1 VBlank by 1 instruction (and `$2002` read suppresses NMI)!
         if sl == 241 {
             let _vb = put(bus, r_ppustatus(), at(bus, r_ppustatus()) | 0x80);
-            let _q = apu_tick_quarter(bus);
-            let _h = apu_tick_half(bus);
+            if !fc_5step {
+                let _q = apu_tick_quarter(bus);
+                let _h = apu_tick_half(bus);
+                if (apu_fc & 0x40) == 0 {
+                    let _fi = put(bus, r_apu_irq(), at(bus, r_apu_irq()) | 1);
+                }
+            }
         }
 
-        // Scanline 261 (Pre-render): clear VBlank & Sprite-0 Hit flags!
+        // Scanline 261 (Pre-render): clear VBlank, Sprite-0 Hit & 8-Sprite Overflow flags!
         if sl == 261 {
             let _cl = put(bus, r_ppustatus(), at(bus, r_ppustatus()) & 0x1F);
         }
@@ -626,20 +730,31 @@ kernel nes.cpu_6502@1 {
         let use_cyc_irq = has_cycle_irq(c.mapper);
         let nmi_init = if sl == 241 && (at(bus, r_ppuctrl()) & 0x80) != 0 { 2 } else { 0 };
         let need_dot260 = if sl < 240 || sl == 261 { 0 } else { 1 };
+        let s0_init = if s0_cyc < 999 { 0 } else { 1 };
 
         // Run exact scanline CPU budget with:
+        //   - True `$4014` OAM DMA 513/514-cycle CPU stall carryover across scanlines!
+        //   - Exact X-dot Sprite-0 Hit latch (`cyc >= s0_cyc`)!
         //   - Dot-256 Loopy `v` Y-increment & Dot-260 MMC3 A12 scanline counter clock (`cyc >= 86`)!
         //   - Dot-Accurate Mid-Scanline X-Split recording (`x_sp = 8..251`) into `vframe[vf_split()]`!
-        //   - 1-instruction NMI latency, Cycle-IRQ service & sub-scanline debt carryover!
+        //   - 1-instruction NMI latency, Mapper + APU Cycle-IRQ service & sub-scanline debt carryover!
         let prev_debt = clamp(at(bus, r_cyc_debt()), 0, 16);
-        let end_st = loop 60 with st_c = ivec4(prev_debt, nmi_init, need_dot260, 0) {
+        let end_st = loop 60 with st_c = ivec4(prev_debt, nmi_init | (s0_init << 2), need_dot260, 0) {
             let cyc = st_c.x;
-            let nmi_s = st_c.y;
+            let nmi_s = st_c.y & 3;
+            let s0_done = (st_c.y >>> 2) & 1;
             let d260 = st_c.z;
             let sp_n = st_c.w;
             if cyc >= target_cyc {
                 break st_c;
             }
+            // Dot-Accurate Sprite-0 Hit (`$2002` bit 6) at exact pixel X cycle (`cyc >= s0_cyc`)!
+            let next_s0 = if s0_done == 0 && cyc >= s0_cyc {
+                let _s0h = put(bus, r_ppustatus(), at(bus, r_ppustatus()) | 0x40);
+                1
+            } else {
+                s0_done
+            };
             // Hardware Dot 256 (Loopy Y-inc) + Dot 260 (MMC3 A12 counter edge) at `cyc >= 86`!
             let next_d260 = if d260 == 0 && cyc >= 86 {
                 let ren = (at(bus, r_ppumask()) & 0x18) != 0;
@@ -655,7 +770,17 @@ kernel nes.cpu_6502@1 {
                 d260
             };
 
-            if nmi_s == 1 && (at(bus, r_ppuctrl()) & 0x80) != 0 && (at(bus, r_ppustatus()) & 0x80) != 0 {
+            // Burn active `$4014` OAM DMA stall cycles cleanly without skipping Dot-260 or Sprite-0 Hit!
+            let dma_rem = at(bus, r_dma_stall());
+            if dma_rem > 0 {
+                let stop_s0 = if next_s0 == 0 && s0_cyc > cyc { s0_cyc } else { target_cyc };
+                let stop_d260 = if next_d260 == 0 && 86 > cyc { 86 } else { target_cyc };
+                let stop_at = min(target_cyc, min(stop_s0, stop_d260));
+                let burn = min(dma_rem, max(stop_at - cyc, 1));
+                let _wdma = put(bus, r_dma_stall(), dma_rem - burn);
+                if use_cyc_irq { let _mc = mapper_tick_cycles(c, bus, burn); }
+                ivec4(cyc + burn, nmi_s | (next_s0 << 2), next_d260, sp_n)
+            } else if nmi_s == 1 && (at(bus, r_ppuctrl()) & 0x80) != 0 && (at(bus, r_ppustatus()) & 0x80) != 0 {
                 let pc = at(bus, r_pc()) & 0xFFFF;
                 let _a = cpu_push(bus, pc >>> 8);
                 let _b = cpu_push(bus, pc & 0xFF);
@@ -664,17 +789,19 @@ kernel nes.cpu_6502@1 {
                 let _e = put(bus, r_pc(), cpu_read16(rom, c, bus, 0xFFFA));
                 let _n = put(bus, r_nmis(), add_wrap(at(bus, r_nmis()), 1));
                 if use_cyc_irq { let _mc = mapper_tick_cycles(c, bus, 7); }
-                ivec4(cyc + 7, 0, next_d260, sp_n)
-            } else if nmi_s != 2 && at(bus, r_irq_pending()) != 0 && (at(bus, r_p()) & 0x04) == 0 {
+                ivec4(cyc + 7, next_s0 << 2, next_d260, sp_n)
+            } else if nmi_s != 2 && (at(bus, r_irq_pending()) != 0 || at(bus, r_apu_irq()) != 0) && (at(bus, r_p()) & 0x04) == 0 {
                 let pc = at(bus, r_pc()) & 0xFFFF;
                 let _a = cpu_push(bus, pc >>> 8);
                 let _b = cpu_push(bus, pc & 0xFF);
                 let _c = cpu_push(bus, (at(bus, r_p()) & 0xEF) | 0x20);
                 let _d = put(bus, r_p(), at(bus, r_p()) | 0x04);
                 let _e = put(bus, r_pc(), cpu_read16(rom, c, bus, 0xFFFE));
-                let _f = put(bus, r_irq_pending(), 0);
+                if at(bus, r_irq_pending()) != 0 {
+                    let _f = put(bus, r_irq_pending(), 0);
+                }
                 if use_cyc_irq { let _mc = mapper_tick_cycles(c, bus, 7); }
-                ivec4(cyc + 7, 0, next_d260, sp_n)
+                ivec4(cyc + 7, nmi_s | (next_s0 << 2), next_d260, sp_n)
             } else {
                 let c_op = cpu_step_one(rom, c, bus);
                 if use_cyc_irq { let _mc = mapper_tick_cycles(c, bus, c_op); }
@@ -699,10 +826,15 @@ kernel nes.cpu_6502@1 {
                 } else {
                     sp_n
                 };
-                ivec4(cyc2, if nmi_s == 2 { 1 } else { 0 }, next_d260, next_sp)
+                let next_nmi = if nmi_s == 2 { 1 } else { 0 };
+                ivec4(cyc2, next_nmi | (next_s0 << 2), next_d260, next_sp)
             }
         };
         let end_cyc = end_st.x;
+        // Fallback if Sprite-0 X-dot fell right at scanline tail
+        if ((end_st.y >>> 2) & 1) == 0 && s0_cyc < 999 {
+            let _s0h = put(bus, r_ppustatus(), at(bus, r_ppustatus()) | 0x40);
+        }
         // Fallback if loop hit 60-instruction cap before cyc 86
         if end_st.z == 0 {
             let ren = (at(bus, r_ppumask()) & 0x18) != 0;
@@ -718,9 +850,10 @@ kernel nes.cpu_6502@1 {
         let _wd = put(bus, r_cyc_debt(), max(end_cyc - target_cyc, 0));
         let _ti = put(bus, r_insts(), add_wrap(at(bus, r_insts()), ran));
 
-        // Per-Scanline 1.79 MHz Hardware DMC Bit-Rate Clock & 15.73 kHz APU Audio Ring Snapshot (`sl = 0..261`)!
+        // Per-Scanline 1.79 MHz Hardware DMC Bit-Rate Clock & 15.73 kHz 2A03 + Expansion Audio Ring Snapshots (`sl = 0..261`)!
         let _dmc = apu_tick_dmc_scanline(rom, c, bus, target_cyc);
         let _as = apu_snapshot_scanline(bus, vframe, sl);
+        let _es = apu_snapshot_exp_scanline(c, bus, vframe, sl);
         return add_wrap(acc, ran);
     }
 }

@@ -1,15 +1,15 @@
-// NES Craft — Persistent Multi-Cartridge Battery SRAM Vault (`saves/sram_vault.field`) & Quick Save State (`saves/quickstate.field`)!
+// NES Craft — Zero-Idle In-Place Battery SRAM Vault (`saves/sram_vault.field`) & Quick Save State (`saves/quickstate.field`)!
 //   - Battery SRAM Vault (`65,552` words = 8 RPG slots x 8,194 words `[cart_hash, ver, 8192B SRAM]`):
-//     Automatically persists `$6000-$7FFF` RPG saves for up to 8 cartridges simultaneously across cart swaps & restarts!
+//     Runs as a 1-step `scan` mutating `memory vault` in-place ONLY when `r_sram_ver()` advances (0.001 ms/frame when idle!).
 //   - Quick Save State (`25,600` words = full 100KB motherboard bus snapshot):
-//     Press `1` (or Gamepad L3) to freeze exact state to disk; press `2` (or Gamepad R3) to restore instantly!
+//     Runs as a 1-step `scan` mutating `memory state` in-place ONLY on `save_pulse != 0` (0.001 ms/frame when idle!).
 
 use "nes_bus.ent";
 
 fn sram_slot_stride() -> Int { return 8194; }
 fn sram_slot_count() -> Int { return 8; }
 
-// Find the vault slot (`0..7`) matching `cart_hash`, else first empty slot, else deterministic slot `abs(hash) & 7`!
+// Find the vault slot (`0..7`) matching `cart_hash`, else first empty slot, else deterministic slot `hash & 7`!
 fn sram_find_slot(vault: Rows<Int>, hash: Int) -> Int {
     let found = loop 8 with res = -1 {
         if res >= 0 { break res; }
@@ -26,6 +26,14 @@ fn sram_find_slot(vault: Rows<Int>, hash: Int) -> Int {
     return hash & 7;
 }
 
+/// Single-Step Storage Clock (`1` word driving zero-idle `scan` storage vaults).
+@domain(1)
+kernel nes.storage_tick@1 {
+    requires { field.write; }
+    output result: Rows<Int>;
+    compute { return 0; }
+}
+
 /// Empty Multi-Cart Battery SRAM Vault Seed (`65,552` zeroed words for 8 simultaneous 8KB RPG saves!).
 @domain(65552)
 kernel nes.sram_empty@1 {
@@ -34,55 +42,60 @@ kernel nes.sram_empty@1 {
     compute { return 0; }
 }
 
-/// Persistent Multi-Cart Battery SRAM Vault Updater (`65,552` words -> `to "saves/sram_vault.field"`).
-/// Updates ONLY when `cpu_6502` bumps `r_sram_ver()` (every ~2s on dirty writes, on cart swap, or on Quick Save)!
-@domain(65552)
+/// Zero-Idle Persistent Multi-Cart Battery SRAM Vault (`memory vault: 65,552 words -> to "saves/sram_vault.field"`).
+/// Mutates ONLY the active 8KB slot when `cpu_6502` bumps `r_sram_ver()` -> zero wasted array copies on normal frames!
+@domain(1)
 kernel nes.sram_vault@1 {
+    budget 65536;
     requires { field.read; field.write; }
-    input prev: Rows<Int>;
+    input tick: Rows<Int>;
     input bus: Rows<Int>;
+    memory vault: Rows<Int>;
     output result: Rows<Int>;
 
-    compute {
-        let i = element();
-        let old_v = at(prev, i);
+    scan over tick with acc = 0 {
+        let _t = sample(tick);
         let bus_hash = at(bus, r_init());
         let ver = at(bus, r_sram_ver());
-        if bus_hash == 0 || ver == 0 {
-            return old_v;
+        if bus_hash == 0 || ver == 0 || count(vault) < 65552 {
+            return acc;
         }
-        let target_slot = sram_find_slot(prev, bus_hash);
-        let my_slot = i / 8194;
-        if my_slot != target_slot {
-            return old_v;
-        }
+        let target_slot = sram_find_slot(vault, bus_hash);
         let slot_base = target_slot * 8194;
-        // Skip writing if this exact `(cart_hash, ver)` is already stored -> ZERO needless disk flushes!
-        if at(prev, slot_base) == bus_hash && at(prev, slot_base + 1) == ver {
-            return old_v;
+        if at(vault, slot_base) == bus_hash && at(vault, slot_base + 1) == ver {
+            return ver;
         }
-        let off = i - slot_base;
-        if off == 0 { return bus_hash; }
-        if off == 1 { return ver; }
-        return at(bus, b_prg_ram() + (off - 2)) & 0xFF;
+        let _wh = put(vault, slot_base, bus_hash);
+        let _wv = put(vault, slot_base + 1, ver);
+        let _cp = loop 8192 with k = 0 {
+            let _w = put(vault, slot_base + 2 + k, at(bus, b_prg_ram() + k) & 0xFF);
+            k + 1
+        };
+        return ver;
     }
 }
 
-/// Instant Quick Save State Vault (`25,600` words -> `to "saves/quickstate.field"`).
-/// Captures the ENTIRE 100KB Famicom motherboard (`CPU + WRAM + OAM + VRAM + Palettes + Mappers + CHR-RAM + SRAM`) on `1` / L3!
-@domain(25600)
+/// Zero-Idle Instant Quick Save State Vault (`memory state: 25,600 words -> to "saves/quickstate.field"`).
+/// Mutates `memory state` in-place ONLY on the exact frame `save_pulse != 0` (1 key / L3) -> 0.001 ms/frame otherwise!
+@domain(1)
 kernel nes.quickstate@1 {
+    budget 65536;
     requires { field.read; field.write; }
-    input prev: Rows<Int>;
+    input tick: Rows<Int>;
     input bus: Rows<Int>;
     input console: Rows<ConsoleState>;
+    memory state: Rows<Int>;
     output result: Rows<Int>;
 
-    compute {
-        let i = element();
-        if at(console, 0).save_pulse != 0 && at(bus, r_init()) != 0 {
-            return at(bus, i);
+    scan over tick with acc = 0 {
+        let _t = sample(tick);
+        if at(console, 0).save_pulse == 0 || at(bus, r_init()) == 0 || count(state) < 25600 {
+            return acc;
         }
-        return at(prev, i);
+        let _cp = loop 25600 with k = 0 {
+            let _w = put(state, k, at(bus, k));
+            k + 1
+        };
+        return at(bus, r_init());
     }
 }

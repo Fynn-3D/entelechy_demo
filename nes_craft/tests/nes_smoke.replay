@@ -42,7 +42,11 @@ frame 0.66 to 0.72 every 0.016667
 
 # Verify zero-page `ship_x` ($05) moved right from initial 120 (> 136) AND Quick State captured it!
 expect cpu_6502.bus[5] > 136
-expect quickstate.result[5] > 136
+expect quickstate.state[5] > 136
+# Verify dormant PiP & Menu shrink dynamically to 1x1 during normal play!
+expect ui_domains.result[0] = 1
+expect ui_domains.result[2] = 1
+expect ui_domains.result[6] = 1
 
 # Move further right, then press `2` (`50` = Quick Load State) and verify exact rewind!
 key 39 down
@@ -89,17 +93,21 @@ key 13 up
 frame 2.30 to 2.45 every 0.016667
 expect cpu_6502.bus[13] = 1
 
-# ---- 4. EVERDRIVE SHELF MENU (`Tab` = 9) ----
+# ---- 4. EVERDRIVE SHELF MENU (`Tab` = 9) + DYNAMIC DOMAIN EXPANSION/COLLAPSE ----
 key 9 down
 frame 2.47
 key 9 up
 frame 2.49
 expect console_ctrl.result[0].menu_open = 1
+expect ui_domains.result[6] = 320
+expect ui_domains.result[7] = 240
 key 9 down
 frame 2.51
 key 9 up
 frame 2.53
 expect console_ctrl.result[0].menu_open = 0
+expect ui_domains.result[6] = 1
+expect ui_domains.result[7] = 1
 
 show cpu_6502.bus[13]
 show cpu_6502.bus[4394]

@@ -107,7 +107,14 @@ fn cpu_read(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> Int 
         let s2 = if at(bus, r_apu_len(2)) > 0 { 4 } else { 0 };
         let s3 = if at(bus, r_apu_len(3)) > 0 { 8 } else { 0 };
         let s4 = if at(bus, r_apu_dmc_rem()) > 0 { 16 } else { 0 };
-        return s0 | s1 | s2 | s3 | s4;
+        let irq = at(bus, r_apu_irq());
+        let s6 = if (irq & 1) != 0 { 0x40 } else { 0 };
+        let s7 = if (irq & 2) != 0 { 0x80 } else { 0 };
+        // Authentic 2A03 hardware: reading $4015 clears the Frame IRQ flag (bit 0) while keeping DMC IRQ (bit 1).
+        if (irq & 1) != 0 {
+            let _cf = put(bus, r_apu_irq(), irq & 2);
+        }
+        return s0 | s1 | s2 | s3 | s4 | s6 | s7;
     }
     if a == 0x4016 {
         // $4016 Joypad 1 Shift Register Read!
@@ -144,7 +151,7 @@ fn cpu_read16(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int) -> In
     return lo | (hi << 8);
 }
 
-// ---- CPU MEMORY MAP WRITE (`$0000-$FFFF`, including Loopy Scroll, OAM DMA, APU & Mappers 1/2/3!) ----
+// ---- CPU MEMORY MAP WRITE (`$0000-$FFFF`, including Loopy Scroll, OAM DMA, APU & 55 Mappers!) ----
 fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: Int) -> Int {
     let a = addr & 0xFFFF;
     let v = val & 0xFF;
@@ -223,7 +230,7 @@ fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: I
         return v;
     }
     if a == 0x4014 {
-        // $4014 OAM DMA: copies 256 bytes from CPU page `v * 0x100` straight into PPU OAM!
+        // $4014 OAM DMA: copies 256 bytes from CPU page `v * 0x100` into PPU OAM + stalls CPU 513/514 cycles!
         let base = v << 8;
         let oa0 = at(bus, r_oamaddr()) & 0xFF;
         let _dma = loop 256 with k = 0 {
@@ -231,6 +238,8 @@ fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: I
             let _w = put(bus, b_oam() + ((oa0 + k) & 0xFF), byte);
             k + 1
         };
+        let stall = 513 + (at(bus, r_insts()) & 1);
+        let _st = put(bus, r_dma_stall(), at(bus, r_dma_stall()) + stall);
         return v;
     }
     if a == 0x4016 {
@@ -238,6 +247,19 @@ fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: I
         if (v & 1) != 0 {
             let _j1 = put(bus, r_joy_shift(), at(bus, r_joy_live()) & 0xFF);
             return put(bus, r_joy2_shift(), at(bus, r_joy2_live()) & 0xFF);
+        }
+        return v;
+    }
+    if a == 0x4017 {
+        // $4017 APU Frame Counter Control: bit7 = 5-step mode, bit6 = IRQ inhibit (clears Frame IRQ!).
+        let _fc = put(bus, r_apu_fc(), v & 0xC0);
+        if (v & 0x40) != 0 {
+            let _ci = put(bus, r_apu_irq(), at(bus, r_apu_irq()) & 2);
+        }
+        if (v & 0x80) != 0 {
+            // Authentic 2A03 hardware: switching to 5-step mode immediately clocks Quarter + Half Frame!
+            let _q = apu_tick_quarter(bus);
+            let _h = apu_tick_half(bus);
         }
         return v;
     }
@@ -274,6 +296,8 @@ fn cpu_write(shelf: Rows<Int>, cart: CartInfo, bus: Rows<Int>, addr: Int, val: I
             return put(bus, r_apu_dmc_out(), v & 0x7F);
         }
         if a == 0x4015 {
+            // Writing $4015 always clears the DMC IRQ flag (bit 1).
+            let _cd = put(bus, r_apu_irq(), at(bus, r_apu_irq()) & 1);
             if (v & 1) == 0 { let _c = put(bus, r_apu_len(0), 0); }
             if (v & 2) == 0 { let _c = put(bus, r_apu_len(1), 0); }
             if (v & 4) == 0 { let _c = put(bus, r_apu_len(2), 0); }

@@ -121,18 +121,21 @@ fn osd_banner_char(col: Int, c: CartInfo, entry: ShelfEntry, st: ConsoleState) -
     };
 }
 
-/// Famicom Console OSD Bar Renderer (`384x16` RGBA overlay — drawn on top bezel when switching carts, saving, or pinned with `O`!)
-@domain(384, 16)
+/// Famicom Console OSD Bar Renderer (`384x16`, shrinks to `1x1` when dormant!)
 kernel nes.osd_hud@1 {
     requires { field.read; field.write; }
     input cart: Rows<CartInfo>;
     input catalog: Rows<ShelfEntry>;
     input console: Rows<ConsoleState>;
     input bus: Rows<Int>;
+    input dims: Rows<Int>;
     param show_osd: Bool = false;
     output result: Image;
 
     compute {
+        if at(dims, 4) <= 1 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
         let st = at(console, 0);
         let active = show_osd || st.osd_pinned != 0 || st.osd_timer > 0;
         if !active {
@@ -265,17 +268,20 @@ fn menu_row_char(col: Int, idx: Int, e: ShelfEntry, is_sel: Bool, is_play: Bool,
     return 32;
 }
 
-/// Interactive Visual Famicom EverDrive Cartridge Shelf Browser (`320x240`, toggled with `Tab` or `param cart_menu`)!
-@domain(320, 240)
+/// Interactive Visual Famicom EverDrive Cartridge Shelf Browser (`320x240`, shrinks to `1x1` when closed!)
 kernel nes.cart_menu@1 {
     requires { field.read; field.write; }
     input catalog: Rows<ShelfEntry>;
     input console: Rows<ConsoleState>;
     input cart_count: Rows<Int>;
     input sram_vault: Rows<Int>;
+    input dims: Rows<Int>;
     output result: Image;
 
     compute {
+        if at(dims, 6) <= 1 {
+            return vec4(0.0, 0.0, 0.0, 0.0);
+        }
         let st = at(console, 0);
         if st.menu_open == 0 {
             return vec4(0.0, 0.0, 0.0, 0.0);
